@@ -80,6 +80,16 @@ def _is_runtime_token_expired(rt: Dict[str, Any]) -> bool:
         return False
 
 
+def _sanitize_config_for_ui(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a browser-safe copy of config without plaintext API keys."""
+    safe = dict(raw_cfg)
+    civitai = str(safe.pop("civitai_api_key", "") or "").strip()
+    hf_tok = str(safe.pop("hf_token", "") or "").strip()
+    safe["has_civitai_api_key"] = bool(civitai)
+    safe["has_hf_token"] = bool(hf_tok)
+    return safe
+
+
 def build_studio_router(
     *,
     app_id: str,
@@ -110,18 +120,16 @@ def build_studio_router(
 
     @router.get("/api/bootstrap")
     def api_bootstrap() -> Dict[str, Any]:
-        waifu_dir = src_dir.parent.parent / "colab-waifu2x-gui"
         cli_info = detect_colab_cli_version(src_dir.parent, str(cfg.get("colab_bridge_home") or ""))
         return {
             "ok": True,
-            "config": cfg,
+            "config": _sanitize_config_for_ui(cfg),
             "scenarios": list_scenarios(),
             "free_gpus": list(FREE_ALLOWED_GPUS),
             "pro_gpus": list(PRO_ALLOWED_GPUS),
             "single_shape_gpus": sorted(SINGLE_SHAPE_GPUS),
             "status": runtime_mgr.get_public_status(),
             "gallery": gallery.list_items(limit=60),
-            "waifu2x_available": waifu_dir.is_dir(),
             "colab_cli": cli_info,
         }
 
@@ -293,18 +301,21 @@ def build_studio_router(
             "free_idle_stop_minutes",
             "pro_idle_stop_minutes",
             "drive_cache_enabled",
-            "drive_cache_dir",
             "drive_cache_account",
-            "civitai_api_key",
-            "hf_token",
             "selected_accounts",
             "proxy_url",
         }
         for k, v in payload.items():
             if k in allowed_keys:
                 cfg[k] = v
+        # Preserve stored secrets unless a non-empty new value or explicit clear flag is sent
+        for sec_key, clear_flag in (("civitai_api_key", "clear_civitai_api_key"), ("hf_token", "clear_hf_token")):
+            if payload.get(clear_flag):
+                cfg[sec_key] = ""
+            elif sec_key in payload and str(payload.get(sec_key) or "").strip():
+                cfg[sec_key] = str(payload[sec_key]).strip()
         atomic_write_json(config_file, cfg)
-        return {"ok": True, "config": cfg}
+        return {"ok": True, "config": _sanitize_config_for_ui(cfg)}
 
     @router.get("/api/runtime/status")
     def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
@@ -423,10 +434,10 @@ def build_studio_router(
     @router.post("/api/system/open-folder")
     def api_open_folder(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         raw_path = str((payload or {}).get("path") or "").strip()
-        gallery_root = (data_dir / "gallery").resolve()
-        gallery_root.mkdir(parents=True, exist_ok=True)
-        target = gallery_root if not raw_path else Path(raw_path).resolve()
-        allowed_roots = [gallery_root, data_dir.resolve()]
+        outputs_root = gallery.outputs_dir.resolve()
+        outputs_root.mkdir(parents=True, exist_ok=True)
+        target = outputs_root if not raw_path else Path(raw_path).resolve()
+        allowed_roots = [outputs_root, data_dir.resolve()]
         if not any(target.is_relative_to(r) for r in allowed_roots):
             raise HTTPException(status_code=403, detail="仅允许打开本工具的数据/画廊输出目录")
         if not target.exists():

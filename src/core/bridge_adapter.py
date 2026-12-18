@@ -26,7 +26,6 @@ _IDEMPOTENT_ACTIONS = frozenset({
     "__ping__",
     "list_accounts",
     "list_runtimes",
-    "probe_account_eligibility",
     "prepare_drive_cache",
     "adopt_runtime",
     "stop_runtime",
@@ -406,10 +405,6 @@ class ColabBridgeAdapter:
     def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
         res = self._call("list_runtimes", {"account": account, "sync_remote": bool(sync_remote)}, timeout_sec=60.0)
         return res if isinstance(res, dict) else {"runtimes": []}
-
-    def probe_account_eligibility(self, account: str, gpu: str = "T4") -> Dict[str, Any]:
-        res = self._call("probe_account_eligibility", {"account": account, "gpu": gpu}, timeout_sec=45.0)
-        return res if isinstance(res, dict) else {"ok": False}
 
     def adopt_runtime(self, *, account: str, session_name: str, gpu: str = "T4") -> Dict[str, Any]:
         res = self._call(

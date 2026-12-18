@@ -305,10 +305,10 @@ def run_tray_main_loop(
             ).start()
 
         def on_open_gallery(_icon, _item):
-            gallery_dir = data_dir / "gallery"
-            gallery_dir.mkdir(parents=True, exist_ok=True)
+            outputs_dir = data_dir / "outputs"
+            outputs_dir.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
-                subprocess.Popen(["explorer.exe", str(gallery_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["explorer.exe", str(outputs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def on_release(_icon, _item):
             if callable(on_release_gpu):
@@ -491,6 +491,16 @@ def run_desktop_main(
                 on_shutdown()
         _cleanup_files()
 
+    def _shutdown_keep_free_all() -> None:
+        server.should_exit = True
+        if callable(on_shutdown_keep_free):
+            with contextlib.suppress(Exception):
+                on_shutdown_keep_free()
+        elif callable(on_shutdown):
+            with contextlib.suppress(Exception):
+                on_shutdown()
+        _cleanup_files()
+
     try:
         if args.no_tray or args.headless:
             while not stop_event.is_set() and server_thread.is_alive():
@@ -504,7 +514,7 @@ def run_desktop_main(
                 stop_event=stop_event,
                 on_release_gpu=on_release_gpu,
                 on_shutdown=_shutdown_all,
-                on_shutdown_keep_free=on_shutdown_keep_free,
+                on_shutdown_keep_free=_shutdown_keep_free_all,
                 log_fn=_log,
             )
     except KeyboardInterrupt:

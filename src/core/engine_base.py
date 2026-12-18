@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import textwrap
 from typing import Any, Dict, List, Optional
 
 
@@ -57,3 +58,66 @@ class ImageEngineAdapter:
 
     def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
         raise NotImplementedError
+
+
+def build_common_health_probe_code(health_url: str) -> str:
+    """Shared remote health + hardware telemetry probe (GPU/VRAM/RAM/Disk) for all engines."""
+    return textwrap.dedent(f"""\
+        import json, shutil, subprocess, urllib.request
+        from pathlib import Path
+
+        status_path = Path("/content/colab_image_studio/deploy_status.json")
+        status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
+        server_ok = False
+        try:
+            with urllib.request.urlopen({health_url!r}, timeout=2.0) as r:
+                server_ok = (r.status == 200)
+        except Exception:
+            server_ok = False
+
+        gpu_info = {{}}
+        try:
+            out = subprocess.check_output([
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits"
+            ], text=True, timeout=5).strip()
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            gpu_info = {{
+                "gpu_name": parts[0],
+                "vram_used_mib": float(parts[1]),
+                "vram_total_mib": float(parts[2]),
+                "gpu_util_pct": float(parts[3]),
+                "gpu_temp_c": float(parts[4]),
+            }}
+        except Exception:
+            pass
+
+        ram_info = {{}}
+        try:
+            meminfo = {{}}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, v = line.split(":", 1)
+                meminfo[k.strip()] = int(v.strip().split()[0])
+            total_kb = meminfo.get("MemTotal", 0)
+            avail_kb = meminfo.get("MemAvailable", 0)
+            ram_info = {{
+                "ram_total_gib": round(total_kb / (1024 * 1024), 2),
+                "ram_used_gib": round((total_kb - avail_kb) / (1024 * 1024), 2),
+            }}
+        except Exception:
+            pass
+
+        du = shutil.disk_usage("/content")
+        disk_info = {{
+            "disk_total_gib": round(du.total / (1024 ** 3), 2),
+            "disk_used_gib": round(du.used / (1024 ** 3), 2),
+        }}
+        print("TELEMETRY_JSON:" + json.dumps({{
+            "status": status,
+            "server_ok": server_ok,
+            "gpu": gpu_info,
+            "ram": ram_info,
+            "disk": disk_info,
+        }}, ensure_ascii=False))
+    """)

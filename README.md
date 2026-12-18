@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.1-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -67,7 +67,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.0.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.1.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。

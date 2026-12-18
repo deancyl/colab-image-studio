@@ -38,7 +38,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "free_idle_stop_minutes": 20,
     "pro_idle_stop_minutes": 15,
     "drive_cache_enabled": True,
-    "drive_cache_dir": "/content/drive/MyDrive/ColabImageStudio",
     "drive_cache_account": "auto",
     "drive_quota_projects": {},
     "sd_server_port": 8088,
@@ -77,7 +76,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.0")
+    app = FastAPI(title="Colab Image Studio", version="1.1.1")
     app.include_router(
         build_studio_router(
             app_id=APP_ID,

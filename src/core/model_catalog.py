@@ -199,8 +199,4 @@ def validate_custom_model_source(url_or_repo: str) -> Dict[str, Any]:
         return {"ok": True, "kind": "url", "value": raw}
     if _HF_REPO_RE.match(raw):
         return {"ok": True, "kind": "hf_repo", "value": raw}
-    if raw.startswith("/content/drive/"):
-        if ".." in raw:
-            raise ValueError("Drive 路径不允许包含 '..'")
-        return {"ok": True, "kind": "drive_path", "value": raw}
-    raise ValueError("自定义权重仅支持 HuggingFace Repo (owner/repo)、https:// 直链或 /content/drive/... 路径")
+    raise ValueError("自定义权重仅支持 HuggingFace Repo (owner/repo) 或 https:// 直链")

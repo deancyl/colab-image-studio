@@ -388,6 +388,199 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             self.assertIn("StableDiffusionXLPipeline", dep_script)
             self.assertIn("enable_model_cpu_offload", dep_script)
 
+    def test_v111_open_folder_defaults_to_outputs_and_secrets_are_masked(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            app, _rm, cfg = create_app(app_root=Path(tmpd), adapter_override=RichStubAdapter())
+            client = TestClient(app)
+
+            # Save secrets via /api/config -> response must mask plaintext and set has_* flags
+            r_save = client.post("/api/config", json={
+                "civitai_api_key": "mock_civitai_secret_val",
+                "hf_token": "mock_hf_secret_val",
+                "pro_idle_stop_minutes": 10,
+            })
+            self.assertEqual(r_save.status_code, 200)
+            saved_ui = r_save.json()["config"]
+            self.assertNotIn("civitai_api_key", saved_ui)
+            self.assertNotIn("hf_token", saved_ui)
+            self.assertTrue(saved_ui["has_civitai_api_key"])
+            self.assertTrue(saved_ui["has_hf_token"])
+
+            # Subsequent save with empty secret strings must preserve stored secrets
+            r_save2 = client.post("/api/config", json={
+                "civitai_api_key": "",
+                "hf_token": "",
+                "free_idle_stop_minutes": 25,
+            })
+            self.assertEqual(r_save2.status_code, 200)
+            self.assertEqual(cfg["civitai_api_key"], "mock_civitai_secret_val")
+            self.assertEqual(cfg["hf_token"], "mock_hf_secret_val")
+            self.assertEqual(cfg["free_idle_stop_minutes"], 25)
+            self.assertEqual(cfg["pro_idle_stop_minutes"], 10)
+
+            # /api/bootstrap must not leak plaintext secrets
+            boot_cfg = client.get("/api/bootstrap").json()["config"]
+            self.assertNotIn("civitai_api_key", boot_cfg)
+            self.assertNotIn("hf_token", boot_cfg)
+            self.assertTrue(boot_cfg["has_civitai_api_key"])
+
+            # /api/system/open-folder with empty path must target data/outputs (not data/gallery)
+            with patch("subprocess.Popen") as mock_popen:
+                r_open = client.post("/api/system/open-folder", json={})
+                self.assertEqual(r_open.status_code, 200)
+                if os.name == "nt":
+                    opened_path = Path(r_open.json()["path"]).resolve()
+                    self.assertEqual(opened_path, (Path(tmpd) / "data" / "outputs").resolve())
+                    self.assertTrue(mock_popen.called)
+
+    def test_v111_sdcpp_chunked_drive_reattach_order_and_multipart_edits(self) -> None:
+        import ast
+        from core.engine_base import GenerateRequest
+        from core.engine_sdcpp import StableDiffusionCppEngine
+
+        eng = StableDiffusionCppEngine()
+        dep = eng.build_deploy_script({
+            "deploy_id": "d-111",
+            "sd_server_port": 8088,
+            "model_spec": {"mode": "checkpoint", "checkpoint_repo": "org/m", "checkpoint_file": "m.safetensors"},
+        })
+        ast.parse(dep)
+        # Chunked upload (no full fh.read() in DriveRestClient.upload_file)
+        self.assertIn("Content-Range", dep)
+        self.assertIn("he.code == 308", dep)
+        # prev_status must be loaded BEFORE the first write_status("booting", ...)
+        idx_prev = dep.find("prev_status = json.loads(STATUS_FILE.read_text")
+        idx_boot = dep.find('write_status("booting"')
+        self.assertGreater(idx_prev, 0)
+        self.assertLess(idx_prev, idx_boot)
+
+        # img2img / inpaint / edit must use multipart/form-data to /v1/images/edits
+        req_edit = GenerateRequest(
+            prompt="change background to beach",
+            mode="inpaint",
+            init_image_b64="aW5pdA==",
+            mask_image_b64="bWFzaw==",
+            strength=0.65,
+        )
+        gen_code = eng.build_generate_code(req_edit, {"sd_server_port": 8088}, "/tmp/out.png")
+        ast.parse(gen_code)
+        self.assertIn("/v1/images/edits", gen_code)
+        self.assertIn("multipart/form-data", gen_code)
+        self.assertIn("sd_cpp_extra_args", gen_code)
+        self.assertIn('image[]', gen_code)
+        self.assertIn('"mask"', gen_code)
+
+    def test_v111_diffusers_gguf_guard_img2img_and_shared_telemetry(self) -> None:
+        import ast
+        from core.engine_base import GenerateRequest
+        from core.engine_comfy_diffusers import ComfyHeadlessEngine, DiffusersZeroBuildEngine
+        from core.engine_sdcpp import StableDiffusionCppEngine
+
+        stub = RichStubAdapter()
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={})
+            # Diffusers + GGUF scenario must be rejected up front before GPU acquisition
+            with self.assertRaises(ValueError):
+                rm.build_deploy_plan({
+                    "mode": "free",
+                    "accounts": ["free_a"],
+                    "scenario_id": "z-image-turbo",
+                    "warmup_mode": "diffusers_zero_build",
+                })
+
+        diff_eng = DiffusersZeroBuildEngine()
+        dep_code = diff_eng.build_deploy_script({
+            "deploy_id": "d-diff",
+            "diffusers_port": 8090,
+            "model_spec": {"mode": "checkpoint", "checkpoint_repo": "org/m", "checkpoint_file": "m.safetensors"},
+        })
+        ast.parse(dep_code)
+        self.assertIn("AutoPipelineForImage2Image", dep_code)
+        self.assertIn("AutoPipelineForInpainting", dep_code)
+        gen_code = diff_eng.build_generate_code(
+            GenerateRequest(prompt="test", mode="img2img", init_image_b64="aW5pdA==", strength=0.6),
+            {"diffusers_port": 8090},
+            "/tmp/out.png",
+        )
+        ast.parse(gen_code)
+        self.assertIn("init_image_b64", gen_code)
+
+        # All 3 engines must share nvidia-smi + /proc/meminfo hardware telemetry probe
+        for eng in (StableDiffusionCppEngine(), ComfyHeadlessEngine(), diff_eng):
+            probe = eng.build_health_probe_code({"sd_server_port": 8088, "comfy_port": 8188, "diffusers_port": 8090})
+            ast.parse(probe)
+            self.assertIn("nvidia-smi", probe)
+            self.assertIn("/proc/meminfo", probe)
+
+    def test_v111_cancel_after_acquire_releases_node_and_dead_pid_probe(self) -> None:
+        class CancelRaceStub:
+            def __init__(self) -> None:
+                self.stopped: list[tuple[str, str]] = []
+                self.rm_ref = None
+
+            def adopt_runtime(self, **_kw):
+                return {"adopted": False}
+
+            def create_runtime(self, **kw):
+                # Simulate user clicking cancel right as create_runtime succeeds
+                if self.rm_ref is not None:
+                    self.rm_ref._deploy_cancel_event.set()
+                return {"ok": True, "account": kw["account"]}
+
+            def stop_runtime(self, **kw):
+                self.stopped.append((str(kw.get("account") or ""), str(kw.get("session_name") or "")))
+                return {"ok": True}
+
+            def exec_code(self, **_kw):
+                return {"status": "ok", "stdout": ""}
+
+            def close(self) -> None:
+                pass
+
+        stub = CancelRaceStub()
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={"deploy_poll_interval_sec": 0.05})
+            stub.rm_ref = rm
+            rm.start_deploy({"mode": "free", "accounts": ["free_a"], "scenario_id": "z-image-turbo"})
+            if rm._deploy_thread:
+                rm._deploy_thread.join(timeout=3.0)
+            self.assertIn(("free_a", "image-studio"), stub.stopped)
+
+        # Verify dead-worker PID detection is wired in _launch_and_poll_remote_deploy
+        seen_codes: list[str] = []
+
+        class DeadPidStub:
+            def adopt_runtime(self, **_kw):
+                return {"adopted": True, "session_name": "image-studio"}
+
+            def exec_code(self, **kw):
+                code = str(kw.get("code") or "")
+                seen_codes.append(code)
+                if "DEPLOY_LAUNCHED:" in code:
+                    return {"status": "ok", "stdout": 'DEPLOY_LAUNCHED:{"pid": 99999}'}
+                return {
+                    "status": "ok",
+                    "stdout": 'DEPLOY_STATUS:{"stage":"failed","progress":0,"message":"远端部署进程意外退出","error":"OOMKilled"}',
+                }
+
+            def stop_runtime(self, **_kw):
+                return {"ok": True}
+
+            def close(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm2 = RuntimeManager(adapter=DeadPidStub(), data_dir=Path(tmpd), cfg={"deploy_poll_interval_sec": 0.05})
+            rm2.start_deploy({"mode": "free", "accounts": ["free_a"], "scenario_id": "z-image-turbo"})
+            if rm2._deploy_thread:
+                rm2._deploy_thread.join(timeout=3.0)
+            self.assertEqual(rm2.get_public_status()["stage"], "failed")
+            self.assertTrue(any("deploy_worker.pid" in c for c in seen_codes))
+            self.assertTrue(any("/proc/" in c for c in seen_codes))
+
 
 if __name__ == "__main__":
     unittest.main()

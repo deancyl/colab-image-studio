@@ -7,9 +7,9 @@ import textwrap
 from typing import Any, Dict, List
 
 try:
-    from .engine_base import GenerateRequest, ImageEngineAdapter
+    from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code
 except (ImportError, ValueError):
-    from core.engine_base import GenerateRequest, ImageEngineAdapter  # type: ignore
+    from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code  # type: ignore
 
 ALLOWED_SAMPLERS = frozenset({
     "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "lcm", "ddim_trailing", "tcd"
@@ -49,9 +49,21 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
     engine_id = "sd-cpp"
 
     def build_deploy_script(self, plan: Dict[str, Any]) -> str:
-        cfg_json = json.dumps(plan, ensure_ascii=False)
+        spec = plan.get("model_spec") or {}
+        cli_template = build_sdcpp_cli_args({
+            "sd_server_port": int(plan.get("sd_server_port") or 8088),
+            "model_mode": str(spec.get("mode") or "diffusion_model"),
+            "vae_path": bool(spec.get("vae_repo") or spec.get("vae_url")),
+            "llm_path": bool(spec.get("llm_repo") or spec.get("llm_url")),
+            "diffusion_fa": bool(plan.get("diffusion_fa", True)),
+            "offload_to_cpu": bool(plan.get("offload_to_cpu", False)),
+            "lora_dir": True,
+        }, server_mode=True)
+        plan_with_cli = dict(plan)
+        plan_with_cli["_sd_server_cli_template"] = cli_template
+        cfg_json = json.dumps(plan_with_cli, ensure_ascii=False)
         return textwrap.dedent(f"""\
-            import contextlib, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+            import contextlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -180,17 +192,37 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     )
                     with urllib.request.urlopen(init_req, timeout=30) as resp:
                         upload_uri = resp.headers.get("Location")
-                    if not upload_uri:
+                    if not upload_uri or file_size <= 0:
                         return False
+                    chunk_size = 8 * 1024 * 1024
+                    offset = 0
                     with open(src_path, "rb") as fh:
-                        put_req = urllib.request.Request(
-                            upload_uri,
-                            data=fh.read(),
-                            headers={{"Content-Length": str(file_size), "Content-Type": "application/octet-stream"}},
-                            method="PUT",
-                        )
-                        with urllib.request.urlopen(put_req, timeout=600):
-                            return True
+                        while offset < file_size:
+                            chunk = fh.read(chunk_size)
+                            if not chunk:
+                                break
+                            end = offset + len(chunk) - 1
+                            put_req = urllib.request.Request(
+                                upload_uri,
+                                data=chunk,
+                                headers={{
+                                    "Content-Length": str(len(chunk)),
+                                    "Content-Range": f"bytes {{offset}}-{{end}}/{{file_size}}",
+                                    "Content-Type": "application/octet-stream",
+                                }},
+                                method="PUT",
+                            )
+                            try:
+                                with urllib.request.urlopen(put_req, timeout=300) as put_resp:
+                                    if put_resp.status in (200, 201):
+                                        return True
+                            except urllib.error.HTTPError as he:
+                                if he.code == 308:
+                                    offset += len(chunk)
+                                    continue
+                                raise
+                            offset += len(chunk)
+                    return True
 
             def init_drive_client():
                 if not CFG.get("drive_cache_enabled") or not DRIVE_AUTH_FILE.is_file():
@@ -402,6 +434,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
             def main():
                 try:
+                    prev_status = {{}}
+                    if STATUS_FILE.is_file():
+                        with contextlib.suppress(Exception):
+                            prev_status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
                     gpu_name, arch, mem_mib = detect_gpu_arch()
                     write_status("booting", f"已就绪 GPU: {{gpu_name}} (sm_{{arch}}, {{mem_mib/1024:.2f}} GiB)", 12, {{"gpu_name": gpu_name, "mem_mib": mem_mib}})
                     drive_cli = init_drive_client()
@@ -430,7 +466,6 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
                     port = int(CFG.get("sd_server_port") or 8088)
                     # Idempotent reattach: if sd-server is already healthy with the exact same model, do not respawn (prevents OOM)
-                    prev_status = json.loads(STATUS_FILE.read_text(encoding="utf-8")) if STATUS_FILE.is_file() else {{}}
                     if prev_status.get("model_path") == str(model_path) and prev_status.get("port") == port:
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
@@ -450,20 +485,25 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     # Kill any previous sd-server
                     subprocess.run(["pkill", "-f", "sd-server"], check=False)
                     time.sleep(0.5)
-                    cmd = [str(sd_server), "--listen-ip", "127.0.0.1", "--listen-port", str(port)]
-                    if mode == "checkpoint":
-                        cmd += ["-m", str(model_path)]
-                    else:
-                        cmd += ["--diffusion-model", str(model_path)]
-                        if vae_path:
-                            cmd += ["--vae", str(vae_path)]
-                        if llm_path:
-                            cmd += ["--llm", str(llm_path)]
-                    if CFG.get("diffusion_fa", True):
-                        cmd.append("--diffusion-fa")
-                    if CFG.get("offload_to_cpu", False):
-                        cmd.append("--offload-to-cpu")
-                    cmd += ["--lora-model-dir", str(loras_dir)]
+                    tpl_args = list(CFG.get("_sd_server_cli_template") or [])
+                    repl_map = {{
+                        "{{MODEL_PATH}}": str(model_path),
+                        "{{VAE_PATH}}": str(vae_path) if vae_path else "",
+                        "{{LLM_PATH}}": str(llm_path) if llm_path else "",
+                        "{{LORA_DIR}}": str(loras_dir),
+                    }}
+                    cmd = [str(sd_server)]
+                    idx_a = 0
+                    while idx_a < len(tpl_args):
+                        tok = tpl_args[idx_a]
+                        if idx_a + 1 < len(tpl_args) and tpl_args[idx_a + 1] in repl_map:
+                            val = repl_map[tpl_args[idx_a + 1]]
+                            if val:
+                                cmd.extend([tok, val])
+                            idx_a += 2
+                            continue
+                        cmd.append(tok)
+                        idx_a += 1
 
                     write_status("starting_server", f"正在启动常驻 sd-server (端口 {{port}}) 并装载显存...", 78)
                     log_fh = open(LOG_FILE, "w", encoding="utf-8")
@@ -510,8 +550,90 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             if tag not in prompt_text:
                 prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
 
+        extra_args: Dict[str, Any] = {
+            "negative_prompt": req.negative_prompt or "",
+            "seed": int(req.seed),
+            "sample_params": {
+                "steps": int(req.steps),
+                "sample_method": sampler,
+                "guidance": {"txt_cfg": float(req.cfg_scale)},
+            },
+        }
+        use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
+        if use_edits:
+            extra_args["strength"] = float(req.strength)
+        prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"
+
+        if use_edits:
+            edit_spec = {
+                "prompt": prompt_with_extra,
+                "size": f"{int(req.width)}x{int(req.height)}",
+                "n": "1",
+                "response_format": "b64_json",
+                "init_image_b64": req.init_image_b64 or "",
+                "mask_image_b64": req.mask_image_b64 or "",
+                "seed": int(req.seed),
+            }
+            spec_json = json.dumps(edit_spec, ensure_ascii=False)
+            return textwrap.dedent(f"""\
+                import base64, json, time, urllib.request, uuid
+                from pathlib import Path
+
+                t0 = time.time()
+                spec = json.loads({spec_json!r})
+                boundary = "----ColabImageStudio" + uuid.uuid4().hex
+                chunks = []
+
+                def _add_field(name, value):
+                    chunks.append(f"--{{boundary}}\\r\\n".encode("ascii"))
+                    chunks.append(f'Content-Disposition: form-data; name="{{name}}"\\r\\n\\r\\n'.encode("utf-8"))
+                    chunks.append(str(value).encode("utf-8") + b"\\r\\n")
+
+                def _add_file(name, filename, raw_bytes):
+                    chunks.append(f"--{{boundary}}\\r\\n".encode("ascii"))
+                    chunks.append(
+                        f'Content-Disposition: form-data; name="{{name}}"; filename="{{filename}}"\\r\\n'
+                        f"Content-Type: image/png\\r\\n\\r\\n".encode("utf-8")
+                    )
+                    chunks.append(raw_bytes + b"\\r\\n")
+
+                _add_field("prompt", spec["prompt"])
+                _add_field("size", spec["size"])
+                _add_field("n", spec["n"])
+                _add_field("response_format", spec["response_format"])
+                _add_file("image[]", "init.png", base64.b64decode(spec["init_image_b64"]))
+                if spec.get("mask_image_b64"):
+                    _add_file("mask", "mask.png", base64.b64decode(spec["mask_image_b64"]))
+                chunks.append(f"--{{boundary}}--\\r\\n".encode("ascii"))
+                body = b"".join(chunks)
+
+                url = "http://127.0.0.1:{port}/v1/images/edits"
+                http_req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={{"Content-Type": f"multipart/form-data; boundary={{boundary}}"}},
+                    method="POST",
+                )
+                with urllib.request.urlopen(http_req, timeout=600) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                items = data.get("data") or []
+                if not items or not items[0].get("b64_json"):
+                    raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
+                img_bytes = base64.b64decode(items[0]["b64_json"])
+                out_path = Path({remote_out_path!r})
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(img_bytes)
+                print("IMAGE_GEN_RESULT:" + json.dumps({{
+                    "ok": True,
+                    "remote_path": str(out_path),
+                    "bytes": len(img_bytes),
+                    "elapsed_sec": round(time.time() - t0, 2),
+                    "seed": items[0].get("seed", spec.get("seed", -1)),
+                }}, ensure_ascii=False))
+            """)
+
         payload: Dict[str, Any] = {
-            "prompt": prompt_text,
+            "prompt": prompt_with_extra,
             "negative_prompt": req.negative_prompt or "",
             "size": f"{int(req.width)}x{int(req.height)}",
             "n": 1,
@@ -521,21 +643,14 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "seed": int(req.seed),
             "response_format": "b64_json",
         }
-        if req.init_image_b64:
-            payload["init_image"] = req.init_image_b64
-            payload["strength"] = float(req.strength)
-        if req.mask_image_b64:
-            payload["mask_image"] = req.mask_image_b64
-
         req_json = json.dumps(payload, ensure_ascii=False)
-        endpoint = "/v1/images/edits" if (req.init_image_b64 and req.mode in {"edit", "inpaint"}) else "/v1/images/generations"
         return textwrap.dedent(f"""\
             import base64, json, time, urllib.request
             from pathlib import Path
 
             t0 = time.time()
             payload = json.loads({req_json!r})
-            url = "http://127.0.0.1:{port}{endpoint}"
+            url = "http://127.0.0.1:{port}/v1/images/generations"
             body = json.dumps(payload).encode("utf-8")
             http_req = urllib.request.Request(url, data=body, headers={{"Content-Type": "application/json"}}, method="POST")
             with urllib.request.urlopen(http_req, timeout=600) as resp:
@@ -558,62 +673,4 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
     def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
         port = int(plan.get("sd_server_port") or 8088)
-        return textwrap.dedent(f"""\
-            import json, shutil, subprocess, urllib.request
-            from pathlib import Path
-
-            status_path = Path("/content/colab_image_studio/deploy_status.json")
-            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
-            server_ok = False
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:{port}/v1/models", timeout=2.0) as r:
-                    server_ok = (r.status == 200)
-            except Exception:
-                server_ok = False
-
-            gpu_info = {{}}
-            try:
-                out = subprocess.check_output([
-                    "nvidia-smi",
-                    "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
-                    "--format=csv,noheader,nounits"
-                ], text=True, timeout=5).strip()
-                parts = [p.strip() for p in out.splitlines()[0].split(",")]
-                gpu_info = {{
-                    "gpu_name": parts[0],
-                    "vram_used_mib": float(parts[1]),
-                    "vram_total_mib": float(parts[2]),
-                    "gpu_util_pct": float(parts[3]),
-                    "gpu_temp_c": float(parts[4]),
-                }}
-            except Exception:
-                pass
-
-            ram_info = {{}}
-            try:
-                meminfo = {{}}
-                for line in Path("/proc/meminfo").read_text().splitlines():
-                    k, v = line.split(":", 1)
-                    meminfo[k.strip()] = int(v.strip().split()[0])
-                total_kb = meminfo.get("MemTotal", 0)
-                avail_kb = meminfo.get("MemAvailable", 0)
-                ram_info = {{
-                    "ram_total_gib": round(total_kb / (1024 * 1024), 2),
-                    "ram_used_gib": round((total_kb - avail_kb) / (1024 * 1024), 2),
-                }}
-            except Exception:
-                pass
-
-            du = shutil.disk_usage("/content")
-            disk_info = {{
-                "disk_total_gib": round(du.total / (1024 ** 3), 2),
-                "disk_used_gib": round(du.used / (1024 ** 3), 2),
-            }}
-            print("TELEMETRY_JSON:" + json.dumps({{
-                "status": status,
-                "server_ok": server_ok,
-                "gpu": gpu_info,
-                "ram": ram_info,
-                "disk": disk_info,
-            }}, ensure_ascii=False))
-        """)
+        return build_common_health_probe_code(f"http://127.0.0.1:{port}/v1/models")

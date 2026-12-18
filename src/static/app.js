@@ -685,6 +685,7 @@
     const box = $("logBox");
     const rawMode = $("rawLogCheck").checked;
     const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 32;
+    const MAX_UI_LOGS = 500;
     items.forEach((it) => {
       state.logEntries.push(it);
       const div = document.createElement("div");
@@ -692,6 +693,12 @@
       div.textContent = `[${it.ts}] ${rawMode ? it.raw : it.plain}`;
       box.appendChild(div);
     });
+    if (state.logEntries.length > MAX_UI_LOGS) {
+      state.logEntries = state.logEntries.slice(-MAX_UI_LOGS);
+    }
+    while (box.children.length > MAX_UI_LOGS) {
+      box.removeChild(box.firstChild);
+    }
     const last = items[items.length - 1];
     $("logSummaryHint").textContent = last ? last.plain : "";
     if (nearBottom && !$("pauseScrollCheck").checked && !hasActiveSelectionIn(box)) {
@@ -770,9 +777,16 @@
       btnDel.className = "btn xs ghost";
       btnDel.textContent = "删除";
       btnDel.onclick = async () => {
-        await api(`/api/gallery/${encodeURIComponent(it.id)}`, { method: "DELETE" });
-        state.gallery = state.gallery.filter((x) => x.id !== it.id);
-        renderGallery();
+        const ok = await confirmModal("删除本地图片", "确定永久删除这张已生成的本地原图吗？此操作无法撤销。");
+        if (!ok) return;
+        try {
+          await api(`/api/gallery/${encodeURIComponent(it.id)}`, { method: "DELETE" });
+          state.gallery = state.gallery.filter((x) => x.id !== it.id);
+          renderGallery();
+          toast("已删除图片。", "ok");
+        } catch (e) {
+          toast(`删除失败: ${e.message}`, "error");
+        }
       };
 
       acts.append(btnReuse, btnI2I, btnDel);
@@ -903,29 +917,48 @@
 
     const btn = $("btnGenerate");
     btn.disabled = true;
+    const totalCount = mode === "comfy_workflow" ? 1 : Math.max(1, body.batch_count || 1);
+    const baseSeed = body.seed;
+    const generatedItems = [];
     $("genBtnText").textContent = "云端 GPU 正在绘制中...";
     $("stageEmpty").classList.add("hidden");
     $("stageMainImg").classList.add("hidden");
     $("stageLoading").classList.remove("hidden");
-    $("stageLoadingText").textContent = `正在生成 ${body.batch_count} 张图像 (${body.width}×${body.height})...`;
 
     try {
-      const res = await api("/api/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (res.items && res.items.length) {
-        state.gallery = [...res.items.slice().reverse(), ...state.gallery];
-        renderGallery();
-        renderBatchStrip(res.items);
-        showStageItem(res.items[0]);
+      for (let i = 0; i < totalCount; i += 1) {
+        const stepBody = {
+          ...body,
+          batch_count: 1,
+          seed: baseSeed >= 0 ? baseSeed + i : -1,
+        };
+        $("stageLoadingText").textContent =
+          totalCount > 1
+            ? `正在生成第 ${i + 1}/${totalCount} 张图像 (${body.width}×${body.height})...`
+            : `正在生成图像 (${body.width}×${body.height})...`;
+        const res = await api("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(stepBody),
+        });
+        if (res.items && res.items.length) {
+          generatedItems.push(...res.items);
+          state.gallery = [...res.items.slice().reverse(), ...state.gallery];
+          renderGallery();
+          renderBatchStrip(generatedItems);
+          showStageItem(res.items[res.items.length - 1]);
+        }
       }
     } catch (e) {
       $("stageLoading").classList.add("hidden");
-      if (state.currentStageItem) $("stageMainImg").classList.remove("hidden");
-      else $("stageEmpty").classList.remove("hidden");
-      toast(`生成失败: ${e.message}`, "error", 5000);
+      if (generatedItems.length > 0) {
+        showStageItem(generatedItems[generatedItems.length - 1]);
+        toast(`第 ${generatedItems.length + 1}/${totalCount} 张生成失败（前 ${generatedItems.length} 张已保存至画廊）: ${e.message}`, "warn", 6000);
+      } else {
+        if (state.currentStageItem) $("stageMainImg").classList.remove("hidden");
+        else $("stageEmpty").classList.remove("hidden");
+        toast(`生成失败: ${e.message}`, "error", 5000);
+      }
     } finally {
       btn.disabled = false;
       $("genBtnText").textContent = "开始生成图像";
@@ -962,6 +995,33 @@
         $("engineSelect").value = "sd-cpp";
       }
     }
+    if (syncEngine && next === "diffusers_zero_build") {
+      const sc = getSelectedScenario();
+      if (sc && sc.model_spec && sc.model_spec.mode !== "checkpoint") {
+        toast("提示：Diffusers 免编译仅支持 SDXL 单文件权重（如「二次元 / Illustrious XL」），当前 GGUF 场景建议用「极速预编译」。", "warn", 5200);
+      }
+    }
+  }
+
+  function syncIdleMinutesInput() {
+    const isPro = $("modeSelect").value === "pro";
+    const val = isPro
+      ? (state.config.pro_idle_stop_minutes ?? 15)
+      : (state.config.free_idle_stop_minutes ?? 20);
+    $("idleMinutesInput").value = val;
+  }
+
+  function syncSecretPlaceholders() {
+    if ($("civitaiKeyInput")) {
+      $("civitaiKeyInput").placeholder = state.config.has_civitai_api_key
+        ? "已安全保存在本地（留空保持不变，输入新值可覆盖）"
+        : "用于拉取需登录的 Civitai 模型";
+    }
+    if ($("hfTokenInput")) {
+      $("hfTokenInput").placeholder = state.config.has_hf_token
+        ? "已安全保存在本地（留空保持不变，输入新值可覆盖）"
+        : "hf_...";
+    }
   }
 
   // ==================== 初始化 ====================
@@ -983,7 +1043,8 @@
     $("queueRetryCheck").checked = state.config.queue_retry_on_no_gpu !== false;
     $("queueMaxMinInput").value = state.config.queue_max_minutes ?? 30;
     $("driveCacheCheck").checked = state.config.drive_cache_enabled !== false;
-    $("idleMinutesInput").value = state.config.free_idle_stop_minutes ?? 20;
+    syncIdleMinutesInput();
+    syncSecretPlaceholders();
     if ($("forceRebuildCheck")) $("forceRebuildCheck").checked = Boolean(state.config.force_rebuild_engine);
     if ($("prebuiltUrlInput")) {
       $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
@@ -1012,7 +1073,7 @@
     });
     $("gpuPill").onclick = () => switchTab("compute");
     $("quickScenarioSelect").onchange = (e) => selectScenario(e.target.value, true);
-    $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); };
+    $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); syncIdleMinutesInput(); };
     $("gpuSelect").onchange = () => { syncHighMemOption(); refreshVramAssessment(); };
     document.querySelectorAll("#warmupModeGrid .warmup-card[data-warmup]").forEach((card) => {
       card.onclick = () => setWarmupMode(card.dataset.warmup, true);
@@ -1228,28 +1289,44 @@
       window.close();
     };
     $("btnSaveConfig").onclick = async () => {
-      await api("/api/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          preferred_mode: $("modeSelect").value,
-          default_engine: $("engineSelect").value,
-          warmup_mode: state.warmupMode || "release_first",
-          force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
-          prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
-          active_scenario: state.selectedScenarioId,
-          acquire_strategy: $("strategySelect").value,
-          queue_retry_on_no_gpu: $("queueRetryCheck").checked,
-          queue_max_minutes: parseInt($("queueMaxMinInput").value || "30", 10),
-          drive_cache_enabled: $("driveCacheCheck").checked,
-          drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
-          free_idle_stop_minutes: parseInt($("idleMinutesInput").value || "20", 10),
-          civitai_api_key: $("civitaiKeyInput").value.trim(),
-          hf_token: $("hfTokenInput").value.trim(),
-          selected_accounts: getSelectedAccountsWithTiers().accounts,
-        }),
-      });
-      toast("配置已原子保存到本地 config/config.json。", "ok");
+      const modeVal = $("modeSelect").value;
+      const idleVal = parseInt($("idleMinutesInput").value || (modeVal === "pro" ? "15" : "20"), 10);
+      const cfgBody = {
+        preferred_mode: modeVal,
+        default_engine: $("engineSelect").value,
+        warmup_mode: state.warmupMode || "release_first",
+        force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
+        prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
+        active_scenario: state.selectedScenarioId,
+        acquire_strategy: $("strategySelect").value,
+        queue_retry_on_no_gpu: $("queueRetryCheck").checked,
+        queue_max_minutes: parseInt($("queueMaxMinInput").value || "30", 10),
+        drive_cache_enabled: $("driveCacheCheck").checked,
+        drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
+        selected_accounts: getSelectedAccountsWithTiers().accounts,
+      };
+      if (modeVal === "pro") cfgBody.pro_idle_stop_minutes = idleVal;
+      else cfgBody.free_idle_stop_minutes = idleVal;
+      const newCivitai = $("civitaiKeyInput").value.trim();
+      const newHf = $("hfTokenInput").value.trim();
+      if (newCivitai) cfgBody.civitai_api_key = newCivitai;
+      if (newHf) cfgBody.hf_token = newHf;
+      try {
+        const res = await api("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(cfgBody),
+        });
+        if (res && res.config) {
+          state.config = res.config;
+          syncSecretPlaceholders();
+          $("civitaiKeyInput").value = "";
+          $("hfTokenInput").value = "";
+        }
+        toast("配置已原子保存到本地 config/config.json。", "ok");
+      } catch (e) {
+        toast(`保存配置失败: ${e.message}`, "error");
+      }
     };
 
     setInterval(pollLoop, 2500);

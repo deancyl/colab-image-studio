@@ -185,7 +185,7 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
     if action == "__ping__":
         return {"ok": True, "pid": os.getpid()}
 
-    if action in {"create_runtime", "exec_code", "exec_file"}:
+    if action in {"create_runtime", "exec_code"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 1)))
         os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
 
@@ -310,19 +310,6 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
             save_images=False,
         )
 
-    if action == "exec_file":
-        return svc.exec_file(
-            local_path=str(params["local_path"]),
-            account=params.get("account") or None,
-            session_name=params.get("session_name") or None,
-            gpu=params.get("gpu") or None,
-            high_mem=bool(params.get("high_mem", False)),
-            auto_create=bool(params.get("auto_create", True)),
-            timeout_sec=float(params.get("timeout_sec", 180.0)),
-            env=params.get("env") or None,
-            save_images=False,
-        )
-
     if action == "login_start":
         return svc.auth_manager.start_login(
             account_hint=params.get("account_hint") or None,
@@ -349,32 +336,6 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
         if not acct:
             raise ValueError("set_default_account requires account")
         return svc.set_default_account(acct)
-
-    if action == "probe_account_eligibility":
-        from pydantic import BaseModel, ConfigDict
-
-        class _RawCcu(BaseModel):
-            model_config = ConfigDict(extra="allow")
-
-        acct_name = str(params.get("account") or "").strip()
-        gpu_want = str(params.get("gpu") or "T4").strip().upper() or "T4"
-        if not acct_name:
-            raise ValueError("probe_account_eligibility requires account")
-        cli = svc._client_factory(acct_name)
-        raw_obj = cli._issue_request(f"{cli.colab_domain}/tun/m/ccu-info", schema=_RawCcu)
-        raw_d = raw_obj.model_dump() if hasattr(raw_obj, "model_dump") else {}
-        elig_gpus = [str(g).upper() for g in (raw_d.get("eligibleGpus") or [])]
-        inelig_gpus = [str(g).upper() for g in (raw_d.get("ineligibleGpus") or [])]
-        return {
-            "ok": True,
-            "account": acct_name,
-            "gpu": gpu_want,
-            "eligible_gpus": elig_gpus,
-            "ineligible_gpus": inelig_gpus,
-            "gpu_eligible": (gpu_want in elig_gpus) if (elig_gpus or inelig_gpus) else True,
-            "assignments_count": int(raw_d.get("assignmentsCount") or 0),
-            "ccu_balance": float(raw_d.get("currentBalance") or 0.0),
-        }
 
     if action == "prepare_drive_cache":
         import urllib.error as _uerr

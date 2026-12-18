@@ -1,5 +1,15 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.1 (2026-12-18)
+
+- **全量 `/ponytail-audit` 审计修复（17 项全部闭环）**：
+  - 修复画廊/托盘打开目录指向空 `data/gallery`（统一至 `data/outputs`）与托盘「仅退出本地」残留 `app.pid`/`active_port.txt`；
+  - Drive 上传升级为 8 MiB `Content-Range` 分块续传防 Colab OOM；修复 `sd-cpp` 同模型热机附着读旧状态顺序；`sd-cpp` 图生图/局部重绘/改图对齐 `multipart/form-data` + `<sd_cpp_extra_args>`；
+  - `DiffusersZeroBuildEngine` 前置拦截不兼容 GGUF 场景并补齐 `img2img`/`inpaint`（`from_pipe` 零拷贝复用权重）；三引擎共享 `build_common_health_probe_code()` 硬件遥测；
+  - `/api/bootstrap` 与 `/api/config` 脱敏 `civitai_api_key`/`hf_token` 且空提交不覆盖旧密钥；连画改为前端逐张出图；Pro/Free 空闲释放配置双向同步；画廊删除加二次确认；前端日志限 500 条；
+  - 远端 `deploy_worker.pid` 存活探测（崩溃/OOM 立刻报错）；抢卡取消即时归还刚抢到的节点；清理零调用死代码与废弃配置项。
+- **测试**：全量单测增至 **36/36** 通过。
+
 ## v1.1.0 (2026-12-18)
 
 - **3 种云端环境预热选项（大白话利弊对比）**：支持「⚡ 极速预编译（Drive → GitHub Release 烟测 → 源码编译回退）」「🔧 最新源码现场编译（含强制忽略缓存重编）」「🚀 PyTorch Diffusers 免编译（`DiffusersZeroBuildEngine`，复用 Colab PyTorch+CUDA，0 编译秒启，适合 SDXL）」。

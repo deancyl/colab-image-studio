@@ -7,9 +7,9 @@ import textwrap
 from typing import Any, Dict
 
 try:
-    from .engine_base import GenerateRequest, ImageEngineAdapter
+    from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code
 except (ImportError, ValueError):
-    from core.engine_base import GenerateRequest, ImageEngineAdapter  # type: ignore
+    from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code  # type: ignore
 
 
 def validate_comfy_workflow_json(workflow: Any) -> Dict[str, Any]:
@@ -132,29 +132,20 @@ class ComfyHeadlessEngine(ImageEngineAdapter):
 
     def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
         port = int(plan.get("comfy_port") or 8188)
-        return textwrap.dedent(f"""\
-            import json, urllib.request
-            from pathlib import Path
-
-            status_path = Path("/content/colab_image_studio/deploy_status.json")
-            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
-            ok = False
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:{port}/system_stats", timeout=2.0) as r:
-                    ok = (r.status == 200)
-            except Exception:
-                ok = False
-            print("TELEMETRY_JSON:" + json.dumps({{"status": status, "server_ok": ok, "gpu": {{}}, "ram": {{}}, "disk": {{}}}}, ensure_ascii=False))
-        """)
+        return build_common_health_probe_code(f"http://127.0.0.1:{port}/system_stats")
 
 
 _DIFFUSERS_SERVER_SOURCE = '''import base64, io, os, time
+from typing import Optional
 import torch
-from fastapi import FastAPI
+from PIL import Image
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI()
 PIPE = None
+PIPE_I2I = None
+PIPE_INPAINT = None
 PIPE_META = {"model_path": os.environ.get("CIS_MODEL_PATH", ""), "model_repo": os.environ.get("CIS_MODEL_REPO", "")}
 
 def load_pipe():
@@ -181,6 +172,20 @@ def load_pipe():
     PIPE = pipe
     return PIPE
 
+def _get_i2i_pipe():
+    global PIPE_I2I
+    if PIPE_I2I is None:
+        from diffusers import AutoPipelineForImage2Image
+        PIPE_I2I = AutoPipelineForImage2Image.from_pipe(load_pipe())
+    return PIPE_I2I
+
+def _get_inpaint_pipe():
+    global PIPE_INPAINT
+    if PIPE_INPAINT is None:
+        from diffusers import AutoPipelineForInpainting
+        PIPE_INPAINT = AutoPipelineForInpainting.from_pipe(load_pipe())
+    return PIPE_INPAINT
+
 class GenPayload(BaseModel):
     prompt: str
     negative_prompt: str = ""
@@ -189,6 +194,10 @@ class GenPayload(BaseModel):
     steps: int = 24
     cfg_scale: float = 6.5
     seed: int = -1
+    mode: str = "txt2img"
+    strength: float = 0.75
+    init_image_b64: Optional[str] = None
+    mask_image_b64: Optional[str] = None
 
 @app.get("/health")
 def health():
@@ -196,18 +205,46 @@ def health():
 
 @app.post("/generate")
 def generate(req: GenPayload):
-    pipe = load_pipe()
+    if req.mode == "edit":
+        raise HTTPException(status_code=400, detail="PyTorch Diffusers 免编译模式暂不支持自然语言指令改图，请切回 sd-cpp + Qwen-Image-Edit 场景")
     seed = req.seed if req.seed >= 0 else int(time.time() * 1000) % 2147483647
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    res = pipe(
-        prompt=req.prompt,
-        negative_prompt=req.negative_prompt or None,
-        width=req.width,
-        height=req.height,
-        num_inference_steps=req.steps,
-        guidance_scale=req.cfg_scale,
-        generator=gen,
-    )
+    if req.mode == "inpaint" and req.init_image_b64 and req.mask_image_b64:
+        init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
+        mask_img = Image.open(io.BytesIO(base64.b64decode(req.mask_image_b64))).convert("L").resize((req.width, req.height))
+        res = _get_inpaint_pipe()(
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt or None,
+            image=init_img,
+            mask_image=mask_img,
+            width=req.width,
+            height=req.height,
+            strength=req.strength,
+            num_inference_steps=req.steps,
+            guidance_scale=req.cfg_scale,
+            generator=gen,
+        )
+    elif req.mode == "img2img" and req.init_image_b64:
+        init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
+        res = _get_i2i_pipe()(
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt or None,
+            image=init_img,
+            strength=req.strength,
+            num_inference_steps=req.steps,
+            guidance_scale=req.cfg_scale,
+            generator=gen,
+        )
+    else:
+        res = load_pipe()(
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt or None,
+            width=req.width,
+            height=req.height,
+            num_inference_steps=req.steps,
+            guidance_scale=req.cfg_scale,
+            generator=gen,
+        )
     img = res.images[0]
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -341,6 +378,10 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             "steps": int(req.steps),
             "cfg_scale": float(req.cfg_scale),
             "seed": int(req.seed),
+            "mode": str(req.mode or "txt2img"),
+            "strength": float(req.strength),
+            "init_image_b64": req.init_image_b64,
+            "mask_image_b64": req.mask_image_b64,
         }, ensure_ascii=False)
         return textwrap.dedent(f"""\
             import base64, json, time, urllib.request
@@ -370,20 +411,7 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
 
     def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
         port = int(plan.get("diffusers_port") or 8090)
-        return textwrap.dedent(f"""\
-            import json, urllib.request
-            from pathlib import Path
-
-            status_path = Path("/content/colab_image_studio/deploy_status.json")
-            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
-            ok = False
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:{port}/health", timeout=2.0) as r:
-                    ok = (r.status == 200)
-            except Exception:
-                ok = False
-            print("TELEMETRY_JSON:" + json.dumps({{"status": status, "server_ok": ok, "gpu": {{}}, "ram": {{}}, "disk": {{}}}}, ensure_ascii=False))
-        """)
+        return build_common_health_probe_code(f"http://127.0.0.1:{port}/health")
 
 
 def get_engine_adapter(engine_id: str) -> ImageEngineAdapter:

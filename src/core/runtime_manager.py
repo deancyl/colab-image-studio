@@ -386,6 +386,12 @@ class RuntimeManager:
                     model_spec["diffusion_repo"] = parsed["value"]
                     model_spec["diffusion_file"] = custom_file
 
+        if engine == "diffusers" and model_spec.get("mode") != "checkpoint" and not model_spec.get("diffusers_repo"):
+            raise ValueError(
+                "PyTorch Diffusers 免编译模式仅支持 SDXL 单文件 Checkpoint（如「二次元 / Illustrious XL」或自定义 .safetensors 直链）；"
+                "当前场景使用 GGUF 专用权重，请改选「极速预编译」或「最新源码编译」。"
+            )
+
         accounts = [str(a).strip() for a in (payload.get("accounts") or []) if str(a).strip()]
         if not accounts:
             raise ValueError("请至少选择一个已登录的 Google Colab 账号")
@@ -416,7 +422,6 @@ class RuntimeManager:
             "offload_to_cpu": bool(payload.get("offload_to_cpu", scenario.get("offload_to_cpu", False))),
             "drive_cache_enabled": bool(payload.get("drive_cache_enabled", self.cfg.get("drive_cache_enabled", True))),
             "drive_cache_account": str(payload.get("drive_cache_account") or self.cfg.get("drive_cache_account") or "auto").strip(),
-            "drive_cache_dir": str(payload.get("drive_cache_dir") or self.cfg.get("drive_cache_dir") or "/content/drive/MyDrive/ColabImageStudio"),
             "sd_server_port": int(self.cfg.get("sd_server_port") or 8088),
             "comfy_port": int(self.cfg.get("comfy_port") or 8188),
             "civitai_api_key": str(payload.get("civitai_api_key") or self.cfg.get("civitai_api_key") or "").strip(),
@@ -661,6 +666,8 @@ class RuntimeManager:
         queue_limit_sec = int(plan.get("queue_max_minutes") or 30) * 60
 
         try:
+            acc = ""
+            sess = ""
             while not self._is_cancelled(gen, cancel_ev):
                 retry_round += 1
                 try:
@@ -696,6 +703,8 @@ class RuntimeManager:
                         time.sleep(0.25)
 
             if self._is_cancelled(gen, cancel_ev):
+                if acc:
+                    self._safe_stop_runtime(acc, sess, reason="部署已取消，自动归还刚抢到的节点")
                 return
 
             self._update_state(account=acc, session_name=sess, stage="booting", progress=12, message=f"已在 [{acc}] 上挂载 {plan['gpu']}，正在准备无头 Drive 缓存与部署脚本...")
@@ -781,6 +790,7 @@ class RuntimeManager:
             f"script.write_text({deploy_code!r}, encoding='utf-8')\n"
             "logf = open(wd / 'deploy_worker.log', 'w', encoding='utf-8')\n"
             "p = subprocess.Popen([sys.executable, str(script)], stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
+            "(wd / 'deploy_worker.pid').write_text(str(p.pid), encoding='utf-8')\n"
             "print('DEPLOY_LAUNCHED:' + json.dumps({'pid': p.pid}))\n"
         )
         launch_res = self._run_with_transient_retry(
@@ -794,8 +804,16 @@ class RuntimeManager:
         poll_code = (
             "import json\n"
             "from pathlib import Path\n"
-            "sf = Path('/content/colab_image_studio/deploy_status.json')\n"
+            "wd = Path('/content/colab_image_studio')\n"
+            "sf = wd / 'deploy_status.json'\n"
+            "pf = wd / 'deploy_worker.pid'\n"
+            "lf = wd / 'deploy_worker.log'\n"
             "data = json.loads(sf.read_text(encoding='utf-8')) if sf.is_file() else {'stage': 'booting', 'progress': 12, 'message': '正在初始化远端部署器...'}\n"
+            "if data.get('stage') not in ('ready', 'failed') and pf.is_file():\n"
+            "    pid_s = pf.read_text(encoding='utf-8').strip()\n"
+            "    if pid_s.isdigit() and not Path(f'/proc/{pid_s}').exists():\n"
+            "        tail = lf.read_text(encoding='utf-8', errors='replace')[-1200:] if lf.is_file() else ''\n"
+            "        data = {'stage': 'failed', 'progress': 0, 'message': '远端部署进程意外退出（可能发生 OOM 或异常崩溃）', 'error': tail or 'deploy_worker exited unexpectedly'}\n"
             "print('DEPLOY_STATUS:' + json.dumps(data, ensure_ascii=False))\n"
         )
         deadline = time.monotonic() + max_wait_sec
