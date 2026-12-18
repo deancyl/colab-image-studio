@@ -76,7 +76,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.2")
+    app = FastAPI(title="Colab Image Studio", version="1.1.3")
 
     @app.middleware("http")
     async def _no_cache_local_assets(request, call_next):

@@ -63,7 +63,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         plan_with_cli["_sd_server_cli_template"] = cli_template
         cfg_json = json.dumps(plan_with_cli, ensure_ascii=False)
         return textwrap.dedent(f"""\
-            import contextlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+            import contextlib, glob, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -239,17 +239,39 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 except Exception:
                     return None
 
+            def _cuda_env():
+                env = os.environ.copy()
+                cur = env.get("LD_LIBRARY_PATH", "")
+                sys_paths = [
+                    "/usr/lib64-nvidia",
+                    "/usr/local/cuda/lib64",
+                    "/usr/local/cuda/targets/x86_64-linux/lib",
+                    "/usr/lib/x86_64-linux-gnu",
+                ]
+                py_nvidia = sorted(set(glob.glob("/usr/local/lib/python*/dist-packages/nvidia/*/lib")))
+                parts = []
+                for p in sys_paths + ([cur] if cur else []) + py_nvidia:
+                    for item in str(p).split(":"):
+                        item = item.strip()
+                        if item and item not in parts and os.path.isdir(item):
+                            parts.append(item)
+                env["LD_LIBRARY_PATH"] = ":".join(parts)
+                return env
+
             def verify_sdcpp_binaries(sd_server, sd_cli=None):
                 if not sd_server.is_file():
-                    return False
+                    return False, "sd-server binary missing"
                 try:
                     os.chmod(sd_server, 0o755)
                     if sd_cli and sd_cli.is_file():
                         os.chmod(sd_cli, 0o755)
-                    r = subprocess.run([str(sd_server), "--help"], capture_output=True, timeout=10)
-                    return r.returncode == 0
-                except Exception:
-                    return False
+                    r = subprocess.run([str(sd_server), "--help"], capture_output=True, timeout=10, env=_cuda_env())
+                    if r.returncode == 0:
+                        return True, ""
+                    err = (r.stderr or r.stdout or b"").decode("utf-8", errors="replace").strip().replace("\\n", " ")[:180]
+                    return False, f"rc={{r.returncode}} {{err}}"
+                except Exception as exc:
+                    return False, f"{{type(exc).__name__}}: {{exc}}"
 
             def ensure_sdcpp_binaries(arch, drive_cli):
                 bin_dir = WORK_DIR / "bin"
@@ -259,9 +281,12 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 warmup_mode = str(CFG.get("warmup_mode") or "release_first").strip().lower()
                 force_rebuild = bool(CFG.get("force_rebuild_engine", False))
                 prebuilt_tpl = str(CFG.get("prebuilt_release_url_template") or "").strip()
+                fallback_reason = ""
 
-                if not force_rebuild and verify_sdcpp_binaries(sd_server, sd_cli):
-                    return sd_server, sd_cli
+                if not force_rebuild:
+                    ok_bin, _ = verify_sdcpp_binaries(sd_server, sd_cli)
+                    if ok_bin:
+                        return sd_server, sd_cli
 
                 tar_name = f"sd-cpp-sm{{arch}}.tar.gz"
                 local_tar = WORK_DIR / tar_name
@@ -273,11 +298,14 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                             run_cmd(["tar", "-xzf", str(local_tar), "-C", str(bin_dir)])
                             with contextlib.suppress(OSError):
                                 local_tar.unlink()
-                            if verify_sdcpp_binaries(sd_server, sd_cli):
+                            ok_drv, err_drv = verify_sdcpp_binaries(sd_server, sd_cli)
+                            if ok_drv:
                                 return sd_server, sd_cli
-                            write_status("downloading_engine", "Drive 缓存与当前容器 CUDA 不兼容，将自动重新获取...", 16)
-                    except Exception:
-                        pass
+                            fallback_reason = f"Drive 缓存烟测失败: {{err_drv}}"
+                            print(f"[WARN] {{fallback_reason}}", flush=True)
+                            write_status("downloading_engine", f"{{fallback_reason}}，尝试 GitHub 预编译包...", 16)
+                    except Exception as exc:
+                        print(f"[WARN] Drive cache check failed: {{exc}}", flush=True)
 
                 if not force_rebuild and warmup_mode == "release_first" and prebuilt_tpl:
                     try:
@@ -285,11 +313,12 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         write_status("downloading_engine", f"正在尝试直拉 GitHub Release 预编译包 ({{tar_name}})...", 17)
                         req = urllib.request.Request(dl_url, headers={{"User-Agent": "ColabImageStudio/1.0"}})
                         tmp_tar = local_tar.with_suffix(".part")
-                        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_tar, "wb") as fh:
+                        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_tar, "wb") as fh:
                             shutil.copyfileobj(resp, fh, 1024 * 1024)
                         os.replace(tmp_tar, local_tar)
                         run_cmd(["tar", "-xzf", str(local_tar), "-C", str(bin_dir)])
-                        if verify_sdcpp_binaries(sd_server, sd_cli):
+                        ok_rel, err_rel = verify_sdcpp_binaries(sd_server, sd_cli)
+                        if ok_rel:
                             write_status("downloading_engine", f"预编译包 ({{tar_name}}) 烟测通过！免编译秒启...", 28)
                             if drive_cli:
                                 with contextlib.suppress(Exception):
@@ -299,21 +328,28 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                             return sd_server, sd_cli
                         with contextlib.suppress(OSError):
                             local_tar.unlink()
-                        write_status("downloading_engine", "GitHub 预编译包烟测未通过，自动回退最新源码编译...", 18)
-                    except Exception:
-                        write_status("downloading_engine", f"GitHub Release 暂未托管 {{tar_name}}，自动无缝回退最新源码编译...", 18)
+                        fallback_reason = f"预编译包烟测失败: {{err_rel}}"
+                        print(f"[WARN] {{fallback_reason}}", flush=True)
+                        write_status("downloading_engine", f"{{fallback_reason}}，自动回退源码编译...", 18)
+                    except Exception as exc:
+                        fallback_reason = f"预编译包拉取失败: {{type(exc).__name__}}: {{exc}}"
+                        print(f"[WARN] {{fallback_reason}}", flush=True)
+                        write_status("downloading_engine", f"{{fallback_reason}}，自动回退源码编译...", 18)
+                elif not force_rebuild and warmup_mode == "release_first" and not prebuilt_tpl:
+                    fallback_reason = "未配置预编译包 URL 模板"
 
+                reason_tag = f"（原因: {{fallback_reason}}）" if fallback_reason else ""
                 if force_rebuild:
                     write_status("downloading_engine", f"已开启「强制最新源码重编」，正在重新编译 stable-diffusion.cpp CUDA (sm_{{arch}})（T4 约 15~30 分钟）...", 18)
                 else:
-                    write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（T4 首次约 15~30 分钟，完成后自动回传至 Drive 缓存，下次秒启）...", 18)
+                    write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}}){{reason_tag}}（T4 首次约 15~30 分钟，完成后自动回传至 Drive 缓存，下次秒启）...", 18)
                 src_dir = WORK_DIR / "sd_cpp_src"
                 if not src_dir.is_dir():
-                    write_status("downloading_engine", "正在拉取 stable-diffusion.cpp 源码仓库...", 18)
+                    write_status("downloading_engine", f"正在拉取 stable-diffusion.cpp 源码仓库...{{reason_tag}}", 18)
                     run_cmd(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp", str(src_dir)])
                 build_dir = src_dir / "build"
                 build_dir.mkdir(exist_ok=True)
-                write_status("downloading_engine", f"正在配置 CMake CUDA (sm_{{arch}}) 构建环境（已裁剪无关量化模板与测试）...", 19)
+                write_status("downloading_engine", f"正在配置 CMake CUDA (sm_{{arch}}) 构建环境（已裁剪无关量化模板与测试）...{{reason_tag}}", 19)
                 cmake_cmd = [
                     "cmake", "..",
                     "-DCMAKE_BUILD_TYPE=Release",
@@ -493,8 +529,9 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         except Exception:
                             pass
 
-                    # Kill any previous sd-server
-                    subprocess.run(["pkill", "-f", "sd-server"], check=False)
+                    # Kill any previous inference engine processes to prevent cross-engine VRAM OOM
+                    for pat in ("sd-server", "diffusers_server:app", "ComfyUI/main.py"):
+                        subprocess.run(["pkill", "-f", pat], check=False)
                     time.sleep(0.5)
                     tpl_args = list(CFG.get("_sd_server_cli_template") or [])
                     repl_map = {{
@@ -518,7 +555,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
                     write_status("starting_server", f"正在启动常驻 sd-server (端口 {{port}}) 并装载显存...", 78)
                     log_fh = open(LOG_FILE, "w", encoding="utf-8")
-                    subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+                    subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True, env=_cuda_env())
 
                     ready = False
                     for _ in range(90):

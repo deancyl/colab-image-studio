@@ -56,7 +56,8 @@ class ComfyHeadlessEngine(ImageEngineAdapter):
                     subprocess.run(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", str(COMFY_DIR)], check=True)
                 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(COMFY_DIR / "requirements.txt")], check=True)
 
-                subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
+                for pat in ("sd-server", "diffusers_server:app", "ComfyUI/main.py"):
+                    subprocess.run(["pkill", "-f", pat], check=False)
                 time.sleep(0.5)
                 write_status("starting_server", "正在启动无头 ComfyUI API (127.0.0.1:{port})...", 80)
                 log_fh = open(WORK_DIR / "comfy_server.log", "w", encoding="utf-8")
@@ -81,6 +82,13 @@ class ComfyHeadlessEngine(ImageEngineAdapter):
             except Exception as exc:
                 write_status("failed", f"ComfyUI 部署失败: {{exc}}", 0, {{"error": str(exc)}})
                 raise
+            finally:
+                auth_f = WORK_DIR / ".drive_auth.json"
+                if auth_f.is_file():
+                    try:
+                        auth_f.unlink()
+                    except OSError:
+                        pass
         """)
 
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
@@ -335,7 +343,8 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
 
                 write_status("starting_server", "正在生成本地无头 Diffusers 推理服务（127.0.0.1:{port}，零公网隧道）...", 72)
                 SERVER_SCRIPT.write_text({_DIFFUSERS_SERVER_SOURCE!r}, encoding="utf-8")
-                subprocess.run(["pkill", "-f", "diffusers_server:app"], check=False)
+                for pat in ("sd-server", "diffusers_server:app", "ComfyUI/main.py"):
+                    subprocess.run(["pkill", "-f", pat], check=False)
                 time.sleep(0.5)
                 env = os.environ.copy()
                 env["CIS_MODEL_PATH"] = model_path
@@ -366,6 +375,13 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             except Exception as exc:
                 write_status("failed", f"Diffusers 部署失败: {{exc}}", 0, {{"error": str(exc)}})
                 raise
+            finally:
+                auth_f = WORK_DIR / ".drive_auth.json"
+                if auth_f.is_file():
+                    try:
+                        auth_f.unlink()
+                    except OSError:
+                        pass
         """)
 
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:

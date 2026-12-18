@@ -307,6 +307,8 @@ def build_studio_router(
         }
         for k, v in payload.items():
             if k in allowed_keys:
+                if k == "prebuilt_release_url_template" and not str(v or "").strip() and str(cfg.get(k) or "").strip():
+                    continue
                 cfg[k] = v
         # Preserve stored secrets unless a non-empty new value or explicit clear flag is sent
         for sec_key, clear_flag in (("civitai_api_key", "clear_civitai_api_key"), ("hf_token", "clear_hf_token")):
@@ -319,8 +321,12 @@ def build_studio_router(
 
     @router.get("/api/runtime/status")
     def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
+        disk_id = compute_disk_build_id(src_dir)
         return {
             "ok": True,
+            "server_pid": os.getpid(),
+            "build_id": boot_build_id,
+            "build_stale": bool(disk_id and disk_id != boot_build_id),
             "status": runtime_mgr.get_public_status(),
             "logs": runtime_mgr.get_logs(since_seq=since_seq),
         }
@@ -328,6 +334,8 @@ def build_studio_router(
     @router.post("/api/runtime/deploy")
     def api_runtime_deploy(payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
+            # Validate and launch first so invalid combinations (e.g. Diffusers + GGUF) never pollute config.json
+            status = runtime_mgr.start_deploy(payload)
             # Persist user's chosen preferences atomically (WYSIWYG state truth)
             for k in (
                 "mode",
@@ -341,6 +349,8 @@ def build_studio_router(
                 "drive_cache_account",
             ):
                 if k in payload:
+                    if k == "prebuilt_release_url_template" and not str(payload.get(k) or "").strip() and str(cfg.get(k) or "").strip():
+                        continue
                     mapped = {
                         "mode": "preferred_mode",
                         "engine": "default_engine",
@@ -350,7 +360,6 @@ def build_studio_router(
             if isinstance(payload.get("accounts"), list):
                 cfg["selected_accounts"] = payload["accounts"]
             atomic_write_json(config_file, cfg)
-            status = runtime_mgr.start_deploy(payload)
             return {"ok": True, "status": status}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -18,7 +18,7 @@ permissions:
 jobs:
   plan:
     name: Resolve target CUDA archs
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
@@ -33,9 +33,9 @@ jobs:
   build:
     name: Build CUDA sm_${{ matrix.arch }}
     needs: plan
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     container:
-      image: nvidia/cuda:12.2.2-devel-ubuntu22.04
+      image: nvidia/cuda:13.0.0-devel-ubuntu24.04
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +98,7 @@ jobs:
   publish:
     name: Publish to prebuilt-sdcpp Release
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
@@ -112,7 +112,7 @@ jobs:
         run: |
           ls -lh artifacts/
           REV="$(cat artifacts/sd_cpp_rev.txt 2>/dev/null || echo 'master')"
-          NOTES="Prebuilt \`stable-diffusion.cpp\` (\`${REV}\`) CUDA Linux x86_64 binaries compiled on Ubuntu 22.04 + CUDA 12.2 for Google Colab zero-compile startup."
+          NOTES="Prebuilt \`stable-diffusion.cpp\` (\`${REV}\`) CUDA Linux x86_64 binaries compiled on Ubuntu 24.04 + CUDA 13.0 for Google Colab zero-compile startup."
           if ! gh release view prebuilt-sdcpp --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create prebuilt-sdcpp \
               --repo "${{ github.repository }}" \

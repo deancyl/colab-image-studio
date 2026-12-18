@@ -42,6 +42,10 @@ except (ImportError, ValueError):
     )
     from core.storage_utils import append_bounded_log, atomic_write_json, safe_read_json  # type: ignore
 
+DEFAULT_PREBUILT_RELEASE_URL_TEMPLATE = (
+    "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz"
+)
+
 _DETERMINISTIC_ERR_TOKENS = (
     "syntaxerror",
     "indentationerror",
@@ -351,8 +355,8 @@ class RuntimeManager:
         force_rebuild = bool(payload.get("force_rebuild_engine", self.cfg.get("force_rebuild_engine", False)))
         prebuilt_tpl = str(
             payload.get("prebuilt_release_url_template")
-            if payload.get("prebuilt_release_url_template") is not None
-            else (self.cfg.get("prebuilt_release_url_template") or "")
+            or self.cfg.get("prebuilt_release_url_template")
+            or DEFAULT_PREBUILT_RELEASE_URL_TEMPLATE
         ).strip()
 
         engine = str(payload.get("engine") or scenario.get("engine") or "sd-cpp").strip().lower()
@@ -674,6 +678,8 @@ class RuntimeManager:
                     acc, sess = self._acquire_single_gpu_node(plan, gen, cancel_ev)
                     break
                 except Exception as exc:
+                    if self._is_cancelled(gen, cancel_ev):
+                        return
                     err_txt = str(exc)
                     if "HTTP_412_CONFLICT" in err_txt:
                         return
@@ -735,6 +741,8 @@ class RuntimeManager:
     def _prepare_and_upload_drive_auth(self, plan: Dict[str, Any], acc: str, sess: str) -> None:
         """Mint short-lived Drive OAuth token + quota project and upload ephemeral .drive_auth.json."""
         if not plan.get("drive_cache_enabled") or not hasattr(self.adapter, "prepare_drive_cache"):
+            return
+        if str(plan.get("engine") or "sd-cpp").strip().lower() != "sd-cpp":
             return
         target_acc = str(plan.get("drive_cache_account") or "auto").strip()
         try:

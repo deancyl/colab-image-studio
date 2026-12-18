@@ -181,6 +181,24 @@ def _is_transient_drive_net_err(exc: Exception) -> bool:
     return any(tok in low for tok in ("ssl", "eof", "timed out", "timeout", "connection", "proxy", "10054", "reset"))
 
 
+def _prune_stale_local_sessions(svc: Any, acct: str, assignments: Any, local_sessions: Any) -> list[Any]:
+    """Remove zombie local session records whose endpoints no longer exist on Colab."""
+    live_eps = {getattr(r, "endpoint", "") for r in (assignments or []) if getattr(r, "endpoint", "")}
+    kept: list[Any] = []
+    for sess in (local_sessions or []):
+        ep = getattr(sess, "endpoint", "")
+        if ep and ep in live_eps:
+            kept.append(sess)
+        else:
+            sname = getattr(sess, "session_name", "")
+            if sname:
+                try:
+                    svc.repo.remove_session(acct, sname)
+                except Exception:
+                    pass
+    return kept
+
+
 def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any:
     if action == "__ping__":
         return {"ok": True, "pid": os.getpid()}
@@ -211,7 +229,7 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
 
         client = svc._client_factory(acct)
         assignments = client.list_assignments()
-        local_sessions = svc.repo.list_sessions(acct)
+        local_sessions = _prune_stale_local_sessions(svc, acct, assignments, svc.repo.list_sessions(acct))
         by_ep = {s.endpoint: s for s in local_sessions}
 
         for remote in assignments:

@@ -610,6 +610,127 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             rm_custom = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={"deploy_timeout_sec": 300})
             self.assertEqual(rm_custom._resolve_deploy_timeout_sec({"engine": "sd-cpp"}), 300.0)
 
+    def test_v113_p0_p1_fixes_env_config_status_cleanup_and_cancel(self) -> None:
+        import ast
+        from fastapi.testclient import TestClient
+        from core.engine_comfy_diffusers import ComfyHeadlessEngine, DiffusersZeroBuildEngine
+        from core.engine_sdcpp import StableDiffusionCppEngine
+
+        # 1) /api/runtime/status exposes server_pid/build_id/build_stale, and /api/runtime/deploy validates BEFORE saving & keeps non-empty prebuilt URL
+        stub = RichStubAdapter()
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = Path(tmpd)
+            app, _rm, cfg = create_app(app_root=root, adapter_override=stub)
+            orig_tpl = cfg["prebuilt_release_url_template"]
+            self.assertTrue(orig_tpl.startswith("https://"))
+            client = TestClient(app)
+
+            st_res = client.get("/api/runtime/status?since_seq=0").json()
+            self.assertIn("server_pid", st_res)
+            self.assertIn("build_id", st_res)
+            self.assertIn("build_stale", st_res)
+
+            # Invalid Diffusers + GGUF combo must fail 400 WITHOUT overwriting config.json or prebuilt_release_url_template
+            bad = client.post("/api/runtime/deploy", json={
+                "mode": "free",
+                "accounts": ["free_a"],
+                "scenario_id": "z-image-turbo",
+                "warmup_mode": "diffusers_zero_build",
+                "prebuilt_release_url_template": "",
+            })
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(cfg["prebuilt_release_url_template"], orig_tpl)
+            self.assertNotEqual(cfg.get("warmup_mode"), "diffusers_zero_build")
+
+            # Empty prebuilt_release_url_template on /api/config must also preserve existing non-empty URL
+            cfg_res = client.post("/api/config", json={"prebuilt_release_url_template": ""}).json()
+            self.assertEqual(cfg_res["config"]["prebuilt_release_url_template"], orig_tpl)
+
+        # 2) sd-cpp script: _cuda_env system-first + nvidia/*/lib fallback, Popen(env=_cuda_env()), cross-engine cleanup, CMake keeps reason_tag
+        sd_script = StableDiffusionCppEngine().build_deploy_script({
+            "deploy_id": "d-113",
+            "warmup_mode": "release_first",
+            "sd_server_port": 8088,
+            "model_spec": {"mode": "checkpoint", "checkpoint_repo": "org/m", "checkpoint_file": "m.safetensors"},
+        })
+        ast.parse(sd_script)
+        self.assertIn("/usr/lib64-nvidia", sd_script)
+        self.assertIn("nvidia/*/lib", sd_script)
+        self.assertIn("env=_cuda_env()", sd_script)
+        self.assertIn("diffusers_server:app", sd_script)
+        self.assertIn("ComfyUI/main.py", sd_script)
+        self.assertIn("构建环境（已裁剪无关量化模板与测试）...{reason_tag}", sd_script)
+
+        # 3) Diffusers & ComfyUI scripts: cross-engine cleanup + finally removes .drive_auth.json
+        for eng in (ComfyHeadlessEngine(), DiffusersZeroBuildEngine()):
+            s = eng.build_deploy_script({
+                "deploy_id": "d-other",
+                "comfy_port": 8188,
+                "diffusers_port": 8090,
+                "model_spec": {"mode": "checkpoint", "checkpoint_repo": "org/m", "checkpoint_file": "m.safetensors"},
+            })
+            ast.parse(s)
+            self.assertIn("sd-server", s)
+            self.assertIn(".drive_auth.json", s)
+
+        # 4) RuntimeManager._deploy_loop must not enter queued when cancelled during acquire exception
+        class CancelExcStub:
+            def __init__(self) -> None:
+                self.rm_ref = None
+
+            def adopt_runtime(self, **_kw):
+                return {"adopted": False}
+
+            def create_runtime(self, **_kw):
+                if self.rm_ref is not None:
+                    self.rm_ref._deploy_cancel_event.set()
+                raise RuntimeError("部署已取消")
+
+            def stop_runtime(self, **_kw):
+                return {"ok": True}
+
+            def close(self) -> None:
+                pass
+
+        c_stub = CancelExcStub()
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm_c = RuntimeManager(adapter=c_stub, data_dir=Path(tmpd), cfg={"queue_retry_interval_sec": 5})
+            c_stub.rm_ref = rm_c
+            rm_c.start_deploy({"mode": "free", "accounts": ["free_a"], "scenario_id": "z-image-turbo", "queue_retry_on_no_gpu": True})
+            if rm_c._deploy_thread:
+                rm_c._deploy_thread.join(timeout=3.0)
+            self.assertNotEqual(rm_c.get_public_status()["stage"], "queued")
+
+        # 5) bridge_worker_cli adopt_runtime prunes zombie local sessions missing from remote assignments
+        from core.bridge_worker_cli import _prune_stale_local_sessions
+
+        removed: list[tuple[str, str]] = []
+
+        class _FakeSession:
+            def __init__(self, endpoint: str, session_name: str) -> None:
+                self.endpoint = endpoint
+                self.session_name = session_name
+
+        class _FakeRemote:
+            def __init__(self, endpoint: str) -> None:
+                self.endpoint = endpoint
+
+        class _FakeRepo:
+            def remove_session(self, acct: str, sess_name: str):
+                removed.append((acct, sess_name))
+
+        class _FakeSvc:
+            repo = _FakeRepo()
+
+        kept = _prune_stale_local_sessions(
+            _FakeSvc(),
+            "acct_a",
+            [_FakeRemote("ep-live")],
+            [_FakeSession("ep-dead", "image-studio"), _FakeSession("ep-live", "image-studio-2")],
+        )
+        self.assertEqual([s.endpoint for s in kept], ["ep-live"])
+        self.assertEqual(removed, [("acct_a", "image-studio")])
+
 
 if __name__ == "__main__":
     unittest.main()

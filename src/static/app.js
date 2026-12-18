@@ -50,6 +50,9 @@
     initImageDataUrl: null,
     lastLogSeq: 0,
     logEntries: [],
+    serverPid: null,
+    bootBuildId: "",
+    staleWarned: false,
     runtimeStatus: {},
     gallery: [],
     currentBatch: [],
@@ -874,6 +877,14 @@
         body: JSON.stringify(payload),
       });
       renderTelemetry(res.status);
+      const box = $("logBox");
+      if (box) {
+        const sep = document.createElement("div");
+        sep.className = "log-line log-info";
+        sep.textContent = `──────── 新部署已发起（引擎: ${payload.engine} | 预热: ${payload.warmup_mode}） ────────`;
+        box.appendChild(sep);
+        box.scrollTop = box.scrollHeight;
+      }
       toast("已发起云端算力部署，可在下方日志实时查看进度。", "ok");
     } catch (e) {
       toast(`部署启动失败: ${e.message}`, "error", 5000);
@@ -967,7 +978,29 @@
 
   async function pollLoop() {
     try {
-      const res = await api(`/api/runtime/status?since_seq=${state.lastLogSeq}`);
+      let res = await api(`/api/runtime/status?since_seq=${state.lastLogSeq}`);
+      if (res.build_id) {
+        if (state.bootBuildId && res.build_id !== state.bootBuildId) {
+          window.location.reload();
+          return;
+        }
+        state.bootBuildId = res.build_id;
+      }
+      if (res.build_stale && !state.staleWarned) {
+        state.staleWarned = true;
+        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式。", "error", 15000);
+      }
+      const pidChanged = Boolean(res.server_pid && state.serverPid && res.server_pid !== state.serverPid);
+      const seqReset = Boolean(res.logs && typeof res.logs.seq === "number" && res.logs.seq < state.lastLogSeq);
+      if (res.server_pid) state.serverPid = res.server_pid;
+      if (pidChanged || seqReset) {
+        state.lastLogSeq = 0;
+        state.logEntries = [];
+        const box = $("logBox");
+        if (box) box.innerHTML = "";
+        if ($("logSummaryHint")) $("logSummaryHint").textContent = "已重新连接新后台，正在同步实时日志...";
+        res = await api("/api/runtime/status?since_seq=0");
+      }
       renderTelemetry(res.status);
       if (res.logs && res.logs.items && res.logs.items.length) {
         state.lastLogSeq = res.logs.seq;
@@ -1050,7 +1083,15 @@
       $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
         || "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz";
     }
-    setWarmupMode(state.config.warmup_mode || "release_first", false);
+    const bootWarmup = state.config.warmup_mode
+      || (state.config.default_engine === "diffusers" ? "diffusers_zero_build" : "release_first");
+    setWarmupMode(bootWarmup, false);
+
+    api("/api/health").then((h) => {
+      if (h && h.build_stale) {
+        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式，否则新版预热模式不会生效。", "error", 15000);
+      }
+    }).catch(() => {});
 
     if (boot.colab_cli && boot.colab_cli.outdated) {
       $("cliOutdatedBanner").classList.remove("hidden");
