@@ -263,19 +263,21 @@
           <div class="stage-meta" id="stageMeta">尚未生成图像</div>
         </div>
 
-        <!-- 可折叠实时运行日志（防打断增量追加） -->
-        <details class="log-drawer" open>
-          <summary>
-            <span>实时运行日志</span>
-            <span class="muted-text" id="logSummaryHint">等待操作...</span>
-          </summary>
-          <div class="log-toolbar">
-            <label class="check-inline"><input type="checkbox" id="rawLogCheck" /> 原始技术日志</label>
-            <label class="check-inline"><input type="checkbox" id="pauseScrollCheck" /> 暂停滚底</label>
-            <button class="btn xs ghost" id="btnCopyLogs" type="button">一键复制全部日志</button>
-          </div>
-          <div class="log-box" id="logBox"></div>
-        </details>
+        <!-- 可折叠实时运行日志（防打断增量追加；切到云端算力页时自动随行挂载） -->
+        <div id="createLogHost">
+          <details class="log-drawer" id="logDrawer" open>
+            <summary>
+              <span>实时运行日志</span>
+              <span class="muted-text" id="logSummaryHint">等待操作...</span>
+            </summary>
+            <div class="log-toolbar">
+              <label class="check-inline"><input type="checkbox" id="rawLogCheck" /> 原始技术日志</label>
+              <label class="check-inline"><input type="checkbox" id="pauseScrollCheck" /> 暂停滚底</label>
+              <button class="btn xs ghost" id="btnCopyLogs" type="button">一键复制全部日志</button>
+            </div>
+            <div class="log-box" id="logBox"></div>
+          </details>
+        </div>
       </div>
     </section>
 
@@ -316,10 +318,54 @@
         <div class="t-card"><span class="t-label">空闲自动释放</span><strong id="telIdle">--</strong></div>
       </div>
 
+      <!-- 部署/算力页随行实时日志挂载点 -->
+      <div id="computeLogHost" class="mt-8"></div>
+
       <!-- 4 大模型场景卡片 -->
       <h3 class="sub-heading">选择默认模型场景</h3>
       <div class="scenario-grid" id="scenarioGrid"></div>
       <div class="vram-banner" id="vramHint">正在核算 T4 净显存预算...</div>
+
+      <!-- 3 大环境预热方式（大白话利弊对比） -->
+      <div class="warmup-head">
+        <h3 class="sub-heading">选择云端环境预热方式（3 选 1）</h3>
+        <label class="check-inline"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
+      </div>
+      <div class="warmup-grid" id="warmupModeGrid">
+        <div class="warmup-card" data-warmup="release_first" tabindex="0">
+          <div class="warmup-title-row">
+            <strong>⚡ 极速预编译（推荐 · 方案 1）</strong>
+            <span class="badge ok">3~10 秒秒启</span>
+          </div>
+          <p class="warmup-desc">优先读你的 Google Drive 缓存 → 没缓存则直拉 GitHub Release 预编译包并自动烟测 → 仍无匹配才回退源码编译。</p>
+          <div class="warmup-pros"><b>优点：</b>免去首次 8~12 分钟等待，完整保留 GGUF 低显存优势（免费 T4 跑 Z-Image / FLUX.2 / Qwen-Edit 最稳）。</div>
+          <div class="warmup-cons"><b>注意：</b>跟随预编译包版本，若想第一时间尝鲜上游最新代码，切右侧「最新源码编译」刷一次即可。</div>
+        </div>
+
+        <div class="warmup-card" data-warmup="source_compile" tabindex="0">
+          <div class="warmup-title-row">
+            <strong>🔧 最新源码现场编译（含 Drive 缓存）</strong>
+            <span class="badge">最新算子</span>
+          </div>
+          <p class="warmup-desc">拉取 stable-diffusion.cpp 最新 master 源码，按当前 GPU 架构（如 T4 sm_75）现场编译，编完自动存回共享网盘供下次秒启。</p>
+          <div class="warmup-pros"><b>优点：</b>紧跟上游最新模型与 CUDA 优化；GGUF 量化在 T4 15 GiB 显存下最省显存、最防 OOM。</div>
+          <div class="warmup-cons"><b>注意：</b>每个显卡架构首次编译（或勾选上方强制重编）需等待约 8~12 分钟，之后再开就是 3~5 秒秒启。</div>
+        </div>
+
+        <div class="warmup-card" data-warmup="diffusers_zero_build" tabindex="0">
+          <div class="warmup-title-row">
+            <strong>🚀 PyTorch Diffusers 免编译（方案 2）</strong>
+            <span class="badge warn">0 编译 · 适合 SDXL</span>
+          </div>
+          <p class="warmup-desc">直接复用 Colab 自带的 PyTorch + CUDA，20~40 秒装完轻量依赖即开跑，完全跳过 C++ 编译。</p>
+          <div class="warmup-pros"><b>优点：</b>真正 0 编译、冷启最快；对二次元 SDXL（Illustrious / NoobAI / Pony）原生权重兼容性最好。</div>
+          <div class="warmup-cons"><b>注意：</b>不走 GGUF 量化，跑超大模型（FLUX.2 / Qwen-Edit）时 T4 显存压力明显高于 sd-cpp（自动开 CPU 卸载保底）。</div>
+        </div>
+      </div>
+      <details class="warmup-adv">
+        <summary>高级：自定义预编译包 Release 地址模板（仅「极速预编译」使用，一般无需修改）</summary>
+        <input type="text" id="prebuiltUrlInput" placeholder="https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz" />
+      </details>
 
       <!-- 算力与账号配置表单 -->
       <div class="compute-grid">
@@ -409,7 +455,8 @@
           <div class="field">
             <label>底层推理引擎</label>
             <select id="engineSelect">
-              <option value="sd-cpp">stable-diffusion.cpp（主引擎 · GGUF 极速免依赖）</option>
+              <option value="sd-cpp">stable-diffusion.cpp（主引擎 · GGUF 极速低显存）</option>
+              <option value="diffusers">PyTorch Diffusers（免编译秒启 · 适合 SDXL）</option>
               <option value="comfyui">ComfyUI Headless API（进阶：下方导入工作流 JSON）</option>
             </select>
           </div>

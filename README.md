@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -11,10 +11,12 @@
 
 ## 核心特性
 
-### 1. 双引擎云端架构（零公网隧道风控）
-- **主引擎 `stable-diffusion.cpp`（`sd-server` 常驻 + `sd-cli` 兜底）**：纯 C++/CUDA 编译执行，无 Python 依赖冲突；首次按云端显卡架构（T4 `sm_75` / L4 `sm_89` / A100 `sm_80`）自动编译并缓存二进制产物与模型权重至 Google Drive，后续重连秒级恢复；同模型重连自动复用在运行中的 `sd-server`。
-- **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，不暴露任何公网 WebUI 隧道（规避 Colab 风控），支持导入标准 `workflow_api.json` 执行复杂工作流。
-- **可扩展引擎抽象 (`ImageEngineAdapter`)**：已预留 `diffusers` 等外部引擎扩展接口。
+### 1. 三引擎与 3 种云端环境预热方式（零公网隧道风控）
+在「云端算力与模型」页内置 3 套带大白话利弊说明的预热选项，按需一键切换：
+- **⚡ 极速预编译（推荐 · 方案 1）**：优先 3 秒读 Google Drive 缓存 → 没缓存则直拉 GitHub Release 预编译包并自动 `--help` 烟测 → 仍无匹配时无缝回退源码编译并回传 Drive 缓存。保留 GGUF 低显存优势且免去首次等待。
+- **🔧 最新源码现场编译（含 Drive 缓存）**：拉取 `stable-diffusion.cpp` 最新 `master` 按显卡架构（T4 `sm_75` / L4 `sm_89` / A100 `sm_80`）流式编译（每 2 秒实时汇报 `[xx%]` 与当前 `.cu` 文件进度），支持「强制忽略旧缓存重编」追新上游模型，编完自动回传 Drive 供下次 3~5 秒秒启。
+- **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务（自动开启 VAE 切片与 CPU 卸载防 OOM），真正 0 编译，特别适合二次元 SDXL 生态。
+- **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，零公网隧道风控，支持导入标准 `workflow_api.json` 执行复杂工作流。
 
 ### 2. 全场景模型生态（Free T4 15.00 GiB 精确核算）
 严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`），内置 4 套傻瓜式最优场景预设与自由自定义权重源（HuggingFace / Civitai / Google Drive）：
@@ -65,7 +67,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.0.0.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.0.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。
@@ -116,7 +118,8 @@ colab-image-studio/
 │   │   ├── studio_router.py    # 工作台核心 REST API
 │   │   └── openai_images_router.py # OpenAI 兼容 /v1/images/* API
 │   └── static/                 # 前端页面 (index.html / styles.css / app.js / canvas_mask.js)
-├── tests/                      # 30 项单元与集成回归测试
+├── tests/                      # 32 项单元与集成回归测试
+├── CHANGELOG.md                # 完整更新日志（大白话 + 技术细节）
 ├── create-shortcut.ps1         # 一键创建桌面快捷方式
 ├── requirements.txt            # Python 依赖清单
 ├── run-gui.vbs                 # 纯 ASCII 无黑框脱钩启动器

@@ -51,7 +51,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
     def build_deploy_script(self, plan: Dict[str, Any]) -> str:
         cfg_json = json.dumps(plan, ensure_ascii=False)
         return textwrap.dedent(f"""\
-            import contextlib, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request
+            import contextlib, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -207,44 +207,122 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 except Exception:
                     return None
 
+            def verify_sdcpp_binaries(sd_server, sd_cli):
+                if not (sd_server.is_file() and sd_cli.is_file()):
+                    return False
+                try:
+                    os.chmod(sd_server, 0o755)
+                    os.chmod(sd_cli, 0o755)
+                    r = subprocess.run([str(sd_server), "--help"], capture_output=True, timeout=10)
+                    return r.returncode == 0
+                except Exception:
+                    return False
+
             def ensure_sdcpp_binaries(arch, drive_cli):
                 bin_dir = WORK_DIR / "bin"
                 bin_dir.mkdir(exist_ok=True)
                 sd_server = bin_dir / "sd-server"
                 sd_cli = bin_dir / "sd-cli"
-                if sd_server.is_file() and sd_cli.is_file():
+                warmup_mode = str(CFG.get("warmup_mode") or "release_first").strip().lower()
+                force_rebuild = bool(CFG.get("force_rebuild_engine", False))
+                prebuilt_tpl = str(CFG.get("prebuilt_release_url_template") or "").strip()
+
+                if not force_rebuild and verify_sdcpp_binaries(sd_server, sd_cli):
                     return sd_server, sd_cli
 
                 tar_name = f"sd-cpp-sm{{arch}}.tar.gz"
                 local_tar = WORK_DIR / tar_name
-                if drive_cli:
+                if not force_rebuild and drive_cli:
                     try:
-                        write_status("downloading_engine", f"正在检查 Google Drive 预编译缓存 ({{tar_name}})...", 16)
+                        write_status("downloading_engine", f"正在检查 Google Drive 预编译缓存 ({{tar_name}})...", 15)
                         if drive_cli.download_file("bin", tar_name, local_tar):
-                            write_status("downloading_engine", f"命中 Drive 缓存！正在秒级解压 sd-cpp (sm_{{arch}})...", 22)
+                            write_status("downloading_engine", f"命中 Drive 缓存！正在解压并烟测 sd-cpp (sm_{{arch}})...", 22)
                             run_cmd(["tar", "-xzf", str(local_tar), "-C", str(bin_dir)])
                             with contextlib.suppress(OSError):
                                 local_tar.unlink()
-                            if sd_server.is_file() and sd_cli.is_file():
-                                os.chmod(sd_server, 0o755)
-                                os.chmod(sd_cli, 0o755)
+                            if verify_sdcpp_binaries(sd_server, sd_cli):
                                 return sd_server, sd_cli
+                            write_status("downloading_engine", "Drive 缓存与当前容器 CUDA 不兼容，将自动重新获取...", 16)
                     except Exception:
                         pass
 
-                write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 2 分钟，完成后自动回传至 Drive 缓存）...", 18)
+                if not force_rebuild and warmup_mode == "release_first" and prebuilt_tpl:
+                    try:
+                        dl_url = prebuilt_tpl.replace("{{arch}}", str(arch))
+                        write_status("downloading_engine", f"正在尝试直拉 GitHub Release 预编译包 ({{tar_name}})...", 17)
+                        req = urllib.request.Request(dl_url, headers={{"User-Agent": "ColabImageStudio/1.0"}})
+                        tmp_tar = local_tar.with_suffix(".part")
+                        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_tar, "wb") as fh:
+                            shutil.copyfileobj(resp, fh, 1024 * 1024)
+                        os.replace(tmp_tar, local_tar)
+                        run_cmd(["tar", "-xzf", str(local_tar), "-C", str(bin_dir)])
+                        if verify_sdcpp_binaries(sd_server, sd_cli):
+                            write_status("downloading_engine", f"预编译包 ({{tar_name}}) 烟测通过！免编译秒启...", 28)
+                            if drive_cli:
+                                with contextlib.suppress(Exception):
+                                    drive_cli.upload_file("bin", tar_name, local_tar)
+                            with contextlib.suppress(OSError):
+                                local_tar.unlink()
+                            return sd_server, sd_cli
+                        with contextlib.suppress(OSError):
+                            local_tar.unlink()
+                        write_status("downloading_engine", "GitHub 预编译包烟测未通过，自动回退最新源码编译...", 18)
+                    except Exception:
+                        write_status("downloading_engine", f"GitHub Release 暂未托管 {{tar_name}}，自动无缝回退最新源码编译...", 18)
+
+                if force_rebuild:
+                    write_status("downloading_engine", f"已开启「强制最新源码重编」，正在重新编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 8~12 分钟）...", 18)
+                else:
+                    write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 8~12 分钟，完成后自动回传至 Drive 缓存，下次秒启）...", 18)
                 src_dir = WORK_DIR / "sd_cpp_src"
                 if not src_dir.is_dir():
+                    write_status("downloading_engine", "正在拉取 stable-diffusion.cpp 源码仓库...", 18)
                     run_cmd(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp", str(src_dir)])
                 build_dir = src_dir / "build"
                 build_dir.mkdir(exist_ok=True)
+                write_status("downloading_engine", f"正在配置 CMake CUDA (sm_{{arch}}) 构建环境...", 19)
                 run_cmd([
                     "cmake", "..",
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DSD_CUDA=ON",
                     f"-DCMAKE_CUDA_ARCHITECTURES={{arch}}",
                 ], cwd=str(build_dir))
-                run_cmd(["cmake", "--build", ".", "--target", "sd-server", "sd-cli", "-j", str(os.cpu_count() or 2)], cwd=str(build_dir))
+
+                build_cmd = ["cmake", "--build", ".", "--target", "sd-server", "sd-cli", "-j", str(os.cpu_count() or 2)]
+                proc = subprocess.Popen(
+                    build_cmd,
+                    cwd=str(build_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                )
+                last_lines = []
+                last_emit = 0.0
+                pct_re = re.compile(r"\\[\\s*(\\d{{1,3}})%\\]\\s*(.*)")
+                assert proc.stdout is not None
+                for raw_ln in proc.stdout:
+                    ln = raw_ln.strip()
+                    if ln:
+                        last_lines.append(ln)
+                        if len(last_lines) > 40:
+                            last_lines.pop(0)
+                    m = pct_re.match(ln)
+                    now_t = time.time()
+                    if m and (now_t - last_emit >= 2.0):
+                        bpct = max(0, min(100, int(m.group(1))))
+                        detail = m.group(2).strip()
+                        short_target = detail.split("/")[-1][:42] if detail else ""
+                        mapped_pct = 19 + int(bpct * 0.11)
+                        write_status(
+                            "downloading_engine",
+                            f"正在编译 stable-diffusion.cpp CUDA (sm_{{arch}}) [{{bpct}}%] {{short_target}}（首次约 8~12 分钟）...",
+                            mapped_pct,
+                        )
+                        last_emit = now_t
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"Command failed ({{rc}}): {{' '.join(build_cmd)}}\\n" + "\\n".join(last_lines[-20:]))
 
                 for name in ("sd-server", "sd-cli"):
                     found = list(build_dir.rglob(name))

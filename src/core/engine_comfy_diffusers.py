@@ -148,9 +148,249 @@ class ComfyHeadlessEngine(ImageEngineAdapter):
         """)
 
 
+_DIFFUSERS_SERVER_SOURCE = '''import base64, io, os, time
+import torch
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+PIPE = None
+PIPE_META = {"model_path": os.environ.get("CIS_MODEL_PATH", ""), "model_repo": os.environ.get("CIS_MODEL_REPO", "")}
+
+def load_pipe():
+    global PIPE
+    if PIPE is not None:
+        return PIPE
+    from diffusers import AutoPipelineForText2Image, StableDiffusionXLPipeline
+    mp = PIPE_META["model_path"]
+    mr = PIPE_META["model_repo"]
+    if mp and os.path.isfile(mp):
+        pipe = StableDiffusionXLPipeline.from_single_file(mp, torch_dtype=torch.float16, use_safetensors=mp.endswith(".safetensors"))
+    elif mr:
+        pipe = AutoPipelineForText2Image.from_pretrained(mr, torch_dtype=torch.float16, safety_checker=None)
+    else:
+        raise RuntimeError("No diffusers model configured")
+    if hasattr(pipe, "safety_checker"):
+        pipe.safety_checker = None
+    if hasattr(pipe, "enable_vae_slicing"):
+        pipe.enable_vae_slicing()
+    if hasattr(pipe, "enable_model_cpu_offload"):
+        pipe.enable_model_cpu_offload()
+    else:
+        pipe = pipe.to("cuda")
+    PIPE = pipe
+    return PIPE
+
+class GenPayload(BaseModel):
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 1024
+    height: int = 1024
+    steps: int = 24
+    cfg_scale: float = 6.5
+    seed: int = -1
+
+@app.get("/health")
+def health():
+    return {"ok": True, "ready": PIPE is not None}
+
+@app.post("/generate")
+def generate(req: GenPayload):
+    pipe = load_pipe()
+    seed = req.seed if req.seed >= 0 else int(time.time() * 1000) % 2147483647
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    res = pipe(
+        prompt=req.prompt,
+        negative_prompt=req.negative_prompt or None,
+        width=req.width,
+        height=req.height,
+        num_inference_steps=req.steps,
+        guidance_scale=req.cfg_scale,
+        generator=gen,
+    )
+    img = res.images[0]
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return {"b64_png": base64.b64encode(buf.getvalue()).decode("ascii"), "seed": seed}
+
+load_pipe()
+'''
+
+
+class DiffusersZeroBuildEngine(ImageEngineAdapter):
+    """Zero-compile Python diffusers engine reusing Colab's preinstalled PyTorch + CUDA."""
+
+    engine_id = "diffusers"
+
+    def build_deploy_script(self, plan: Dict[str, Any]) -> str:
+        port = int(plan.get("diffusers_port") or 8090)
+        cfg_json = json.dumps(plan, ensure_ascii=False)
+        return textwrap.dedent(f"""\
+            import contextlib, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request
+            from pathlib import Path
+
+            CFG = json.loads({cfg_json!r})
+            WORK_DIR = Path("/content/colab_image_studio")
+            WORK_DIR.mkdir(parents=True, exist_ok=True)
+            STATUS_FILE = WORK_DIR / "deploy_status.json"
+            MODEL_DIR = WORK_DIR / "models"
+            MODEL_DIR.mkdir(exist_ok=True)
+            SERVER_SCRIPT = WORK_DIR / "diffusers_server.py"
+            LOG_FILE = WORK_DIR / "diffusers_server.log"
+
+            def write_status(stage, msg, progress=0, extra=None):
+                data = {{
+                    "deploy_id": CFG.get("deploy_id", ""),
+                    "engine": "diffusers",
+                    "stage": stage,
+                    "message": msg,
+                    "progress": progress,
+                    "ts": time.time(),
+                }}
+                if extra:
+                    data.update(extra)
+                tmp = STATUS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, STATUS_FILE)
+
+            try:
+                write_status("downloading_engine", "免编译模式：正在安装轻量 diffusers / accelerate 依赖（复用 Colab 原生 PyTorch+CUDA，约 20~40 秒）...", 20)
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.31.0", "transformers", "accelerate", "safetensors", "pillow", "fastapi", "uvicorn", "huggingface_hub"],
+                    check=True,
+                )
+
+                spec = CFG.get("model_spec") or {{}}
+                hf_token = str(CFG.get("hf_token") or "").strip()
+                civitai_key = str(CFG.get("civitai_api_key") or "").strip()
+                if hf_token:
+                    os.environ["HF_TOKEN"] = hf_token
+
+                model_path = ""
+                model_repo = ""
+                if spec.get("mode") == "checkpoint":
+                    write_status("downloading_model", "正在下载单文件 Checkpoint 权重（免编译直接加载）...", 45)
+                    url = str(spec.get("checkpoint_url") or "").strip()
+                    repo = str(spec.get("checkpoint_repo") or "").strip()
+                    fname = str(spec.get("checkpoint_file") or "").strip()
+                    if url:
+                        out_name = url.split("?")[0].rstrip("/").split("/")[-1] or "model.safetensors"
+                        if not out_name.endswith((".safetensors", ".ckpt")):
+                            out_name += ".safetensors"
+                        dst = MODEL_DIR / out_name
+                        if not dst.is_file() or dst.stat().st_size < 1024 * 1024:
+                            dl_url = url
+                            if "civitai.com" in dl_url and civitai_key and "token=" not in dl_url:
+                                dl_url += ("&" if "?" in dl_url else "?") + "token=" + urllib.parse.quote(civitai_key)
+                            req = urllib.request.Request(dl_url, headers={{"User-Agent": "ColabImageStudio/1.0"}})
+                            tmp = dst.with_suffix(".part")
+                            with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as fh:
+                                shutil.copyfileobj(resp, fh, 1024 * 1024)
+                            os.replace(tmp, dst)
+                        model_path = str(dst)
+                    elif repo and fname:
+                        from huggingface_hub import hf_hub_download
+                        model_path = str(hf_hub_download(repo_id=repo, filename=fname, local_dir=str(MODEL_DIR), token=hf_token or None))
+                else:
+                    model_repo = str(spec.get("diffusers_repo") or spec.get("diffusion_repo") or "").strip()
+                    if not model_repo:
+                        raise RuntimeError("当前场景使用 GGUF 专用权重，建议切换「极速预编译」或「最新源码编译」以获得最佳 T4 显存体验")
+
+                write_status("starting_server", "正在生成本地无头 Diffusers 推理服务（127.0.0.1:{port}，零公网隧道）...", 72)
+                SERVER_SCRIPT.write_text({_DIFFUSERS_SERVER_SOURCE!r}, encoding="utf-8")
+                subprocess.run(["pkill", "-f", "diffusers_server:app"], check=False)
+                time.sleep(0.5)
+                env = os.environ.copy()
+                env["CIS_MODEL_PATH"] = model_path
+                env["CIS_MODEL_REPO"] = model_repo
+                log_fh = open(LOG_FILE, "w", encoding="utf-8")
+                subprocess.Popen(
+                    [sys.executable, "-m", "uvicorn", "diffusers_server:app", "--host", "127.0.0.1", "--port", "{port}"],
+                    cwd=str(WORK_DIR),
+                    env=env,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                ready = False
+                for _ in range(90):
+                    time.sleep(2.0)
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:{port}/health", timeout=3.0) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        pass
+                if not ready:
+                    tail = LOG_FILE.read_text(encoding="utf-8", errors="replace")[-1200:] if LOG_FILE.is_file() else ""
+                    raise RuntimeError(f"Diffusers 本地服务启动超时:\\n{{tail}}")
+                write_status("ready", "PyTorch Diffusers 免编译推理引擎已就绪（零隧道直连）", 100, {{"port": {port}}})
+            except Exception as exc:
+                write_status("failed", f"Diffusers 部署失败: {{exc}}", 0, {{"error": str(exc)}})
+                raise
+        """)
+
+    def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
+        port = int(plan.get("diffusers_port") or 8090)
+        body_json = json.dumps({
+            "prompt": req.prompt,
+            "negative_prompt": req.negative_prompt,
+            "width": int(req.width),
+            "height": int(req.height),
+            "steps": int(req.steps),
+            "cfg_scale": float(req.cfg_scale),
+            "seed": int(req.seed),
+        }, ensure_ascii=False)
+        return textwrap.dedent(f"""\
+            import base64, json, time, urllib.request
+            from pathlib import Path
+
+            t0 = time.time()
+            req = urllib.request.Request(
+                "http://127.0.0.1:{port}/generate",
+                data={body_json!r}.encode("utf-8"),
+                headers={{"Content-Type": "application/json"}},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw = base64.b64decode(data["b64_png"])
+            dst = Path({remote_out_path!r})
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+            print("IMAGE_GEN_RESULT:" + json.dumps({{
+                "ok": True,
+                "remote_path": str(dst),
+                "bytes": len(raw),
+                "elapsed_sec": round(time.time() - t0, 2),
+                "seed": int(data.get("seed", {int(req.seed)})),
+            }}, ensure_ascii=False))
+        """)
+
+    def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
+        port = int(plan.get("diffusers_port") or 8090)
+        return textwrap.dedent(f"""\
+            import json, urllib.request
+            from pathlib import Path
+
+            status_path = Path("/content/colab_image_studio/deploy_status.json")
+            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
+            ok = False
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:{port}/health", timeout=2.0) as r:
+                    ok = (r.status == 200)
+            except Exception:
+                ok = False
+            print("TELEMETRY_JSON:" + json.dumps({{"status": status, "server_ok": ok, "gpu": {{}}, "ram": {{}}, "disk": {{}}}}, ensure_ascii=False))
+        """)
+
+
 def get_engine_adapter(engine_id: str) -> ImageEngineAdapter:
     key = str(engine_id or "sd-cpp").strip().lower()
     if key == "comfyui":
         return ComfyHeadlessEngine()
+    if key == "diffusers":
+        return DiffusersZeroBuildEngine()
     from .engine_sdcpp import StableDiffusionCppEngine
     return StableDiffusionCppEngine()

@@ -345,8 +345,22 @@ class RuntimeManager:
         high_mem = normalize_high_mem(gpu, bool(payload.get("high_mem", False)))
 
         scenario = get_scenario(str(payload.get("scenario_id") or "z-image-turbo"))
+        warmup_mode = str(payload.get("warmup_mode") or self.cfg.get("warmup_mode") or "release_first").strip().lower()
+        if warmup_mode not in {"release_first", "source_compile", "diffusers_zero_build"}:
+            warmup_mode = "release_first"
+        force_rebuild = bool(payload.get("force_rebuild_engine", self.cfg.get("force_rebuild_engine", False)))
+        prebuilt_tpl = str(
+            payload.get("prebuilt_release_url_template")
+            if payload.get("prebuilt_release_url_template") is not None
+            else (self.cfg.get("prebuilt_release_url_template") or "")
+        ).strip()
+
         engine = str(payload.get("engine") or scenario.get("engine") or "sd-cpp").strip().lower()
-        if engine not in {"sd-cpp", "comfyui"}:
+        if engine not in {"sd-cpp", "comfyui", "diffusers"}:
+            engine = "sd-cpp"
+        if warmup_mode == "diffusers_zero_build" and engine != "comfyui":
+            engine = "diffusers"
+        elif engine == "diffusers" and warmup_mode != "diffusers_zero_build":
             engine = "sd-cpp"
 
         model_spec = dict(scenario.get("model_spec") or {})
@@ -391,6 +405,10 @@ class RuntimeManager:
             "gpu": gpu,
             "high_mem": high_mem,
             "engine": engine,
+            "warmup_mode": warmup_mode,
+            "force_rebuild_engine": force_rebuild,
+            "prebuilt_release_url_template": prebuilt_tpl,
+            "diffusers_port": int(self.cfg.get("diffusers_port") or 8090),
             "scenario_id": scenario["id"],
             "scenario": scenario,
             "model_spec": model_spec,

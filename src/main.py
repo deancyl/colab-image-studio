@@ -28,6 +28,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "preferred_mode": "free",
     "default_session_name": "image-studio",
     "default_engine": "sd-cpp",
+    "warmup_mode": "release_first",
+    "force_rebuild_engine": False,
+    "prebuilt_release_url_template": "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz",
     "active_scenario": "z-image-turbo",
     "acquire_strategy": "sequential",
     "queue_retry_on_no_gpu": True,
@@ -40,6 +43,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "drive_quota_projects": {},
     "sd_server_port": 8088,
     "comfy_port": 8188,
+    "diffusers_port": 8090,
     "civitai_api_key": "",
     "hf_token": "",
     "selected_accounts": [],
@@ -73,7 +77,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.0.0")
+    app = FastAPI(title="Colab Image Studio", version="1.1.0")
     app.include_router(
         build_studio_router(
             app_id=APP_ID,

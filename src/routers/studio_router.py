@@ -268,7 +268,11 @@ def build_studio_router(
                 merged.update(res["quota_map_updates"])
                 cfg["drive_quota_projects"] = merged
                 atomic_write_json(config_file, cfg)
-            return res if isinstance(res, dict) else {"ok": False, "enabled": False, "reason": "无效返回"}
+            if isinstance(res, dict):
+                safe_res = dict(res)
+                safe_res.pop("access_token", None)
+                return safe_res
+            return {"ok": False, "enabled": False, "reason": "无效返回"}
         except Exception as exc:
             return {"ok": False, "enabled": False, "reason": str(exc)}
 
@@ -278,6 +282,9 @@ def build_studio_router(
             "preferred_mode",
             "default_session_name",
             "default_engine",
+            "warmup_mode",
+            "force_rebuild_engine",
+            "prebuilt_release_url_template",
             "active_scenario",
             "acquire_strategy",
             "queue_retry_on_no_gpu",
@@ -311,7 +318,17 @@ def build_studio_router(
     def api_runtime_deploy(payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             # Persist user's chosen preferences atomically (WYSIWYG state truth)
-            for k in ("mode", "engine", "scenario_id", "acquire_strategy", "drive_cache_enabled", "drive_cache_account"):
+            for k in (
+                "mode",
+                "engine",
+                "warmup_mode",
+                "force_rebuild_engine",
+                "prebuilt_release_url_template",
+                "scenario_id",
+                "acquire_strategy",
+                "drive_cache_enabled",
+                "drive_cache_account",
+            ):
                 if k in payload:
                     mapped = {
                         "mode": "preferred_mode",

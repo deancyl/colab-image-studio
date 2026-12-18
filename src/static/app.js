@@ -113,6 +113,14 @@
     $("viewGallery").classList.toggle("hidden", tab !== "gallery");
     $("viewCompute").classList.toggle("hidden", tab !== "compute");
 
+    const drawer = $("logDrawer");
+    if (drawer) {
+      const targetHost = tab === "compute" ? $("computeLogHost") : (isCreate ? $("createLogHost") : null);
+      if (targetHost && drawer.parentElement !== targetHost) {
+        targetHost.appendChild(drawer);
+      }
+    }
+
     if (isCreate) {
       const needImg = tab !== "txt2img";
       $("imgInputCard").classList.toggle("hidden", !needImg);
@@ -827,6 +835,9 @@
       gpu: $("gpuSelect").value,
       high_mem: $("highMemCheck").checked,
       engine: $("engineSelect").value,
+      warmup_mode: state.warmupMode || "release_first",
+      force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
+      prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
       scenario_id: state.selectedScenarioId,
       accounts,
       account_tiers: tiers,
@@ -932,6 +943,27 @@
     } catch (_e) {}
   }
 
+  function setWarmupMode(mode, syncEngine = true) {
+    const valid = ["release_first", "source_compile", "diffusers_zero_build"];
+    const next = valid.includes(mode) ? mode : "release_first";
+    state.warmupMode = next;
+    document.querySelectorAll("#warmupModeGrid .warmup-card[data-warmup]").forEach((card) => {
+      card.classList.toggle("active", card.dataset.warmup === next);
+    });
+    if ($("forceRebuildCheck")) {
+      const disableRebuild = next === "diffusers_zero_build";
+      $("forceRebuildCheck").disabled = disableRebuild;
+      if (disableRebuild) $("forceRebuildCheck").checked = false;
+    }
+    if (syncEngine && $("engineSelect")) {
+      if (next === "diffusers_zero_build" && $("engineSelect").value !== "comfyui") {
+        $("engineSelect").value = "diffusers";
+      } else if (next !== "diffusers_zero_build" && $("engineSelect").value === "diffusers") {
+        $("engineSelect").value = "sd-cpp";
+      }
+    }
+  }
+
   // ==================== 初始化 ====================
   async function init() {
     state.maskPainter = new window.MaskPainter($("baseCanvas"), $("maskCanvas"));
@@ -952,6 +984,12 @@
     $("queueMaxMinInput").value = state.config.queue_max_minutes ?? 30;
     $("driveCacheCheck").checked = state.config.drive_cache_enabled !== false;
     $("idleMinutesInput").value = state.config.free_idle_stop_minutes ?? 20;
+    if ($("forceRebuildCheck")) $("forceRebuildCheck").checked = Boolean(state.config.force_rebuild_engine);
+    if ($("prebuiltUrlInput")) {
+      $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
+        || "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz";
+    }
+    setWarmupMode(state.config.warmup_mode || "release_first", false);
 
     if (boot.colab_cli && boot.colab_cli.outdated) {
       $("cliOutdatedBanner").classList.remove("hidden");
@@ -976,6 +1014,20 @@
     $("quickScenarioSelect").onchange = (e) => selectScenario(e.target.value, true);
     $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); };
     $("gpuSelect").onchange = () => { syncHighMemOption(); refreshVramAssessment(); };
+    document.querySelectorAll("#warmupModeGrid .warmup-card[data-warmup]").forEach((card) => {
+      card.onclick = () => setWarmupMode(card.dataset.warmup, true);
+      card.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setWarmupMode(card.dataset.warmup, true);
+        }
+      };
+    });
+    $("engineSelect").onchange = () => {
+      const eng = $("engineSelect").value;
+      if (eng === "diffusers") setWarmupMode("diffusers_zero_build", false);
+      else if (eng === "sd-cpp" && state.warmupMode === "diffusers_zero_build") setWarmupMode("release_first", false);
+    };
 
     // 滑块与傻瓜质量预设联动
     document.querySelectorAll("#qualityPresets .ratio-btn[data-quality]").forEach((btn) => {
@@ -1182,6 +1234,9 @@
         body: JSON.stringify({
           preferred_mode: $("modeSelect").value,
           default_engine: $("engineSelect").value,
+          warmup_mode: state.warmupMode || "release_first",
+          force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
+          prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
           active_scenario: state.selectedScenarioId,
           acquire_strategy: $("strategySelect").value,
           queue_retry_on_no_gpu: $("queueRetryCheck").checked,

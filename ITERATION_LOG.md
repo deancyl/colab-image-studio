@@ -1,5 +1,12 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.0 (2026-12-18)
+
+- **3 种云端环境预热选项（大白话利弊对比）**：支持「⚡ 极速预编译（Drive → GitHub Release 烟测 → 源码编译回退）」「🔧 最新源码现场编译（含强制忽略缓存重编）」「🚀 PyTorch Diffusers 免编译（`DiffusersZeroBuildEngine`，复用 Colab PyTorch+CUDA，0 编译秒启，适合 SDXL）」。
+- **流式编译进度与算力页随行日志**：`cmake --build` 改为流式逐行解析 `[xx%]` 每 2 秒更新 `deploy_status.json`；单一 `#logDrawer` 切页时自动随行挂载至「云端算力与模型」页顶部遥测卡片正下方。
+- **修复 Google Drive 无头缓存自检与令牌隔离**：修正 `bridge_worker_cli.py` 调用 `svc.auth_manager.get_credentials()` 并补齐 `quota_project_id`/`access_token` 返回；`/api/drive/status` 返回浏览器前剥离 `access_token`。
+- **测试**：全量单测增至 32/32 通过（含远端脚本 `ast.parse` 语法回归校验）。
+
 ## v1.0.0 (2026-12-18)
 
 首个正式开源版本，整合 Google Colab 生态桌面工具链多项工程与 UX 最佳实践：

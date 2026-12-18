@@ -304,6 +304,90 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             self.assertIn("pro_leak", stopped_accs)
             self.assertTrue(stub.closed)
 
+    def test_drive_status_strips_access_token_and_sdcpp_script_parses_cleanly(self) -> None:
+        import ast
+        from core.engine_sdcpp import StableDiffusionCppEngine
+
+        class TokenStub(RichStubAdapter):
+            def prepare_drive_cache(self, **kwargs: Any) -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "account": "free_a",
+                    "project_id": "proj-1",
+                    "quota_project_id": "proj-1",
+                    "access_token": "mock_access_token_should_not_leak",
+                    "quota_map_updates": {"free_a": "proj-1"},
+                }
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            app, _rm, _cfg = create_app(app_root=Path(tmpd), adapter_override=TokenStub())
+            client = TestClient(app)
+            resp = client.get("/api/drive/status?account=free_a")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["enabled"])
+            self.assertNotIn("access_token", body)
+
+        script = StableDiffusionCppEngine().build_deploy_script(
+            {
+                "deploy_id": "test-1",
+                "model_id": "z-image-turbo",
+                "model_url": "https://example.com/m.gguf",
+                "model_filename": "m.gguf",
+                "sd_server_port": 8088,
+            }
+        )
+        ast.parse(script)
+        self.assertIn("re.compile", script)
+        self.assertIn("正在编译 stable-diffusion.cpp CUDA", script)
+
+    def test_three_warmup_modes_routing_and_diffusers_script_syntax(self) -> None:
+        import ast
+        from core.engine_comfy_diffusers import DiffusersZeroBuildEngine, get_engine_adapter
+
+        stub = RichStubAdapter()
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={})
+
+            # 1) release_first -> sd-cpp with prebuilt URL template
+            p1 = rm.build_deploy_plan({
+                "mode": "free",
+                "accounts": ["free_a"],
+                "warmup_mode": "release_first",
+                "prebuilt_release_url_template": "https://example.com/sd-cpp-sm{arch}.tar.gz",
+            })
+            self.assertEqual(p1["engine"], "sd-cpp")
+            self.assertEqual(p1["warmup_mode"], "release_first")
+            self.assertIn("sd-cpp-sm{arch}.tar.gz", p1["prebuilt_release_url_template"])
+
+            # 2) source_compile + force_rebuild_engine
+            p2 = rm.build_deploy_plan({
+                "mode": "free",
+                "accounts": ["free_a"],
+                "warmup_mode": "source_compile",
+                "force_rebuild_engine": True,
+            })
+            self.assertEqual(p2["engine"], "sd-cpp")
+            self.assertEqual(p2["warmup_mode"], "source_compile")
+            self.assertTrue(p2["force_rebuild_engine"])
+
+            # 3) diffusers_zero_build -> routes to diffusers engine & valid remote script
+            p3 = rm.build_deploy_plan({
+                "mode": "free",
+                "accounts": ["free_a"],
+                "scenario_id": "illustrious-xl-uncensored",
+                "warmup_mode": "diffusers_zero_build",
+            })
+            self.assertEqual(p3["engine"], "diffusers")
+            self.assertEqual(p3["warmup_mode"], "diffusers_zero_build")
+            eng = get_engine_adapter(p3["engine"])
+            self.assertIsInstance(eng, DiffusersZeroBuildEngine)
+            dep_script = eng.build_deploy_script(p3)
+            ast.parse(dep_script)
+            self.assertIn("StableDiffusionXLPipeline", dep_script)
+            self.assertIn("enable_model_cpu_offload", dep_script)
+
 
 if __name__ == "__main__":
     unittest.main()

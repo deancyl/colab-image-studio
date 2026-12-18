@@ -500,8 +500,14 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
 
         for aname in candidates:
             try:
-                tok_obj = svc.auth_manager.get_valid_access_token(aname)
-                token = tok_obj[0] if isinstance(tok_obj, tuple) else str(tok_obj or "")
+                if hasattr(svc.auth_manager, "get_credentials"):
+                    creds = svc.auth_manager.get_credentials(aname)
+                    token = str(getattr(creds, "token", "") or "")
+                elif hasattr(svc.auth_manager, "get_valid_access_token"):
+                    tok_obj = svc.auth_manager.get_valid_access_token(aname)
+                    token = tok_obj[0] if isinstance(tok_obj, tuple) else str(tok_obj or "")
+                else:
+                    token = ""
                 if not token:
                     reasons.append(f"{aname}: 未获取到有效 OAuth Token")
                     continue
@@ -513,6 +519,8 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
                         "enabled": True,
                         "account": aname,
                         "project_id": pid,
+                        "quota_project_id": pid,
+                        "access_token": token,
                         "quota_map_updates": quota_updates,
                         "message": f"Google Drive 缓存就绪（账号 {aname} · 项目 {pid}）",
                     }
