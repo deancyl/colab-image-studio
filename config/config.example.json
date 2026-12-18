@@ -1,0 +1,21 @@
+{
+  "port": 18792,
+  "preferred_mode": "free",
+  "default_session_name": "image-studio",
+  "default_engine": "sd-cpp",
+  "active_scenario": "z-image-turbo",
+  "acquire_strategy": "sequential",
+  "queue_retry_on_no_gpu": true,
+  "queue_retry_interval_sec": 25,
+  "free_idle_stop_minutes": 20,
+  "pro_idle_stop_minutes": 15,
+  "drive_cache_enabled": true,
+  "drive_cache_dir": "/content/drive/MyDrive/ColabImageStudio",
+  "sd_server_port": 8088,
+  "comfy_port": 8188,
+  "civitai_api_key": "",
+  "hf_token": "",
+  "selected_accounts": [],
+  "colab_bridge_home": "",
+  "proxy_url": ""
+}

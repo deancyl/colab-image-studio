@@ -1,0 +1,129 @@
+"""Main entry point for Colab Image Studio (FastAPI + Windows Edge --app desktop shell)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+_SRC_DIR = Path(__file__).resolve().parent
+_APP_ROOT = _SRC_DIR.parent
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from core.bridge_adapter import ColabBridgeAdapter
+from core.desktop_shell import AppShellConfig, compute_disk_build_id, load_shell_config, run_desktop_main
+from core.gallery_store import GalleryStore
+from core.runtime_manager import RuntimeManager
+from routers.openai_images_router import build_openai_images_router
+from routers.studio_router import build_studio_router
+
+APP_ID = "colab-image-studio"
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "port": 18792,
+    "preferred_mode": "free",
+    "default_session_name": "image-studio",
+    "default_engine": "sd-cpp",
+    "active_scenario": "z-image-turbo",
+    "acquire_strategy": "sequential",
+    "queue_retry_on_no_gpu": True,
+    "queue_retry_interval_sec": 25,
+    "free_idle_stop_minutes": 20,
+    "pro_idle_stop_minutes": 15,
+    "drive_cache_enabled": True,
+    "drive_cache_dir": "/content/drive/MyDrive/ColabImageStudio",
+    "drive_cache_account": "auto",
+    "drive_quota_projects": {},
+    "sd_server_port": 8088,
+    "comfy_port": 8188,
+    "civitai_api_key": "",
+    "hf_token": "",
+    "selected_accounts": [],
+    "colab_bridge_home": "",
+    "proxy_url": "",
+}
+
+
+def create_app(
+    *,
+    app_root: Optional[Path] = None,
+    adapter_override: Optional[Any] = None,
+) -> tuple[FastAPI, RuntimeManager, Dict[str, Any]]:
+    root = Path(app_root).resolve() if app_root else _APP_ROOT
+    src_dir = _SRC_DIR
+    data_dir = root / "data"
+    logs_dir = root / "logs"
+    config_file = root / "config" / "config.json"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+
+    cfg = load_shell_config(config_file, data_dir, DEFAULT_CONFIG)
+    adapter = adapter_override or ColabBridgeAdapter(
+        app_root=root,
+        bridge_home=str(cfg.get("colab_bridge_home") or ""),
+        proxy_url=str(cfg.get("proxy_url") or ""),
+        persistent_worker=True,
+    )
+    runtime_mgr = RuntimeManager(adapter=adapter, data_dir=data_dir, cfg=cfg, logs_dir=logs_dir)
+    gallery = GalleryStore(data_dir=data_dir)
+    boot_build_id = compute_disk_build_id(src_dir)
+
+    app = FastAPI(title="Colab Image Studio", version="1.0.0")
+    app.include_router(
+        build_studio_router(
+            app_id=APP_ID,
+            src_dir=src_dir,
+            config_file=config_file,
+            data_dir=data_dir,
+            cfg=cfg,
+            adapter=adapter,
+            runtime_mgr=runtime_mgr,
+            gallery=gallery,
+            boot_build_id=boot_build_id,
+        )
+    )
+    app.include_router(build_openai_images_router(runtime_mgr=runtime_mgr, gallery=gallery))
+
+    static_dir = src_dir / "static"
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+        @app.get("/")
+        def serve_index() -> FileResponse:
+            return FileResponse(static_dir / "index.html")
+
+    app.state.runtime_mgr = runtime_mgr
+    app.state.gallery = gallery
+    app.state.cfg = cfg
+    return app, runtime_mgr, cfg
+
+
+def main() -> int:
+    app, runtime_mgr, cfg = create_app()
+    shell_cfg = AppShellConfig(
+        app_id=APP_ID,
+        app_title="Colab Image Studio",
+        app_subtitle="Google Colab 双引擎 AI 生图工作台",
+        mutex_name="Local\\ColabImageStudioSingleton",
+        default_port=int(cfg.get("port") or 18792),
+    )
+    return run_desktop_main(
+        app=app,
+        shell_cfg=shell_cfg,
+        data_dir=_APP_ROOT / "data",
+        logs_dir=_APP_ROOT / "logs",
+        preferred_port=shell_cfg.default_port,
+        on_shutdown=lambda: runtime_mgr.shutdown(release_free=True),
+        on_shutdown_keep_free=lambda: runtime_mgr.shutdown(release_free=False),
+        on_release_gpu=lambda: runtime_mgr.stop_active_runtime(release_colab=True),
+        assets_dir=_APP_ROOT / "assets",
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

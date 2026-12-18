@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Colab Image Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="statusDot"></div>
+      <div class="brand-text">
+        <h1>Colab Image Studio</h1>
+        <span class="version-tag">SD WebUI 风格</span>
+      </div>
+    </div>
+
+    <nav class="main-nav" id="mainNav">
+      <button class="nav-tab active" data-tab="txt2img">文生图</button>
+      <button class="nav-tab" data-tab="img2img">图生图</button>
+      <button class="nav-tab" data-tab="inpaint">局部重绘</button>
+      <button class="nav-tab" data-tab="edit">指令改图</button>
+      <button class="nav-tab" data-tab="gallery">历史画廊 <span class="nav-badge" id="navGalleryCount">0</span></button>
+      <button class="nav-tab" data-tab="compute">云端算力与模型</button>
+    </nav>
+
+    <div class="top-right">
+      <div class="gpu-pill" id="gpuPill" title="点击前往云端算力与模型页">
+        <span id="pillStatusText">未连接 GPU</span>
+        <span class="pill-sep">|</span>
+        <span id="pillVramText">显存 --</span>
+      </div>
+      <button class="btn sm ghost" id="btnTopBindAccount" type="button" title="绑定新的 Google / Colab 账号">+ 绑定账号</button>
+      <button class="btn sm warn hidden" id="btnRetryNow" type="button" title="立即向 Colab 发起新一轮问卡">⚡ 立即重问</button>
+      <button class="btn sm primary" id="btnQuickDeploy">一键启动 GPU</button>
+      <button class="btn sm warn hidden" id="btnReleaseGpu">释放 GPU</button>
+      <button class="btn sm ghost" id="btnShutdown" title="释放算力并安全退出">退出</button>
+    </div>
+  </header>
+
+  <!-- 部署与排队阶段进度条（非待机时自动展示） -->
+  <div id="deployProgressWrap" class="deploy-progress hidden">
+    <div class="deploy-progress-bar" id="deployProgressBar" style="width:0%"></div>
+  </div>
+
+  <!-- 旧版 google-colab-cli 门禁提醒条 & HTTP 412 交互接管横幅 -->
+  <div id="cliOutdatedBanner" class="alert-banner warn hidden">
+    <span id="cliOutdatedText">检测到 colab-bridge 中的 google-colab-cli 版本低于 0.8.1，建议升级以避免 Colab 403/G4 报错。</span>
+  </div>
+  <div id="conflict412Banner" class="alert-banner danger hidden">
+    <span id="conflict412Text">检测到账号已有外部运行中的 Colab 实例（HTTP 412），已保护未擅自强杀。</span>
+    <button class="btn xs warn" id="btnForceTakeover412" type="button">确认打断已有实例并接管</button>
+  </div>
+
+  <!-- 主工作区 -->
+  <main class="workspace">
+    <!-- ==================== 创作工作台（文生图 / 图生图 / 局部重绘 / 指令改图 共用骨架） ==================== -->
+    <section id="viewCreate" class="create-layout">
+      <!-- 左栏：提示词、快捷咒语、参数滑块 -->
+      <div class="create-left">
+        <!-- 模型场景快捷栏（类似 SD WebUI 顶部 Checkpoint 选择器） -->
+        <div class="model-strip">
+          <div class="model-strip-left">
+            <span class="strip-label">当前模型场景</span>
+            <select id="quickScenarioSelect" class="select-model"></select>
+          </div>
+          <div class="model-strip-badges" id="activeScenarioBadges"></div>
+        </div>
+
+        <!-- 提示词区 -->
+        <div class="card prompt-card">
+          <div class="card-head">
+            <label for="promptInput">正向提示词 (Prompt · 支持中文与英文，无审查直通)</label>
+            <div class="inline-actions">
+              <button class="btn xs ghost" id="btnToggleTags" type="button">✨ 小白快捷标签</button>
+              <button class="btn xs ghost" id="btnClearPrompt" type="button">清空</button>
+            </div>
+          </div>
+          <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
+
+          <!-- 小白快捷标签抽屉（点击即追加） -->
+          <div id="magicTagsPanel" class="magic-tags hidden">
+            <div class="tag-cat-tabs" id="tagCatTabs"></div>
+            <div class="tag-chips" id="tagChips"></div>
+          </div>
+
+          <div class="card-head mt-8">
+            <label for="negPromptInput">负向提示词 (不想出现的元素)</label>
+            <button class="btn xs ghost" id="btnFillNegPreset" type="button">一键填入通用防崩词</button>
+          </div>
+          <textarea id="negPromptInput" rows="2" placeholder="lowres, bad anatomy, bad hands, watermark, blurry..."></textarea>
+        </div>
+
+        <!-- 底图 / 蒙版重绘区（仅在 图生图 / 局部重绘 / 指令改图 时显示） -->
+        <div id="imgInputCard" class="card hidden">
+          <div class="card-head">
+            <span class="card-title" id="imgInputTitle">参考底图</span>
+            <div class="inline-actions">
+              <label class="btn xs primary file-btn">
+                选择/拖拽图片
+                <input type="file" id="initImageFile" accept="image/*" hidden />
+              </label>
+              <button class="btn xs ghost" id="btnClearInitImg" type="button">清除底图</button>
+            </div>
+          </div>
+
+          <div id="dropZone" class="drop-zone">
+            <div id="dropPlaceholder" class="drop-placeholder">
+              点击右上角选择图片，或直接将图片拖到此处（也可从右侧生成图一键「发送」过来）
+            </div>
+            <img id="initImgPreview" class="init-preview hidden" alt="参考底图" />
+            <div id="maskCanvasWrap" class="mask-wrap hidden">
+              <div class="mask-toolbar">
+                <span>用画笔涂抹要重绘的区域（白色区域将被重新绘制）</span>
+                <div class="inline-actions">
+                  <label class="mini-slider">笔刷 <input type="range" id="brushSize" min="8" max="96" value="32" /></label>
+                  <button class="btn xs ghost" id="btnMaskEraser" type="button">橡皮擦: 关</button>
+                  <button class="btn xs ghost" id="btnClearMask" type="button">清空涂抹</button>
+                </div>
+              </div>
+              <div class="canvas-stage">
+                <canvas id="baseCanvas"></canvas>
+                <canvas id="maskCanvas"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div id="strengthRow" class="slider-row mt-8">
+            <div class="slider-label">
+              <span>重绘幅度 (Denoising Strength)</span>
+              <strong id="strengthVal">0.75</strong>
+            </div>
+            <input type="range" id="strengthSlider" min="0.05" max="1.0" step="0.05" value="0.75" />
+          </div>
+        </div>
+
+        <!-- 核心生成参数（一级极简傻瓜预设 + 专业参数折叠抽屉） -->
+        <div class="card params-card">
+          <div class="ratio-bar">
+            <span class="strip-label">出图档位</span>
+            <div class="ratio-pills" id="qualityPresets">
+              <button class="ratio-btn" data-quality="fast" type="button" title="更快出图，适合构图试错">⚡ 极速草图</button>
+              <button class="ratio-btn active" data-quality="balanced" type="button" title="默认推荐，速度与画质最佳平衡">✨ 均衡推荐</button>
+              <button class="ratio-btn" data-quality="hd" type="button" title="更高迭代步数，细节更丰富">🎨 高清精绘</button>
+            </div>
+          </div>
+
+          <div class="ratio-bar mt-8">
+            <span class="strip-label">快捷画幅</span>
+            <div class="ratio-pills" id="ratioPills">
+              <button class="ratio-btn active" data-w="1024" data-h="1024" type="button">1:1 方图</button>
+              <button class="ratio-btn" data-w="896" data-h="1152" type="button">3:4 竖图</button>
+              <button class="ratio-btn" data-w="1152" data-h="896" type="button">4:3 横图</button>
+              <button class="ratio-btn" data-w="1280" data-h="768" type="button">16:9 宽屏</button>
+              <button class="ratio-btn" data-w="768" data-h="1280" type="button">9:16 壁纸</button>
+              <button class="ratio-btn icon-btn" id="btnSwapWH" title="互换宽高" type="button">⇄</button>
+            </div>
+          </div>
+
+          <div class="slider-row mt-8">
+            <div class="slider-label">
+              <span>生成张数 <span class="muted-text" id="paramSummaryText"></span></span>
+              <strong id="batchVal">1 张</strong>
+            </div>
+            <input type="range" id="batchSlider" min="1" max="8" step="1" value="1" />
+          </div>
+
+          <!-- 高级生成参数折叠区（小白免管，老手展开全掌控） -->
+          <details class="sub-drawer mt-8" id="advancedParamsDrawer">
+            <summary>
+              <span>高级参数微调（宽高 / 步数 / CFG / 采样器 / 种子 / LoRA）</span>
+              <span class="muted-text">点击展开</span>
+            </summary>
+            <div class="sub-drawer-body">
+              <div class="grid-2">
+                <div class="slider-row">
+                  <div class="slider-label"><span>宽度 (Width)</span><strong id="widthVal">1024</strong></div>
+                  <input type="range" id="widthSlider" min="512" max="1536" step="64" value="1024" />
+                </div>
+                <div class="slider-row">
+                  <div class="slider-label"><span>高度 (Height)</span><strong id="heightVal">1024</strong></div>
+                  <input type="range" id="heightSlider" min="512" max="1536" step="64" value="1024" />
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="slider-row">
+                  <div class="slider-label"><span>迭代步数 (Steps)</span><strong id="stepsVal">8</strong></div>
+                  <input type="range" id="stepsSlider" min="1" max="50" step="1" value="8" />
+                </div>
+                <div class="slider-row">
+                  <div class="slider-label"><span>提示词相关性 (CFG)</span><strong id="cfgVal">1.0</strong></div>
+                  <input type="range" id="cfgSlider" min="1.0" max="15.0" step="0.5" value="1.0" />
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label>采样方法 (Sampler)</label>
+                  <select id="samplerSelect">
+                    <option value="euler">Euler（推荐）</option>
+                    <option value="euler_a">Euler a（动漫推荐）</option>
+                    <option value="dpm++2m">DPM++ 2M</option>
+                    <option value="dpm++2s_a">DPM++ 2S a</option>
+                    <option value="lcm">LCM</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>随机种子 (Seed)</label>
+                  <div class="seed-group">
+                    <input type="number" id="seedInput" value="-1" />
+                    <button class="btn xs ghost" id="btnRandomSeed" title="设为随机 (-1)" type="button">🎲</button>
+                    <button class="btn xs ghost" id="btnReuseLastSeed" title="复用上一张种子" type="button">♻️</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card-head mt-8">
+                <span class="muted-text">LoRA 权重挂载（存放于 Drive `ColabImageStudio/loras/`）</span>
+                <button class="btn xs ghost" id="btnAddLora" type="button">+ 添加 LoRA</button>
+              </div>
+              <div id="loraList" class="lora-list"></div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- 右栏：生成主按钮 + 实时大图舞台 + 一键流转工具条 + 可折叠日志 -->
+      <div class="create-right">
+        <button class="btn generate-btn" id="btnGenerate">
+          <span class="gen-icon">✨</span>
+          <span id="genBtnText">开始生成图像</span>
+        </button>
+
+        <div class="stage-card">
+          <div class="stage-viewport" id="stageViewport">
+            <div class="stage-empty" id="stageEmpty">
+              <div class="empty-icon">🖼️</div>
+              <p>生成结果将实时展示在这里</p>
+              <span class="muted-text">提示：先点右上角「一键启动 GPU」，就绪后即可随时出图</span>
+            </div>
+            <div class="stage-loading hidden" id="stageLoading">
+              <div class="spinner"></div>
+              <p id="stageLoadingText">云端 GPU 正在绘制中...</p>
+            </div>
+            <img id="stageMainImg" class="stage-img hidden" alt="预览大图" title="点击全屏查看原图" />
+          </div>
+
+          <!-- 本批生成缩略图条 -->
+          <div class="batch-strip hidden" id="batchStrip"></div>
+
+          <!-- SD WebUI 经典一键流转按钮 -->
+          <div class="send-to-bar" id="sendToBar">
+            <button class="btn sm ghost" id="btnSendImg2Img" disabled>📥 发送到图生图</button>
+            <button class="btn sm ghost" id="btnSendInpaint" disabled>🖌️ 发送到局部重绘</button>
+            <button class="btn sm ghost" id="btnSendEdit" disabled>✨ 发送到指令改图</button>
+            <button class="btn sm ghost" id="btnCopyMeta" disabled>📋 复制参数</button>
+            <a class="btn sm ghost hidden" id="btnDownloadImg" download>💾 下载原图</a>
+          </div>
+
+          <div class="stage-meta" id="stageMeta">尚未生成图像</div>
+        </div>
+
+        <!-- 可折叠实时运行日志（防打断增量追加） -->
+        <details class="log-drawer" open>
+          <summary>
+            <span>实时运行日志</span>
+            <span class="muted-text" id="logSummaryHint">等待操作...</span>
+          </summary>
+          <div class="log-toolbar">
+            <label class="check-inline"><input type="checkbox" id="rawLogCheck" /> 原始技术日志</label>
+            <label class="check-inline"><input type="checkbox" id="pauseScrollCheck" /> 暂停滚底</label>
+            <button class="btn xs ghost" id="btnCopyLogs" type="button">一键复制全部日志</button>
+          </div>
+          <div class="log-box" id="logBox"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== 历史画廊页 ==================== -->
+    <section id="viewGallery" class="page-section hidden">
+      <div class="page-head">
+        <div>
+          <h2>本地历史画廊</h2>
+          <p class="muted-text">所有生成的原图均已原子落盘并内嵌 Prompt/Seed 元数据，支持一键复用或送去二次精修</p>
+        </div>
+        <div class="inline-actions">
+          <button class="btn sm ghost" id="btnOpenGalleryFolder" type="button">📂 打开本地文件夹</button>
+          <button class="btn sm ghost" id="btnRefreshGallery" type="button">刷新画廊</button>
+        </div>
+      </div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </section>
+
+    <!-- ==================== 云端算力与模型设置页 ==================== -->
+    <section id="viewCompute" class="page-section hidden">
+      <div class="page-head">
+        <div>
+          <h2>云端算力、模型场景与 OpenAI API 网关</h2>
+          <p class="muted-text">多账号仅用于抢单卡算力（冗余卡自动原子归还），零公网隧道防风控</p>
+        </div>
+        <div class="inline-actions">
+          <button class="btn sm ghost" id="btnCopyApi">复制本地 OpenAI API 地址</button>
+          <button class="btn sm primary" id="btnDeployFromCompute">启动 / 重新装载模型</button>
+        </div>
+      </div>
+
+      <!-- 实时硬件遥测卡片（gpudock 风格） -->
+      <div class="telemetry-cards">
+        <div class="t-card"><span class="t-label">运行状态</span><strong id="telStatus">待机中</strong></div>
+        <div class="t-card"><span class="t-label">GPU 与利用率</span><strong id="telGpu">--</strong></div>
+        <div class="t-card"><span class="t-label">显存占用 (GiB)</span><strong id="telVram">--</strong></div>
+        <div class="t-card"><span class="t-label">系统内存 / 磁盘</span><strong id="telRamDisk">--</strong></div>
+        <div class="t-card"><span class="t-label">空闲自动释放</span><strong id="telIdle">--</strong></div>
+      </div>
+
+      <!-- 4 大模型场景卡片 -->
+      <h3 class="sub-heading">选择默认模型场景</h3>
+      <div class="scenario-grid" id="scenarioGrid"></div>
+      <div class="vram-banner" id="vramHint">正在核算 T4 净显存预算...</div>
+
+      <!-- 算力与账号配置表单 -->
+      <div class="compute-grid">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">1. Google Colab 账号池（仅抢单卡）</span>
+            <div class="inline-actions">
+              <button class="btn xs primary" id="btnBindAccount" type="button">+ 绑定账号</button>
+              <button class="btn xs ghost" id="btnSelectAllAccounts" type="button">全选</button>
+              <button class="btn xs ghost" id="btnSelectOneAccount" type="button">仅选1个</button>
+              <button class="btn xs ghost" id="btnRefreshAccounts" type="button">刷新账号</button>
+            </div>
+          </div>
+          <div class="account-list" id="accountList">加载中...</div>
+
+          <div class="grid-2 mt-8">
+            <div class="field">
+              <label>算力模式</label>
+              <select id="modeSelect">
+                <option value="free">Colab Free (T4 15.00 GiB)</option>
+                <option value="pro">Colab Pro (L4 / A100 / H100)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>目标显卡</label>
+              <select id="gpuSelect"><option value="T4">T4</option></select>
+            </div>
+          </div>
+
+          <div class="grid-2 mt-8">
+            <div class="field">
+              <label>抢卡策略</label>
+              <select id="strategySelect">
+                <option value="sequential">顺序容灾轮询（推荐，最省额度）</option>
+                <option value="race">多账号并发竞速抢卡（冗余卡立即原子归还）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>空闲自动释放（分钟，0=关闭）</label>
+              <input type="number" id="idleMinutesInput" min="0" max="240" value="20" />
+            </div>
+          </div>
+
+          <div class="grid-2 mt-8">
+            <div class="field">
+              <label>低频排队上限（分钟 · 每 60s 问卡，0 CCU 消耗）</label>
+              <input type="number" id="queueMaxMinInput" min="1" max="180" value="30" />
+            </div>
+            <div class="field">
+              <label>Free/Pro 严格隔离</label>
+              <div class="muted-text" style="padding-top:7px;">免费模式仅展示并允许 Free 账号，杜绝误扣 Pro CCU</div>
+            </div>
+          </div>
+
+          <div class="inline-actions mt-8">
+            <label class="check-inline" id="highMemWrap"><input type="checkbox" id="highMemCheck" /> 开启高内存 (High-RAM)</label>
+            <label class="check-inline"><input type="checkbox" id="queueRetryCheck" checked /> 无卡自动排队重试</label>
+            <label class="check-inline"><input type="checkbox" id="driveCacheCheck" checked /> Google Drive 缓存二进制与权重</label>
+          </div>
+
+          <!-- Google Drive 前置权限与条款自检引导区 -->
+          <div id="driveStatusBox" class="drive-guide-box mt-8">
+            <div class="card-head">
+              <span class="drive-guide-title">☁️ Google Drive 无头缓存与权限自检</span>
+              <div class="inline-actions">
+                <button class="btn xs ghost" id="btnCheckDrive" type="button">检测状态</button>
+                <button class="btn xs primary" id="btnAutoEnableDrive" type="button">尝试自动启用</button>
+              </div>
+            </div>
+            <div class="field mt-8">
+              <label for="driveCacheAccountSelect">共享网盘缓存主账号（多小号抢卡时统一读写此网盘，免重下 10GB 权重）</label>
+              <select id="driveCacheAccountSelect">
+                <option value="auto">自动选择已启用 Drive API 的账号</option>
+              </select>
+            </div>
+            <div id="driveStatusText" class="muted-text mt-8">点击「检测状态」验证网盘缓存账号是否已同意 Google Cloud 条款并启用 Drive API。</div>
+            <div id="driveActionRow" class="inline-actions mt-8 hidden">
+              <button class="btn xs warn" id="btnDriveOpenUrl" type="button">打开浏览器完成授权</button>
+              <button class="btn xs ghost hidden" id="btnDriveEnableUrl" type="button">打开 Drive API 页面</button>
+              <button class="btn xs primary" id="btnDriveRecheck" type="button">我已完成，立即复检</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><span class="card-title">2. 双引擎、自定义权重与密钥</span></div>
+          <div class="field">
+            <label>底层推理引擎</label>
+            <select id="engineSelect">
+              <option value="sd-cpp">stable-diffusion.cpp（主引擎 · GGUF 极速免依赖）</option>
+              <option value="comfyui">ComfyUI Headless API（进阶：下方导入工作流 JSON）</option>
+            </select>
+          </div>
+          <div class="grid-2 mt-8">
+            <div class="field">
+              <label>自定义权重源（HF owner/repo 或 https:// 直链）</label>
+              <input type="text" id="customModelSource" placeholder="例如 https://civitai.com/api/download/models/..." />
+            </div>
+            <div class="field">
+              <label>HF 权重文件名（仅填 HF Repo 时需要）</label>
+              <input type="text" id="customModelFile" placeholder="例如 model-Q4_K_M.gguf" />
+            </div>
+          </div>
+          <div class="grid-2 mt-8">
+            <div class="field">
+              <label>Civitai API Key（可选，仅本地保存）</label>
+              <input type="password" id="civitaiKeyInput" placeholder="用于拉取需登录的 Civitai 模型" />
+            </div>
+            <div class="field">
+              <label>HuggingFace Token（可选，仅本地保存）</label>
+              <input type="password" id="hfTokenInput" placeholder="hf_..." />
+            </div>
+          </div>
+
+          <details class="sub-drawer mt-8">
+            <summary>进阶：直接投递 ComfyUI API Workflow JSON（无需学节点连线）</summary>
+            <div class="sub-drawer-body">
+              <textarea id="comfyJsonInput" rows="5" placeholder='粘贴 ComfyUI API Format JSON，点击下方按钮即可在云端无头执行...'></textarea>
+              <button class="btn sm primary" id="btnRunComfyJson" type="button">在云端执行 ComfyUI JSON</button>
+            </div>
+          </details>
+
+          <div class="mt-8">
+            <button class="btn sm ghost" id="btnSaveConfig" type="button">保存全部设置到本地</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 全屏看图灯箱 -->
+  <dialog id="lightboxDialog" class="lightbox">
+    <img id="lightboxImg" alt="全屏原图" />
+    <button class="btn sm ghost lightbox-close" id="btnCloseLightbox">关闭 (Esc)</button>
+  </dialog>
+
+  <!-- Google / Colab OAuth 账号绑定向导弹窗 -->
+  <dialog id="loginDialog" class="modal login-modal">
+    <h3>绑定新的 Google / Colab 账号</h3>
+    <p class="muted-text">凭据仅保存在本机受管目录，并与同级 <code>colab-bridge</code> 共享；多账号仅用于抢单卡算力。</p>
+    <div class="field mt-8">
+      <label for="loginHintInput">账号备注名（可选，如 free2 或 pro_main）</label>
+      <input type="text" id="loginHintInput" autocomplete="off" spellcheck="false" placeholder="例如 free2" />
+    </div>
+    <div class="inline-actions mt-8">
+      <button type="button" id="btnLoginStart" class="btn sm primary">🌐 1. 生成授权链接并打开浏览器</button>
+    </div>
+    <div id="loginUrlBox" class="drive-guide-box mt-8 hidden">
+      <div class="muted-text">若浏览器未自动弹出，请点击下方按钮打开 Google OAuth 授权页：</div>
+      <div class="inline-actions mt-8">
+        <button type="button" id="btnOpenLoginUrl" class="btn xs warn">在浏览器打开授权页</button>
+        <button type="button" id="btnCopyLoginUrl" class="btn xs ghost">复制链接</button>
+      </div>
+    </div>
+    <div class="field mt-8">
+      <label for="loginCodeInput">2. 粘贴浏览器回调完整地址或授权码 (code)</label>
+      <input type="text" id="loginCodeInput" autocomplete="off" spellcheck="false" placeholder="粘贴 http://localhost/... 或 4/0A..." />
+    </div>
+    <div id="loginStatusMsg" class="muted-text mt-8"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="btnLoginClose">关闭</button>
+      <button type="button" class="btn primary" id="btnLoginFinish">✅ 完成绑定</button>
+    </div>
+  </dialog>
+
+  <!-- 防冲突二次确认弹窗 -->
+  <dialog id="confirmDialog" class="modal">
+    <h3 id="confirmTitle">确认操作</h3>
+    <p id="confirmBody"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="confirmCancel" autofocus>取消（保留原状态）</button>
+      <button class="btn warn" id="confirmOk">确认继续</button>
+    </div>
+  </dialog>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/canvas_mask.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

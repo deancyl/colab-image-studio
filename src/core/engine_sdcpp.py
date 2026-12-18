@@ -1,0 +1,541 @@
+"""Primary Engine Adapter: `stable-diffusion.cpp` (sd-server + sd-cli) with Drive binary/model cache."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from typing import Any, Dict, List
+
+try:
+    from .engine_base import GenerateRequest, ImageEngineAdapter
+except (ImportError, ValueError):
+    from core.engine_base import GenerateRequest, ImageEngineAdapter  # type: ignore
+
+ALLOWED_SAMPLERS = frozenset({
+    "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "lcm", "ddim_trailing", "tcd"
+})
+
+
+def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> List[str]:
+    """Assemble deterministic `sd-server` or `sd-cli` command-line flags."""
+    args: List[str] = []
+    if server_mode:
+        port = int(plan.get("sd_server_port") or 8088)
+        args.extend(["--listen-ip", "127.0.0.1", "--listen-port", str(port)])
+
+    mode = str(plan.get("model_mode") or "diffusion_model")
+    if mode == "checkpoint":
+        args.extend(["-m", "{MODEL_PATH}"])
+    else:
+        args.extend(["--diffusion-model", "{MODEL_PATH}"])
+        if plan.get("vae_path"):
+            args.extend(["--vae", "{VAE_PATH}"])
+        if plan.get("llm_path"):
+            args.extend(["--llm", "{LLM_PATH}"])
+
+    if plan.get("diffusion_fa", True):
+        args.append("--diffusion-fa")
+    if plan.get("offload_to_cpu", False):
+        args.append("--offload-to-cpu")
+    if plan.get("lora_dir"):
+        args.extend(["--lora-model-dir", "{LORA_DIR}"])
+    # Never enable any NSFW / safety checker filter; full user prompt passthrough.
+    return args
+
+
+class StableDiffusionCppEngine(ImageEngineAdapter):
+    """Pure C++/CUDA `stable-diffusion.cpp` engine running headless inside Colab GPU."""
+
+    engine_id = "sd-cpp"
+
+    def build_deploy_script(self, plan: Dict[str, Any]) -> str:
+        cfg_json = json.dumps(plan, ensure_ascii=False)
+        return textwrap.dedent(f"""\
+            import contextlib, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request
+            from pathlib import Path
+
+            CFG = json.loads({cfg_json!r})
+            WORK_DIR = Path("/content/colab_image_studio")
+            WORK_DIR.mkdir(parents=True, exist_ok=True)
+            STATUS_FILE = WORK_DIR / "deploy_status.json"
+            LOG_FILE = WORK_DIR / "sd_server.log"
+            DRIVE_AUTH_FILE = WORK_DIR / ".drive_auth.json"
+
+            def write_status(stage, msg, progress=0, extra=None):
+                data = {{
+                    "deploy_id": CFG.get("deploy_id", ""),
+                    "engine": "sd-cpp",
+                    "stage": stage,
+                    "message": msg,
+                    "progress": progress,
+                    "ts": time.time(),
+                }}
+                if extra:
+                    data.update(extra)
+                tmp = STATUS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, STATUS_FILE)
+
+            def run_cmd(cmd, cwd=None, check=True):
+                proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if check and proc.returncode != 0:
+                    raise RuntimeError(f"Command failed ({{proc.returncode}}): {{' '.join(cmd)}}\\n{{proc.stdout[-1500:]}}")
+                return proc.stdout
+
+            def detect_gpu_arch():
+                out = run_cmd(["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader"], check=False).strip()
+                if not out:
+                    return ("T4", "75", 15360)
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                name = parts[0] if len(parts) > 0 else "T4"
+                cc = parts[1].replace(".", "") if len(parts) > 1 else "75"
+                mem = int(parts[2].split()[0]) if len(parts) > 2 and parts[2].split()[0].isdigit() else 15360
+                return (name, cc, mem)
+
+            class DriveRestClient:
+                \"\"\"Headless Google Drive REST API v3 client using short-lived OAuth token + X-Goog-User-Project.\"\"\"
+
+                def __init__(self, access_token, quota_project=""):
+                    self.token = str(access_token or "").strip()
+                    self.qp = str(quota_project or "").strip()
+                    self.folder_ids = {{}}
+
+                def _headers(self, extra=None):
+                    h = {{"Authorization": f"Bearer {{self.token}}"}}
+                    if self.qp:
+                        h["X-Goog-User-Project"] = self.qp
+                    if extra:
+                        h.update(extra)
+                    return h
+
+                def _json_req(self, url, method="GET", body=None, timeout=30):
+                    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+                    extra = {{"Content-Type": "application/json; charset=UTF-8"}} if data is not None else None
+                    req = urllib.request.Request(url, data=data, headers=self._headers(extra), method=method)
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                        return json.loads(raw) if raw else {{}}
+
+                def ensure_folder(self, name, parent_id=None):
+                    q_parts = [f"name='{{name}}'", "mimeType='application/vnd.google-apps.folder'", "trashed=false"]
+                    if parent_id:
+                        q_parts.append(f"'{{parent_id}}' in parents")
+                    q = urllib.parse.quote(" and ".join(q_parts))
+                    res = self._json_req(f"https://www.googleapis.com/drive/v3/files?q={{q}}&fields=files(id,name)&pageSize=1")
+                    files = res.get("files") or []
+                    if files:
+                        return files[0]["id"]
+                    meta = {{"name": name, "mimeType": "application/vnd.google-apps.folder"}}
+                    if parent_id:
+                        meta["parents"] = [parent_id]
+                    created = self._json_req("https://www.googleapis.com/drive/v3/files?fields=id", method="POST", body=meta)
+                    return created["id"]
+
+                def init_layout(self):
+                    root_id = self.ensure_folder("ColabImageStudio")
+                    self.folder_ids["root"] = root_id
+                    for sub in ("bin", "models", "loras"):
+                        self.folder_ids[sub] = self.ensure_folder(sub, parent_id=root_id)
+
+                def find_file(self, folder_key, filename):
+                    pid = self.folder_ids.get(folder_key)
+                    if not pid:
+                        return None
+                    safe_fn = filename.replace("'", "\\\\'")
+                    q = urllib.parse.quote(f"name='{{safe_fn}}' and '{{pid}}' in parents and trashed=false")
+                    res = self._json_req(f"https://www.googleapis.com/drive/v3/files?q={{q}}&fields=files(id,name,size)&pageSize=1")
+                    files = res.get("files") or []
+                    return files[0] if files else None
+
+                def download_file(self, folder_key, filename, dst_path):
+                    info = self.find_file(folder_key, filename)
+                    if not info or not info.get("id"):
+                        return False
+                    url = f"https://www.googleapis.com/drive/v3/files/{{info['id']}}?alt=media"
+                    req = urllib.request.Request(url, headers=self._headers())
+                    tmp = Path(dst_path).with_suffix(Path(dst_path).suffix + ".drvpart")
+                    with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as out:
+                        shutil.copyfileobj(resp, out, 1024 * 1024)
+                    os.replace(tmp, dst_path)
+                    return True
+
+                def upload_file(self, folder_key, filename, src_path):
+                    pid = self.folder_ids.get(folder_key)
+                    if not pid or not Path(src_path).is_file():
+                        return False
+                    existing = self.find_file(folder_key, filename)
+                    file_size = Path(src_path).stat().st_size
+                    init_url = (
+                        f"https://www.googleapis.com/upload/drive/v3/files/{{existing['id']}}?uploadType=resumable"
+                        if existing else
+                        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
+                    )
+                    method = "PATCH" if existing else "POST"
+                    meta = {{"name": filename}} if existing else {{"name": filename, "parents": [pid]}}
+                    init_req = urllib.request.Request(
+                        init_url,
+                        data=json.dumps(meta).encode("utf-8"),
+                        headers=self._headers({{"Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Length": str(file_size)}}),
+                        method=method,
+                    )
+                    with urllib.request.urlopen(init_req, timeout=30) as resp:
+                        upload_uri = resp.headers.get("Location")
+                    if not upload_uri:
+                        return False
+                    with open(src_path, "rb") as fh:
+                        put_req = urllib.request.Request(
+                            upload_uri,
+                            data=fh.read(),
+                            headers={{"Content-Length": str(file_size), "Content-Type": "application/octet-stream"}},
+                            method="PUT",
+                        )
+                        with urllib.request.urlopen(put_req, timeout=600):
+                            return True
+
+            def init_drive_client():
+                if not CFG.get("drive_cache_enabled") or not DRIVE_AUTH_FILE.is_file():
+                    return None
+                try:
+                    auth = json.loads(DRIVE_AUTH_FILE.read_text(encoding="utf-8"))
+                    tok = str(auth.get("access_token") or "").strip()
+                    qp = str(auth.get("quota_project_id") or "").strip()
+                    if not tok:
+                        return None
+                    cli = DriveRestClient(tok, qp)
+                    cli.init_layout()
+                    return cli
+                except Exception:
+                    return None
+
+            def ensure_sdcpp_binaries(arch, drive_cli):
+                bin_dir = WORK_DIR / "bin"
+                bin_dir.mkdir(exist_ok=True)
+                sd_server = bin_dir / "sd-server"
+                sd_cli = bin_dir / "sd-cli"
+                if sd_server.is_file() and sd_cli.is_file():
+                    return sd_server, sd_cli
+
+                tar_name = f"sd-cpp-sm{{arch}}.tar.gz"
+                local_tar = WORK_DIR / tar_name
+                if drive_cli:
+                    try:
+                        write_status("downloading_engine", f"正在检查 Google Drive 预编译缓存 ({{tar_name}})...", 16)
+                        if drive_cli.download_file("bin", tar_name, local_tar):
+                            write_status("downloading_engine", f"命中 Drive 缓存！正在秒级解压 sd-cpp (sm_{{arch}})...", 22)
+                            run_cmd(["tar", "-xzf", str(local_tar), "-C", str(bin_dir)])
+                            with contextlib.suppress(OSError):
+                                local_tar.unlink()
+                            if sd_server.is_file() and sd_cli.is_file():
+                                os.chmod(sd_server, 0o755)
+                                os.chmod(sd_cli, 0o755)
+                                return sd_server, sd_cli
+                    except Exception:
+                        pass
+
+                write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 2 分钟，完成后自动回传至 Drive 缓存）...", 18)
+                src_dir = WORK_DIR / "sd_cpp_src"
+                if not src_dir.is_dir():
+                    run_cmd(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp", str(src_dir)])
+                build_dir = src_dir / "build"
+                build_dir.mkdir(exist_ok=True)
+                run_cmd([
+                    "cmake", "..",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DSD_CUDA=ON",
+                    f"-DCMAKE_CUDA_ARCHITECTURES={{arch}}",
+                ], cwd=str(build_dir))
+                run_cmd(["cmake", "--build", ".", "--target", "sd-server", "sd-cli", "-j", str(os.cpu_count() or 2)], cwd=str(build_dir))
+
+                for name in ("sd-server", "sd-cli"):
+                    found = list(build_dir.rglob(name))
+                    if not found:
+                        raise RuntimeError(f"Compiled binary {{name}} not found in build output")
+                    shutil.copy2(found[0], bin_dir / name)
+                    os.chmod(bin_dir / name, 0o755)
+
+                if drive_cli:
+                    try:
+                        write_status("downloading_engine", "正在将编译好的 sd-cpp 回传至 Google Drive（下次换号秒启）...", 30)
+                        run_cmd(["tar", "-czf", str(local_tar), "-C", str(bin_dir), "sd-server", "sd-cli"], check=False)
+                        if local_tar.is_file():
+                            drive_cli.upload_file("bin", tar_name, local_tar)
+                            with contextlib.suppress(OSError):
+                                local_tar.unlink()
+                    except Exception:
+                        pass
+                return sd_server, sd_cli
+
+            def download_asset(repo, filename, direct_url, target_dir, drive_cli=None):
+                target_dir.mkdir(parents=True, exist_ok=True)
+                if direct_url:
+                    fname = direct_url.split("?")[0].rstrip("/").split("/")[-1] or "custom_model.safetensors"
+                    if not any(fname.endswith(ext) for ext in (".safetensors", ".gguf", ".ckpt", ".pt")):
+                        fname += ".safetensors"
+                    dst = target_dir / fname
+                    if dst.is_file() and dst.stat().st_size > 1024 * 1024:
+                        return dst
+                    if drive_cli:
+                        with contextlib.suppress(Exception):
+                            if drive_cli.download_file("models", fname, dst):
+                                return dst
+                    headers = {{"User-Agent": "ColabImageStudio/1.0"}}
+                    civitai_key = str(CFG.get("civitai_api_key") or "").strip()
+                    url = direct_url
+                    if civitai_key and "civitai.com" in url and "token=" not in url:
+                        sep = "&" if "?" in url else "?"
+                        url = f"{{url}}{{sep}}token={{civitai_key}}"
+                    req = urllib.request.Request(url, headers=headers)
+                    tmp = dst.with_suffix(dst.suffix + ".part")
+                    with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as out:
+                        shutil.copyfileobj(resp, out, 1024 * 1024)
+                    os.replace(tmp, dst)
+                    if drive_cli and dst.stat().st_size < 4 * 1024 * 1024 * 1024:
+                        with contextlib.suppress(Exception):
+                            drive_cli.upload_file("models", fname, dst)
+                    return dst
+
+                if not repo or not filename:
+                    return None
+                safe_name = filename.replace("/", "_")
+                dst = target_dir / safe_name
+                if dst.is_file() and dst.stat().st_size > 1024 * 1024:
+                    return dst
+                if drive_cli:
+                    with contextlib.suppress(Exception):
+                        if drive_cli.download_file("models", safe_name, dst):
+                            return dst
+                try:
+                    import huggingface_hub
+                except ImportError:
+                    run_cmd([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"])
+                    import huggingface_hub
+                token = str(CFG.get("hf_token") or "").strip() or None
+                local_file = huggingface_hub.hf_hub_download(
+                    repo_id=repo,
+                    filename=filename,
+                    local_dir=str(target_dir / "_hf_cache"),
+                    token=token,
+                )
+                shutil.copy2(local_file, dst)
+                if drive_cli and dst.stat().st_size < 4 * 1024 * 1024 * 1024:
+                    with contextlib.suppress(Exception):
+                        drive_cli.upload_file("models", safe_name, dst)
+                return dst
+
+            def main():
+                try:
+                    gpu_name, arch, mem_mib = detect_gpu_arch()
+                    write_status("booting", f"已就绪 GPU: {{gpu_name}} (sm_{{arch}}, {{mem_mib/1024:.2f}} GiB)", 12, {{"gpu_name": gpu_name, "mem_mib": mem_mib}})
+                    drive_cli = init_drive_client()
+                    sd_server, _sd_cli = ensure_sdcpp_binaries(arch, drive_cli)
+
+                    models_dir = WORK_DIR / "models"
+                    loras_dir = WORK_DIR / "loras"
+                    models_dir.mkdir(parents=True, exist_ok=True)
+                    loras_dir.mkdir(parents=True, exist_ok=True)
+
+                    spec = CFG.get("model_spec") or {{}}
+                    write_status("downloading_model", "正在拉取/校验模型权重（命中 Drive 缓存将免重下）...", 40)
+                    mode = spec.get("mode", "diffusion_model")
+                    if mode == "checkpoint":
+                        model_path = download_asset(spec.get("checkpoint_repo"), spec.get("checkpoint_file"), spec.get("checkpoint_url", ""), models_dir, drive_cli)
+                        vae_path = None
+                        llm_path = None
+                    else:
+                        model_path = download_asset(spec.get("diffusion_repo"), spec.get("diffusion_file"), spec.get("diffusion_url", ""), models_dir, drive_cli)
+                        write_status("downloading_model", "主权重就绪，正在拉取 VAE / 文本编码器...", 58)
+                        vae_path = download_asset(spec.get("vae_repo"), spec.get("vae_file"), spec.get("vae_url", ""), models_dir, drive_cli)
+                        llm_path = download_asset(spec.get("llm_repo"), spec.get("llm_file"), spec.get("llm_url", ""), models_dir, drive_cli)
+
+                    if not model_path or not Path(model_path).is_file():
+                        raise RuntimeError("未找到可用的主模型权重文件")
+
+                    port = int(CFG.get("sd_server_port") or 8088)
+                    # Idempotent reattach: if sd-server is already healthy with the exact same model, do not respawn (prevents OOM)
+                    prev_status = json.loads(STATUS_FILE.read_text(encoding="utf-8")) if STATUS_FILE.is_file() else {{}}
+                    if prev_status.get("model_path") == str(model_path) and prev_status.get("port") == port:
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
+                                if resp.status == 200:
+                                    write_status("ready", "sd-server 同模型热机已幂等附着（免重载防 OOM）", 100, {{
+                                        "gpu_name": gpu_name,
+                                        "mem_mib": mem_mib,
+                                        "model_path": str(model_path),
+                                        "loras_dir": str(loras_dir),
+                                        "port": port,
+                                        "reattached": True,
+                                    }})
+                                    return
+                        except Exception:
+                            pass
+
+                    # Kill any previous sd-server
+                    subprocess.run(["pkill", "-f", "sd-server"], check=False)
+                    time.sleep(0.5)
+                    cmd = [str(sd_server), "--listen-ip", "127.0.0.1", "--listen-port", str(port)]
+                    if mode == "checkpoint":
+                        cmd += ["-m", str(model_path)]
+                    else:
+                        cmd += ["--diffusion-model", str(model_path)]
+                        if vae_path:
+                            cmd += ["--vae", str(vae_path)]
+                        if llm_path:
+                            cmd += ["--llm", str(llm_path)]
+                    if CFG.get("diffusion_fa", True):
+                        cmd.append("--diffusion-fa")
+                    if CFG.get("offload_to_cpu", False):
+                        cmd.append("--offload-to-cpu")
+                    cmd += ["--lora-model-dir", str(loras_dir)]
+
+                    write_status("starting_server", f"正在启动常驻 sd-server (端口 {{port}}) 并装载显存...", 78)
+                    log_fh = open(LOG_FILE, "w", encoding="utf-8")
+                    subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+
+                    ready = False
+                    for _ in range(90):
+                        time.sleep(2.0)
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
+                                if resp.status == 200:
+                                    ready = True
+                                    break
+                        except Exception:
+                            pass
+                    if not ready:
+                        tail = LOG_FILE.read_text(encoding="utf-8", errors="replace")[-1500:] if LOG_FILE.is_file() else ""
+                        raise RuntimeError(f"sd-server 启动超时，日志尾部:\\n{{tail}}")
+
+                    write_status("ready", "sd-server 推理引擎已就绪（零隧道直连）", 100, {{
+                        "gpu_name": gpu_name,
+                        "mem_mib": mem_mib,
+                        "model_path": str(model_path),
+                        "loras_dir": str(loras_dir),
+                        "port": port,
+                    }})
+                except Exception as exc:
+                    write_status("failed", f"部署失败: {{exc}}", 0, {{"error": str(exc)}})
+                    raise
+                finally:
+                    with contextlib.suppress(OSError):
+                        if DRIVE_AUTH_FILE.is_file():
+                            DRIVE_AUTH_FILE.unlink()
+
+            main()
+        """)
+
+    def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
+        port = int(plan.get("sd_server_port") or 8088)
+        sampler = req.sampler if req.sampler in ALLOWED_SAMPLERS else "euler"
+        prompt_text = req.prompt
+        for lora in req.loras:
+            tag = f"<lora:{lora.name}:{lora.weight:.2f}>"
+            if tag not in prompt_text:
+                prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
+
+        payload: Dict[str, Any] = {
+            "prompt": prompt_text,
+            "negative_prompt": req.negative_prompt or "",
+            "size": f"{int(req.width)}x{int(req.height)}",
+            "n": 1,
+            "steps": int(req.steps),
+            "cfg_scale": float(req.cfg_scale),
+            "sampling_method": sampler,
+            "seed": int(req.seed),
+            "response_format": "b64_json",
+        }
+        if req.init_image_b64:
+            payload["init_image"] = req.init_image_b64
+            payload["strength"] = float(req.strength)
+        if req.mask_image_b64:
+            payload["mask_image"] = req.mask_image_b64
+
+        req_json = json.dumps(payload, ensure_ascii=False)
+        endpoint = "/v1/images/edits" if (req.init_image_b64 and req.mode in {"edit", "inpaint"}) else "/v1/images/generations"
+        return textwrap.dedent(f"""\
+            import base64, json, time, urllib.request
+            from pathlib import Path
+
+            t0 = time.time()
+            payload = json.loads({req_json!r})
+            url = "http://127.0.0.1:{port}{endpoint}"
+            body = json.dumps(payload).encode("utf-8")
+            http_req = urllib.request.Request(url, data=body, headers={{"Content-Type": "application/json"}}, method="POST")
+            with urllib.request.urlopen(http_req, timeout=600) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            items = data.get("data") or []
+            if not items or not items[0].get("b64_json"):
+                raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
+            img_bytes = base64.b64decode(items[0]["b64_json"])
+            out_path = Path({remote_out_path!r})
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(img_bytes)
+            print("IMAGE_GEN_RESULT:" + json.dumps({{
+                "ok": True,
+                "remote_path": str(out_path),
+                "bytes": len(img_bytes),
+                "elapsed_sec": round(time.time() - t0, 2),
+                "seed": items[0].get("seed", payload.get("seed", -1)),
+            }}, ensure_ascii=False))
+        """)
+
+    def build_health_probe_code(self, plan: Dict[str, Any]) -> str:
+        port = int(plan.get("sd_server_port") or 8088)
+        return textwrap.dedent(f"""\
+            import json, shutil, subprocess, urllib.request
+            from pathlib import Path
+
+            status_path = Path("/content/colab_image_studio/deploy_status.json")
+            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {{"stage": "unknown"}}
+            server_ok = False
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:{port}/v1/models", timeout=2.0) as r:
+                    server_ok = (r.status == 200)
+            except Exception:
+                server_ok = False
+
+            gpu_info = {{}}
+            try:
+                out = subprocess.check_output([
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                    "--format=csv,noheader,nounits"
+                ], text=True, timeout=5).strip()
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                gpu_info = {{
+                    "gpu_name": parts[0],
+                    "vram_used_mib": float(parts[1]),
+                    "vram_total_mib": float(parts[2]),
+                    "gpu_util_pct": float(parts[3]),
+                    "gpu_temp_c": float(parts[4]),
+                }}
+            except Exception:
+                pass
+
+            ram_info = {{}}
+            try:
+                meminfo = {{}}
+                for line in Path("/proc/meminfo").read_text().splitlines():
+                    k, v = line.split(":", 1)
+                    meminfo[k.strip()] = int(v.strip().split()[0])
+                total_kb = meminfo.get("MemTotal", 0)
+                avail_kb = meminfo.get("MemAvailable", 0)
+                ram_info = {{
+                    "ram_total_gib": round(total_kb / (1024 * 1024), 2),
+                    "ram_used_gib": round((total_kb - avail_kb) / (1024 * 1024), 2),
+                }}
+            except Exception:
+                pass
+
+            du = shutil.disk_usage("/content")
+            disk_info = {{
+                "disk_total_gib": round(du.total / (1024 ** 3), 2),
+                "disk_used_gib": round(du.used / (1024 ** 3), 2),
+            }}
+            print("TELEMETRY_JSON:" + json.dumps({{
+                "status": status,
+                "server_ok": server_ok,
+                "gpu": gpu_info,
+                "ram": ram_info,
+                "disk": disk_info,
+            }}, ensure_ascii=False))
+        """)

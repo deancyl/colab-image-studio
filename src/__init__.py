@@ -1,0 +1,1 @@
+"""Colab Image Studio package."""

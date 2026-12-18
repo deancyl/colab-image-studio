@@ -1,0 +1,1204 @@
+// Colab Image Studio — Beginner-friendly Stable Diffusion WebUI style frontend
+(function () {
+  const MAGIC_TAG_GROUPS = {
+    "画质增强": [
+      ["大师级超清", "masterpiece, best quality, ultra-detailed, 8k"],
+      ["电影级光影", "cinematic lighting, volumetric light, depth of field"],
+      ["精致皮肤质感", "realistic skin texture, soft natural lighting, sharp focus"],
+      ["清晰人像特写", "sharp focus, intricate eyes, detailed face"],
+    ],
+    "写实摄影": [
+      ["35mm 胶片写真", "35mm film photography, kodak portra 400, natural grain"],
+      ["棚拍时尚人像", "studio portrait photography, softbox lighting, 85mm lens, f/1.8"],
+      ["日落逆光人像", "golden hour backlight, warm sunset glow, candid portrait"],
+      ["赛博霓虹街拍", "cyberpunk neon rain street, wet reflections, night photography"],
+    ],
+    "二次元动漫": [
+      ["日系精品插画", "anime style, vibrant colors, clean lineart, cel shading"],
+      ["厚涂幻想风格", "semi-realistic anime, painterly shading, dramatic atmosphere"],
+      ["柔光少女特写", "1girl, solo, soft pastel lighting, detailed hair, sparkling eyes"],
+      ["水彩手绘质感", "watercolor illustration, delicate brush strokes, dreamy"],
+    ],
+    "构图与镜头": [
+      ["全身像", "full body shot"],
+      ["半身像", "upper body, cowboy shot"],
+      ["低角度仰拍", "low angle shot, dynamic perspective"],
+      ["景深虚化", "shallow depth of field, creamy bokeh background"],
+    ],
+    "成人自由标签": [
+      ["成人女性写真", "adult woman, mature female, alluring pose, soft bedroom lighting"],
+      ["优雅私房光影", "boudoir photography, warm ambient light, silk sheets, intimate atmosphere"],
+      ["二次元成人美学", "adult character, nsfw, detailed anatomy, expressive face, dramatic lighting"],
+      ["情调微醺表情", "blushing, parted lips, heavy breathing, glossy skin, sweat drops"],
+    ],
+  };
+
+  const DEFAULT_NEG_PRESET =
+    "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, blurry";
+
+  const state = {
+    config: {},
+    scenarios: [],
+    freeGpus: ["T4"],
+    proGpus: ["L4", "T4", "G4", "A100", "H100"],
+    singleShapeGpus: ["G4", "H100", "L4"],
+    accounts: [],
+    selectedScenarioId: "z-image-turbo",
+    activeTab: "txt2img",
+    activeTagCat: "画质增强",
+    initImageB64: null,
+    initImageDataUrl: null,
+    lastLogSeq: 0,
+    logEntries: [],
+    runtimeStatus: {},
+    gallery: [],
+    currentBatch: [],
+    currentStageItem: null,
+    lastSeed: -1,
+    maskPainter: null,
+    qualityPreset: "balanced",
+    loginFlowId: "",
+    loginAuthUrl: "",
+    driveAction: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function toast(msg, level = "info", durationMs = 3400) {
+    const box = $("toastContainer");
+    if (!box) return;
+    const item = document.createElement("div");
+    item.className = `toast-item ${level}`;
+    item.textContent = String(msg || "");
+    box.appendChild(item);
+    setTimeout(() => {
+      item.classList.add("fade-out");
+      setTimeout(() => item.remove(), 260);
+    }, durationMs);
+  }
+
+  async function api(url, opts = {}) {
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
+    return data;
+  }
+
+  function confirmModal(title, body) {
+    return new Promise((resolve) => {
+      const dlg = $("confirmDialog");
+      $("confirmTitle").textContent = title;
+      $("confirmBody").textContent = body;
+      const cleanup = (val) => {
+        $("confirmOk").onclick = null;
+        $("confirmCancel").onclick = null;
+        dlg.close();
+        resolve(val);
+      };
+      $("confirmOk").onclick = () => cleanup(true);
+      $("confirmCancel").onclick = () => cleanup(false);
+      dlg.showModal();
+      $("confirmCancel").focus();
+    });
+  }
+
+  // ==================== 导航标签切换 ====================
+  function switchTab(tab) {
+    state.activeTab = tab;
+    document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    const isCreate = ["txt2img", "img2img", "inpaint", "edit"].includes(tab);
+    $("viewCreate").classList.toggle("hidden", !isCreate);
+    $("viewGallery").classList.toggle("hidden", tab !== "gallery");
+    $("viewCompute").classList.toggle("hidden", tab !== "compute");
+
+    if (isCreate) {
+      const needImg = tab !== "txt2img";
+      $("imgInputCard").classList.toggle("hidden", !needImg);
+      $("maskCanvasWrap").classList.toggle("hidden", tab !== "inpaint");
+      $("initImgPreview").classList.toggle("hidden", tab === "inpaint" || !state.initImageDataUrl);
+      $("dropPlaceholder").classList.toggle("hidden", Boolean(state.initImageDataUrl));
+      $("strengthRow").classList.toggle("hidden", tab === "edit");
+      const titles = {
+        img2img: "参考底图（图生图）",
+        inpaint: "底图与局部涂抹蒙版（局部重绘）",
+        edit: "待修改原图（配合 Qwen-Image-Edit 用中文自然语言改图）",
+      };
+      if (titles[tab]) $("imgInputTitle").textContent = titles[tab];
+      if (tab === "inpaint" && state.initImageDataUrl && state.maskPainter && !state.maskPainter.hasImage) {
+        state.maskPainter.loadDataUrl(state.initImageDataUrl);
+      }
+    }
+  }
+
+  // ==================== 小白快捷标签面板 ====================
+  function renderMagicTags() {
+    const cats = $("tagCatTabs");
+    const chips = $("tagChips");
+    cats.innerHTML = "";
+    Object.keys(MAGIC_TAG_GROUPS).forEach((cat) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tag-cat-btn" + (cat === state.activeTagCat ? " active" : "");
+      btn.textContent = cat;
+      btn.onclick = () => {
+        state.activeTagCat = cat;
+        renderMagicTags();
+      };
+      cats.appendChild(btn);
+    });
+    chips.innerHTML = "";
+    (MAGIC_TAG_GROUPS[state.activeTagCat] || []).forEach(([label, text]) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "tag-chip";
+      chip.title = text;
+      chip.textContent = `+ ${label}`;
+      chip.onclick = () => {
+        const cur = $("promptInput").value.trim();
+        $("promptInput").value = cur ? `${cur}, ${text}` : text;
+      };
+      chips.appendChild(chip);
+    });
+  }
+
+  // ==================== 模型场景与显存核算 ====================
+  function getSelectedScenario() {
+    return state.scenarios.find((s) => s.id === state.selectedScenarioId) || state.scenarios[0];
+  }
+
+  function updateParamSummary() {
+    const el = $("paramSummaryText");
+    if (!el) return;
+    const w = $("widthSlider").value;
+    const h = $("heightSlider").value;
+    const steps = $("stepsSlider").value;
+    const cfg = Number($("cfgSlider").value || 1).toFixed(1);
+    el.textContent = `（${w}×${h} · ${steps}步 · CFG ${cfg}）`;
+  }
+
+  function applyQualityPreset(presetKey) {
+    state.qualityPreset = presetKey || "balanced";
+    document.querySelectorAll("#qualityPresets .ratio-btn[data-quality]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.quality === state.qualityPreset);
+    });
+    const sc = getSelectedScenario();
+    if (!sc) return;
+    const baseSteps = Number(sc.default_steps || 12);
+    let steps = baseSteps;
+    if (state.qualityPreset === "fast") {
+      steps = Math.max(4, Math.round(baseSteps * 0.65));
+    } else if (state.qualityPreset === "hd") {
+      steps = Math.min(50, Math.round(baseSteps * 1.45));
+    }
+    $("stepsSlider").value = steps;
+    $("stepsVal").textContent = String(steps);
+    $("cfgSlider").value = sc.default_cfg;
+    $("cfgVal").textContent = Number(sc.default_cfg).toFixed(1);
+    updateParamSummary();
+  }
+
+  function applyScenarioDefaults(sc) {
+    if (!sc) return;
+    setSize(sc.default_width, sc.default_height);
+    $("samplerSelect").value = sc.default_sampler;
+    applyQualityPreset(state.qualityPreset);
+    if (sc.default_negative && !$("negPromptInput").value.trim()) {
+      $("negPromptInput").value = sc.default_negative;
+    }
+    const badgesEl = $("activeScenarioBadges");
+    badgesEl.innerHTML = "";
+    (sc.badges || []).forEach((b) => {
+      const sp = document.createElement("span");
+      sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
+      sp.textContent = b;
+      badgesEl.appendChild(sp);
+    });
+  }
+
+  function selectScenario(id, applyDefaults = true) {
+    state.selectedScenarioId = id;
+    $("quickScenarioSelect").value = id;
+    renderScenarioCards();
+    if (applyDefaults) applyScenarioDefaults(getSelectedScenario());
+    refreshVramAssessment();
+  }
+
+  function renderScenarioSelectors() {
+    const sel = $("quickScenarioSelect");
+    sel.innerHTML = "";
+    state.scenarios.forEach((sc) => {
+      const opt = document.createElement("option");
+      opt.value = sc.id;
+      opt.textContent = `${sc.title} — ${sc.subtitle}`;
+      sel.appendChild(opt);
+    });
+    sel.value = state.selectedScenarioId;
+    renderScenarioCards();
+  }
+
+  function renderScenarioCards() {
+    const grid = $("scenarioGrid");
+    grid.innerHTML = "";
+    state.scenarios.forEach((sc) => {
+      const card = document.createElement("div");
+      card.className = "scenario-card" + (sc.id === state.selectedScenarioId ? " active" : "");
+      card.onclick = () => selectScenario(sc.id, true);
+
+      const title = document.createElement("div");
+      title.className = "scenario-title";
+      title.textContent = sc.title + (sc.recommended ? " ★" : "");
+
+      const sub = document.createElement("div");
+      sub.className = "scenario-sub";
+      sub.textContent = sc.subtitle;
+
+      const badges = document.createElement("div");
+      badges.className = "badge-row";
+      (sc.badges || []).forEach((b) => {
+        const sp = document.createElement("span");
+        sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
+        sp.textContent = b;
+        badges.appendChild(sp);
+      });
+
+      const eta = document.createElement("div");
+      eta.className = "scenario-eta";
+      eta.textContent = `${sc.t4_eta_text} · 预计 ${sc.estimated_vram_gib} GiB`;
+
+      card.append(title, sub, badges, eta);
+      grid.appendChild(card);
+    });
+  }
+
+  function syncHighMemOption() {
+    const gpu = $("gpuSelect").value;
+    const chk = $("highMemCheck");
+    const wrap = $("highMemWrap");
+    if (state.singleShapeGpus.includes(gpu)) {
+      chk.checked = false;
+      chk.disabled = true;
+      wrap.title = `${gpu} 自带固定高内存，无需额外勾选`;
+    } else {
+      chk.disabled = false;
+      wrap.title = "为 T4/A100 开启 High-RAM";
+    }
+  }
+
+  function populateGpus() {
+    const mode = $("modeSelect").value;
+    const list = mode === "pro" ? state.proGpus : state.freeGpus;
+    const sel = $("gpuSelect");
+    const prev = sel.value;
+    sel.innerHTML = "";
+    list.forEach((g) => {
+      const opt = document.createElement("option");
+      opt.value = g;
+      opt.textContent = g;
+      sel.appendChild(opt);
+    });
+    if (list.includes(prev)) sel.value = prev;
+    syncHighMemOption();
+    refreshVramAssessment();
+  }
+
+  async function refreshVramAssessment() {
+    const sc = getSelectedScenario();
+    if (!sc) return;
+    const gpu = $("gpuSelect").value || "T4";
+    try {
+      const res = await api(`/api/vram-assess?estimated_gib=${encodeURIComponent(sc.estimated_vram_gib)}&gpu=${encodeURIComponent(gpu)}`);
+      const a = res.assessment;
+      $("vramHint").textContent = `硬件预算核算：${gpu} 净可用 ${a.usable_gib} GiB · 当前模型预计 ${a.estimated_gib} GiB · ${a.label}`;
+    } catch (_e) {
+      $("vramHint").textContent = `预计占用 ${sc.estimated_vram_gib} GiB`;
+    }
+  }
+
+  // ==================== 尺寸与滑块联动 ====================
+  function setSize(w, h) {
+    $("widthSlider").value = w;
+    $("heightSlider").value = h;
+    $("widthVal").textContent = String(w);
+    $("heightVal").textContent = String(h);
+    document.querySelectorAll("#ratioPills .ratio-btn[data-w]").forEach((btn) => {
+      const bw = parseInt(btn.dataset.w, 10);
+      const bh = parseInt(btn.dataset.h, 10);
+      btn.classList.toggle("active", bw === w && bh === h);
+    });
+    updateParamSummary();
+  }
+
+  // ==================== 底图加载与一键流转 ====================
+  async function loadInitImageFromDataUrl(dataUrl) {
+    state.initImageDataUrl = dataUrl;
+    state.initImageB64 = dataUrl.split(",")[1] || null;
+    $("initImgPreview").src = dataUrl;
+    $("dropPlaceholder").classList.add("hidden");
+    $("initImgPreview").classList.toggle("hidden", state.activeTab === "inpaint");
+    if (state.maskPainter) {
+      await state.maskPainter.loadDataUrl(dataUrl);
+    }
+  }
+
+  async function loadInitImageFromUrl(url) {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = async () => {
+        await loadInitImageFromDataUrl(String(reader.result || ""));
+        resolve();
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function sendImageToTab(url, targetTab) {
+    await loadInitImageFromUrl(url);
+    switchTab(targetTab);
+  }
+
+  // ==================== 右侧实时大图舞台 ====================
+  function showStageItem(item) {
+    state.currentStageItem = item;
+    if (!item) return;
+    state.lastSeed = item.seed ?? -1;
+    $("stageEmpty").classList.add("hidden");
+    $("stageLoading").classList.add("hidden");
+    const img = $("stageMainImg");
+    img.src = item.url;
+    img.classList.remove("hidden");
+
+    $("btnSendImg2Img").disabled = false;
+    $("btnSendInpaint").disabled = false;
+    $("btnSendEdit").disabled = false;
+    $("btnCopyMeta").disabled = false;
+    const dl = $("btnDownloadImg");
+    dl.href = item.url;
+    dl.download = `${item.id}.png`;
+    dl.classList.remove("hidden");
+
+    $("stageMeta").textContent =
+      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps} | CFG: ${item.cfg_scale} | 提示词: ${item.prompt || "(空)"}`;
+
+    document.querySelectorAll("#batchStrip .batch-thumb").forEach((el) => {
+      el.classList.toggle("active", el.dataset.id === item.id);
+    });
+  }
+
+  function renderBatchStrip(items) {
+    state.currentBatch = items || [];
+    const strip = $("batchStrip");
+    strip.innerHTML = "";
+    if (state.currentBatch.length <= 1) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    state.currentBatch.forEach((it) => {
+      const thumb = document.createElement("img");
+      thumb.className = "batch-thumb";
+      thumb.src = it.url;
+      thumb.dataset.id = it.id;
+      thumb.onclick = () => showStageItem(it);
+      strip.appendChild(thumb);
+    });
+  }
+
+  // ==================== 账号池、OAuth 绑定与 Drive 前置权限引导 ====================
+  function renderAccounts() {
+    const box = $("accountList");
+    box.innerHTML = "";
+    if (!state.accounts.length) {
+      box.textContent = "未检测到已登录 Colab 账号，请点击右上角「+ 绑定账号」完成 Google 授权。";
+      return;
+    }
+    const mode = $("modeSelect").value || "free";
+    const wantPro = mode === "pro";
+    const saved = new Set(state.config.selected_accounts || []);
+    const cdMap = {};
+    (state.runtimeStatus.cooldown_accounts || []).forEach((c) => {
+      cdMap[c.account] = c.remaining_sec;
+    });
+    let shown = 0;
+    state.accounts.forEach((acc, idx) => {
+      const name = typeof acc === "string" ? acc : (acc.name || acc.account || acc.email || `acc-${idx}`);
+      const rawTier = String((acc && acc.tier) || "").toLowerCase();
+      const isPro = ["pro", "pro+", "pro_plus", "payg", "paid"].includes(rawTier);
+      if (rawTier && wantPro !== isPro) return;
+      shown += 1;
+
+      const wrap = document.createElement("div");
+      wrap.className = "acc-chip";
+      const lbl = document.createElement("label");
+      lbl.className = "acc-chip-main";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = name;
+      cb.dataset.tier = rawTier;
+      cb.checked = saved.size ? saved.has(name) : true;
+      const txt = document.createElement("span");
+      const tierLabel = rawTier ? rawTier.toUpperCase() : "FREE";
+      const ccu = acc && typeof acc.ccu_balance === "number" ? ` · ${acc.ccu_balance.toFixed(1)} CCU` : "";
+      const cdSec = cdMap[name];
+      const cdLabel = cdSec ? ` · 冷却 ${Math.ceil(cdSec / 60)}m` : "";
+      txt.textContent = `${name} (${tierLabel}${ccu}${cdLabel})`;
+      lbl.append(cb, txt);
+      wrap.appendChild(lbl);
+
+      const rts = Array.isArray(acc && acc.active_runtimes) ? acc.active_runtimes : [];
+      if (rts.length > 0) {
+        const badge = document.createElement("span");
+        badge.className = "acc-rt-badge";
+        badge.textContent = `运行中×${rts.length}`;
+        const btnStop = document.createElement("button");
+        btnStop.type = "button";
+        btnStop.className = "btn xs ghost acc-stop-btn";
+        btnStop.textContent = "停机";
+        btnStop.title = `立即停止 ${name} 上全部活跃 Colab 运行时以止费`;
+        btnStop.onclick = async () => {
+          const ok = await confirmModal("停止该账号运行时", `确定立即停止账号「${name}」上全部 ${rts.length} 个活跃 Colab 运行时吗？`);
+          if (!ok) return;
+          try {
+            await api("/api/runtimes/stop", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ account: name, stop_all_for_account: true }),
+            });
+            toast(`已停止 ${name} 的云端运行时`, "ok");
+            refreshAccounts(true);
+          } catch (e) {
+            toast(`停机失败: ${e.message}`, "error");
+          }
+        };
+        wrap.append(badge, btnStop);
+      }
+
+      const btnDef = document.createElement("button");
+      btnDef.type = "button";
+      btnDef.className = "btn xs ghost";
+      btnDef.textContent = (state.defaultAccount && state.defaultAccount === name) ? "★默认" : "设默认";
+      btnDef.title = `将 ${name} 设为默认账号`;
+      btnDef.onclick = async () => {
+        try {
+          await api("/api/accounts/default", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ account: name }),
+          });
+          toast(`已将 ${name} 设为默认账号`, "ok");
+          refreshAccounts(false);
+        } catch (e) {
+          toast(`设置默认失败: ${e.message}`, "error");
+        }
+      };
+
+      const btnRm = document.createElement("button");
+      btnRm.type = "button";
+      btnRm.className = "btn xs ghost";
+      btnRm.textContent = "解绑";
+      btnRm.title = `移除账号 ${name} 的本地授权凭据`;
+      btnRm.onclick = async () => {
+        const ok = await confirmModal("解绑 Google 账号", `确定移除账号「${name}」的本地 OAuth 授权凭据吗？`);
+        if (!ok) return;
+        try {
+          await api(`/api/accounts/${encodeURIComponent(name)}`, { method: "DELETE" });
+          toast(`已解绑账号 ${name}`, "ok");
+          refreshAccounts(false);
+        } catch (e) {
+          toast(`解绑失败: ${e.message}`, "error");
+        }
+      };
+      wrap.append(btnDef, btnRm);
+      box.appendChild(wrap);
+    });
+    if (shown === 0) {
+      box.textContent = wantPro
+        ? "当前账号池中没有 Pro 付费账号（已按 Free/Pro 严格隔离拦截，可点「+ 绑定账号」添加）。"
+        : "当前账号池中没有 Free 免费账号（已按 Free/Pro 严格隔离拦截，防误扣 CCU）。";
+    }
+  }
+
+  function openLoginDialog() {
+    state.loginFlowId = "";
+    state.loginAuthUrl = "";
+    $("loginHintInput").value = "";
+    $("loginCodeInput").value = "";
+    $("loginUrlBox").classList.add("hidden");
+    $("loginStatusMsg").textContent = "点击「1. 生成授权链接并打开浏览器」开始绑定。";
+    $("loginDialog").showModal();
+  }
+
+  async function openExternalUrl(url) {
+    if (!url) return;
+    try {
+      await api("/api/system/open-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+    } catch (_e) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  async function checkDriveStatus(autoEnable = false) {
+    const txt = $("driveStatusText");
+    const actRow = $("driveActionRow");
+    const btnOpen = $("btnDriveOpenUrl");
+    const btnEn = $("btnDriveEnableUrl");
+    const chosenDriveAcc = ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto";
+    txt.textContent = autoEnable ? "正在尝试自动启用 Google Drive API 并复检..." : "正在检测 Google Drive 权限与条款状态...";
+    actRow.classList.add("hidden");
+    state.driveAction = null;
+    try {
+      const res = await api(`/api/drive/status?account=${encodeURIComponent(chosenDriveAcc)}&auto_enable=${autoEnable ? "true" : "false"}`);
+      if (res.enabled) {
+        txt.textContent = `✅ ${res.message || `Google Drive 缓存已就绪（账号 ${res.account || ""}）`}`;
+        return;
+      }
+      txt.textContent = `⚠️ ${res.reason || "Google Drive 暂不可用"}`;
+      if (res.action_required) {
+        state.driveAction = res.action_required;
+        txt.textContent = `⚠️ ${res.action_required.message || res.reason}`;
+        btnOpen.textContent = res.action_required.button_label || "打开浏览器完成授权";
+        btnEn.classList.toggle("hidden", !res.action_required.enable_url);
+        actRow.classList.remove("hidden");
+      }
+    } catch (e) {
+      txt.textContent = `检测失败: ${e.message}`;
+    }
+  }
+
+  function getSelectedAccountsWithTiers() {
+    const accounts = [];
+    const tiers = {};
+    document.querySelectorAll("#accountList input[type=checkbox]:checked").forEach((el) => {
+      accounts.push(el.value);
+      if (el.dataset.tier) tiers[el.value] = el.dataset.tier;
+    });
+    return { accounts, tiers };
+  }
+
+  function renderDriveAccountSelect() {
+    const sel = $("driveCacheAccountSelect");
+    if (!sel) return;
+    const saved = String(state.config.drive_cache_account || "auto");
+    sel.innerHTML = `<option value="auto">自动选择已启用 Drive API 的账号</option>`;
+    state.accounts.forEach((acc) => {
+      const name = typeof acc === "string" ? acc : (acc.account || acc.name || "");
+      if (!name) return;
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = `${name} (${String((acc && acc.tier) || "free").toUpperCase()})`;
+      sel.appendChild(opt);
+    });
+    if ([...sel.options].some((o) => o.value === saved)) {
+      sel.value = saved;
+    }
+  }
+
+  async function refreshAccounts(force = false) {
+    try {
+      const res = await api(`/api/accounts?refresh=${force ? "true" : "false"}`);
+      state.accounts = res.accounts || [];
+      state.defaultAccount = res.default_account || "";
+      renderAccounts();
+      renderDriveAccountSelect();
+    } catch (e) {
+      $("accountList").textContent = `获取账号失败: ${e.message}`;
+    }
+  }
+
+  function renderTelemetry(st) {
+    state.runtimeStatus = st || {};
+    const dot = $("statusDot");
+    dot.className = "brand-dot";
+    if (st.ready) dot.classList.add("ready");
+    else if (st.stage === "failed") dot.classList.add("failed");
+    else if (st.stage && st.stage !== "idle") dot.classList.add("busy");
+
+    const busyOrReady = Boolean(st.ready || (st.stage && !["idle", "failed", "conflict_412"].includes(st.stage)));
+    $("btnQuickDeploy").classList.toggle("hidden", busyOrReady);
+    $("btnReleaseGpu").classList.toggle("hidden", !busyOrReady);
+    $("btnRetryNow").classList.toggle("hidden", st.stage !== "queued");
+
+    const progWrap = $("deployProgressWrap");
+    const progBar = $("deployProgressBar");
+    if (progWrap && progBar) {
+      const showProg = Boolean(st.stage && !["idle", "ready", "failed", "conflict_412"].includes(st.stage));
+      progWrap.classList.toggle("hidden", !showProg);
+      progBar.style.width = `${Math.max(4, Math.min(100, Number(st.progress || 0)))}%`;
+    }
+
+    const is412 = st.stage === "conflict_412";
+    $("conflict412Banner").classList.toggle("hidden", !is412);
+    if (is412) {
+      $("conflict412Text").textContent = st.message || "检测到外部 Colab 运行时冲突（HTTP 412），已保护未擅自强杀。";
+    }
+
+    const tel = st.telemetry || {};
+    const gpu = tel.gpu || {};
+    const ram = tel.ram || {};
+    const disk = tel.disk || {};
+
+    $("pillStatusText").textContent = st.ready
+      ? `在线 · ${st.gpu} (${st.account})`
+      : (st.stage === "idle" ? "未连接 GPU" : (st.message || st.stage));
+    $("pillVramText").textContent = gpu.vram_total_gib ? `显存 ${gpu.vram_used_gib}/${gpu.vram_total_gib}G` : "显存 --";
+
+    $("telStatus").textContent = st.message || "待机中";
+    $("telGpu").textContent = gpu.gpu_name ? `${gpu.gpu_name} (${gpu.gpu_util_pct || 0}%)` : (st.ready ? st.gpu : "--");
+    $("telVram").textContent = gpu.vram_total_gib ? `${gpu.vram_used_gib} / ${gpu.vram_total_gib} GiB` : "--";
+    $("telRamDisk").textContent = ram.ram_total_gib
+      ? `RAM ${ram.ram_used_gib}/${ram.ram_total_gib}G · 盘 ${disk.disk_used_gib || 0}/${disk.disk_total_gib || 0}G`
+      : "--";
+    if (st.idle_remaining_sec !== null && st.idle_remaining_sec !== undefined) {
+      const m = Math.floor(st.idle_remaining_sec / 60);
+      const s = st.idle_remaining_sec % 60;
+      $("telIdle").textContent = `${m}分${String(s).padStart(2, "0")}秒后自动释放`;
+    } else {
+      $("telIdle").textContent = "--";
+    }
+  }
+
+  // ==================== 防打断增量日志 ====================
+  function hasActiveSelectionIn(el) {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return false;
+    return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
+  }
+
+  function appendLogsIncremental(items) {
+    if (!items || !items.length) return;
+    const box = $("logBox");
+    const rawMode = $("rawLogCheck").checked;
+    const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 32;
+    items.forEach((it) => {
+      state.logEntries.push(it);
+      const div = document.createElement("div");
+      div.className = `log-line ${it.level || "info"}`;
+      div.textContent = `[${it.ts}] ${rawMode ? it.raw : it.plain}`;
+      box.appendChild(div);
+    });
+    const last = items[items.length - 1];
+    $("logSummaryHint").textContent = last ? last.plain : "";
+    if (nearBottom && !$("pauseScrollCheck").checked && !hasActiveSelectionIn(box)) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function rerenderAllLogs() {
+    const box = $("logBox");
+    const rawMode = $("rawLogCheck").checked;
+    box.innerHTML = "";
+    state.logEntries.forEach((it) => {
+      const div = document.createElement("div");
+      div.className = `log-line ${it.level || "info"}`;
+      div.textContent = `[${it.ts}] ${rawMode ? it.raw : it.plain}`;
+      box.appendChild(div);
+    });
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // ==================== 画廊 ====================
+  function renderGallery() {
+    $("navGalleryCount").textContent = String(state.gallery.length);
+    const grid = $("galleryGrid");
+    grid.innerHTML = "";
+    if (!state.gallery.length) {
+      grid.innerHTML = `<div class="muted-text">画廊为空，去「文生图」创作你的第一张图片吧！</div>`;
+      return;
+    }
+    state.gallery.forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "gal-card";
+
+      const img = document.createElement("img");
+      img.src = it.url;
+      img.alt = it.prompt || it.id;
+      img.onclick = () => {
+        $("lightboxImg").src = it.url;
+        $("lightboxDialog").showModal();
+      };
+
+      const meta = document.createElement("div");
+      meta.className = "gal-meta";
+
+      const p = document.createElement("div");
+      p.className = "gal-prompt";
+      p.textContent = it.prompt || "(无提示词)";
+
+      const sub = document.createElement("div");
+      sub.className = "gal-sub";
+      sub.textContent = `${it.width}×${it.height} · ${it.elapsed_sec}s · Seed ${it.seed}`;
+
+      const acts = document.createElement("div");
+      acts.className = "gal-actions";
+
+      const btnReuse = document.createElement("button");
+      btnReuse.className = "btn xs ghost";
+      btnReuse.textContent = "复用参数";
+      btnReuse.onclick = () => {
+        $("promptInput").value = it.prompt || "";
+        $("negPromptInput").value = it.negative_prompt || "";
+        $("seedInput").value = it.seed ?? -1;
+        $("stepsSlider").value = it.steps || 12;
+        $("stepsVal").textContent = String(it.steps || 12);
+        $("cfgSlider").value = it.cfg_scale || 1.0;
+        $("cfgVal").textContent = Number(it.cfg_scale || 1.0).toFixed(1);
+        switchTab("txt2img");
+      };
+
+      const btnI2I = document.createElement("button");
+      btnI2I.className = "btn xs ghost";
+      btnI2I.textContent = "送图生图";
+      btnI2I.onclick = () => sendImageToTab(it.url, "img2img");
+
+      const btnDel = document.createElement("button");
+      btnDel.className = "btn xs ghost";
+      btnDel.textContent = "删除";
+      btnDel.onclick = async () => {
+        await api(`/api/gallery/${encodeURIComponent(it.id)}`, { method: "DELETE" });
+        state.gallery = state.gallery.filter((x) => x.id !== it.id);
+        renderGallery();
+      };
+
+      acts.append(btnReuse, btnI2I, btnDel);
+      meta.append(p, sub, acts);
+      card.append(img, meta);
+      grid.appendChild(card);
+    });
+  }
+
+  // ==================== LoRA ====================
+  function addLoraRow(name = "", weight = 0.8) {
+    const row = document.createElement("div");
+    row.className = "lora-row";
+    const inpName = document.createElement("input");
+    inpName.type = "text";
+    inpName.placeholder = "LoRA 文件名（不含 .safetensors）";
+    inpName.value = name;
+    const inpW = document.createElement("input");
+    inpW.type = "number";
+    inpW.step = "0.05";
+    inpW.min = "-2";
+    inpW.max = "2";
+    inpW.value = String(weight);
+    const btnRm = document.createElement("button");
+    btnRm.type = "button";
+    btnRm.className = "btn xs ghost";
+    btnRm.textContent = "×";
+    btnRm.onclick = () => row.remove();
+    row.append(inpName, inpW, btnRm);
+    $("loraList").appendChild(row);
+  }
+
+  function collectLoras() {
+    return [...document.querySelectorAll("#loraList .lora-row")]
+      .map((row) => {
+        const inputs = row.querySelectorAll("input");
+        return { name: inputs[0].value.trim(), weight: parseFloat(inputs[1].value || "0.8") };
+      })
+      .filter((x) => x.name);
+  }
+
+  // ==================== 部署与生图操作 ====================
+  async function handleDeploy(forceTakeover = false) {
+    const st = state.runtimeStatus;
+    if (!forceTakeover && (st.ready || st.generating || (st.stage && !["idle", "failed", "conflict_412"].includes(st.stage)))) {
+      const ok = await confirmModal(
+        "检测到已有进行中的算力/任务",
+        "重新部署将中断或切换当前云端 GPU 会话。确定要继续吗？"
+      );
+      if (!ok) return;
+    }
+    const { accounts, tiers } = getSelectedAccountsWithTiers();
+    if (!accounts.length) {
+      toast("请先勾选至少一个匹配当前模式的已登录 Colab 账号，或点击「+ 绑定账号」。", "warn");
+      switchTab("compute");
+      return;
+    }
+    const payload = {
+      mode: $("modeSelect").value,
+      gpu: $("gpuSelect").value,
+      high_mem: $("highMemCheck").checked,
+      engine: $("engineSelect").value,
+      scenario_id: state.selectedScenarioId,
+      accounts,
+      account_tiers: tiers,
+      acquire_strategy: $("strategySelect").value,
+      force_takeover: Boolean(forceTakeover),
+      queue_retry_on_no_gpu: $("queueRetryCheck").checked,
+      queue_max_minutes: parseInt($("queueMaxMinInput").value || "30", 10),
+      drive_cache_enabled: $("driveCacheCheck").checked,
+      drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
+      idle_stop_minutes: parseInt($("idleMinutesInput").value || "20", 10),
+      custom_model_source: $("customModelSource").value.trim(),
+      custom_model_file: $("customModelFile").value.trim(),
+      civitai_api_key: $("civitaiKeyInput").value.trim(),
+      hf_token: $("hfTokenInput").value.trim(),
+    };
+    try {
+      const res = await api("/api/runtime/deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      renderTelemetry(res.status);
+      toast("已发起云端算力部署，可在下方日志实时查看进度。", "ok");
+    } catch (e) {
+      toast(`部署启动失败: ${e.message}`, "error", 5000);
+    }
+  }
+
+  async function handleGenerate(overrideMode = null) {
+    const mode = overrideMode || state.activeTab;
+    const body = {
+      prompt: $("promptInput").value,
+      negative_prompt: $("negPromptInput").value,
+      width: parseInt($("widthSlider").value || "1024", 10),
+      height: parseInt($("heightSlider").value || "1024", 10),
+      steps: parseInt($("stepsSlider").value || "8", 10),
+      cfg_scale: parseFloat($("cfgSlider").value || "1.0"),
+      sampler: $("samplerSelect").value,
+      seed: parseInt($("seedInput").value || "-1", 10),
+      batch_count: parseInt($("batchSlider").value || "1", 10),
+      strength: parseFloat($("strengthSlider").value || "0.75"),
+      loras: collectLoras(),
+      mode,
+    };
+
+    if (mode === "comfy_workflow") {
+      try {
+        body.comfy_workflow = JSON.parse($("comfyJsonInput").value || "{}");
+      } catch (_e) {
+        toast("ComfyUI JSON 格式无效，请检查语法。", "error");
+        return;
+      }
+    } else if (["img2img", "inpaint", "edit"].includes(mode)) {
+      if (!state.initImageB64) {
+        toast("请先上传参考底图，或从已有生成图点击「发送到图生图 / 局部重绘 / 指令改图」。", "warn");
+        return;
+      }
+      body.init_image_b64 = state.initImageB64;
+      if (mode === "inpaint" && state.maskPainter) {
+        body.mask_image_b64 = state.maskPainter.exportMaskBase64();
+      }
+    }
+
+    const btn = $("btnGenerate");
+    btn.disabled = true;
+    $("genBtnText").textContent = "云端 GPU 正在绘制中...";
+    $("stageEmpty").classList.add("hidden");
+    $("stageMainImg").classList.add("hidden");
+    $("stageLoading").classList.remove("hidden");
+    $("stageLoadingText").textContent = `正在生成 ${body.batch_count} 张图像 (${body.width}×${body.height})...`;
+
+    try {
+      const res = await api("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (res.items && res.items.length) {
+        state.gallery = [...res.items.slice().reverse(), ...state.gallery];
+        renderGallery();
+        renderBatchStrip(res.items);
+        showStageItem(res.items[0]);
+      }
+    } catch (e) {
+      $("stageLoading").classList.add("hidden");
+      if (state.currentStageItem) $("stageMainImg").classList.remove("hidden");
+      else $("stageEmpty").classList.remove("hidden");
+      toast(`生成失败: ${e.message}`, "error", 5000);
+    } finally {
+      btn.disabled = false;
+      $("genBtnText").textContent = "开始生成图像";
+    }
+  }
+
+  async function pollLoop() {
+    try {
+      const res = await api(`/api/runtime/status?since_seq=${state.lastLogSeq}`);
+      renderTelemetry(res.status);
+      if (res.logs && res.logs.items && res.logs.items.length) {
+        state.lastLogSeq = res.logs.seq;
+        appendLogsIncremental(res.logs.items);
+      }
+    } catch (_e) {}
+  }
+
+  // ==================== 初始化 ====================
+  async function init() {
+    state.maskPainter = new window.MaskPainter($("baseCanvas"), $("maskCanvas"));
+
+    const boot = await api("/api/bootstrap");
+    state.config = boot.config || {};
+    state.scenarios = boot.scenarios || [];
+    state.freeGpus = boot.free_gpus || ["T4"];
+    state.proGpus = boot.pro_gpus || ["L4", "T4", "G4", "A100", "H100"];
+    state.singleShapeGpus = boot.single_shape_gpus || ["G4", "H100", "L4"];
+    state.selectedScenarioId = state.config.active_scenario || (state.scenarios[0] && state.scenarios[0].id) || "z-image-turbo";
+    state.gallery = boot.gallery || [];
+
+    $("modeSelect").value = state.config.preferred_mode || "free";
+    $("strategySelect").value = state.config.acquire_strategy || "sequential";
+    $("engineSelect").value = state.config.default_engine || "sd-cpp";
+    $("queueRetryCheck").checked = state.config.queue_retry_on_no_gpu !== false;
+    $("queueMaxMinInput").value = state.config.queue_max_minutes ?? 30;
+    $("driveCacheCheck").checked = state.config.drive_cache_enabled !== false;
+    $("idleMinutesInput").value = state.config.free_idle_stop_minutes ?? 20;
+
+    if (boot.colab_cli && boot.colab_cli.outdated) {
+      $("cliOutdatedBanner").classList.remove("hidden");
+      $("cliOutdatedText").textContent =
+        `检测到 colab-bridge 的 google-colab-cli 版本为 ${boot.colab_cli.version}（低于 ${boot.colab_cli.min_required}），建议升级以防 Colab 403 / G4 分配失败。`;
+    }
+
+    populateGpus();
+    renderScenarioSelectors();
+    applyScenarioDefaults(getSelectedScenario());
+    renderMagicTags();
+    renderTelemetry(boot.status || {});
+    renderGallery();
+    if (state.gallery.length) showStageItem(state.gallery[0]);
+    refreshAccounts(false);
+
+    // 导航与快捷交互绑定
+    document.querySelectorAll("#mainNav .nav-tab").forEach((btn) => {
+      btn.onclick = () => switchTab(btn.dataset.tab);
+    });
+    $("gpuPill").onclick = () => switchTab("compute");
+    $("quickScenarioSelect").onchange = (e) => selectScenario(e.target.value, true);
+    $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); };
+    $("gpuSelect").onchange = () => { syncHighMemOption(); refreshVramAssessment(); };
+
+    // 滑块与傻瓜质量预设联动
+    document.querySelectorAll("#qualityPresets .ratio-btn[data-quality]").forEach((btn) => {
+      btn.onclick = () => applyQualityPreset(btn.dataset.quality);
+    });
+    $("widthSlider").oninput = (e) => setSize(parseInt(e.target.value, 10), parseInt($("heightSlider").value, 10));
+    $("heightSlider").oninput = (e) => setSize(parseInt($("widthSlider").value, 10), parseInt(e.target.value, 10));
+    $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); };
+    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); };
+    $("batchSlider").oninput = (e) => { $("batchVal").textContent = `${e.target.value} 张`; };
+    $("strengthSlider").oninput = (e) => { $("strengthVal").textContent = Number(e.target.value).toFixed(2); };
+
+    document.querySelectorAll("#ratioPills .ratio-btn[data-w]").forEach((btn) => {
+      btn.onclick = () => setSize(parseInt(btn.dataset.w, 10), parseInt(btn.dataset.h, 10));
+    });
+    $("btnSwapWH").onclick = () => setSize(parseInt($("heightSlider").value, 10), parseInt($("widthSlider").value, 10));
+
+    // 提示词与标签
+    $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
+    $("btnClearPrompt").onclick = () => { $("promptInput").value = ""; };
+    $("btnFillNegPreset").onclick = () => { $("negPromptInput").value = DEFAULT_NEG_PRESET; };
+    $("btnRandomSeed").onclick = () => { $("seedInput").value = "-1"; };
+    $("btnReuseLastSeed").onclick = () => { if (state.lastSeed >= 0) $("seedInput").value = String(state.lastSeed); };
+
+    // 拖拽与上传底图
+    const handleFile = (file) => {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => loadInitImageFromDataUrl(String(reader.result || ""));
+      reader.readAsDataURL(file);
+    };
+    $("initImageFile").onchange = (e) => handleFile(e.target.files && e.target.files[0]);
+    const dz = $("dropZone");
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+    dz.ondragleave = () => dz.classList.remove("dragover");
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleFile(e.dataTransfer.files[0]);
+      }
+    };
+    $("btnClearInitImg").onclick = () => {
+      state.initImageB64 = null;
+      state.initImageDataUrl = null;
+      $("initImgPreview").classList.add("hidden");
+      $("dropPlaceholder").classList.remove("hidden");
+      if (state.maskPainter) { state.maskPainter.clearMask(); state.maskPainter.hasImage = false; }
+    };
+
+    // 蒙版画笔
+    $("brushSize").oninput = (e) => { if (state.maskPainter) state.maskPainter.brushSize = parseInt(e.target.value, 10); };
+    $("btnMaskEraser").onclick = () => {
+      if (!state.maskPainter) return;
+      state.maskPainter.eraser = !state.maskPainter.eraser;
+      $("btnMaskEraser").textContent = `橡皮擦: ${state.maskPainter.eraser ? "开" : "关"}`;
+    };
+    $("btnClearMask").onclick = () => state.maskPainter && state.maskPainter.clearMask();
+
+    // 大图灯箱 & 一键流转
+    $("stageMainImg").onclick = () => {
+      if (!state.currentStageItem) return;
+      $("lightboxImg").src = state.currentStageItem.url;
+      $("lightboxDialog").showModal();
+    };
+    $("btnCloseLightbox").onclick = () => $("lightboxDialog").close();
+    $("btnSendImg2Img").onclick = () => state.currentStageItem && sendImageToTab(state.currentStageItem.url, "img2img");
+    $("btnSendInpaint").onclick = () => state.currentStageItem && sendImageToTab(state.currentStageItem.url, "inpaint");
+    $("btnSendEdit").onclick = () => state.currentStageItem && sendImageToTab(state.currentStageItem.url, "edit");
+    $("btnCopyMeta").onclick = () => {
+      navigator.clipboard.writeText($("stageMeta").textContent || "");
+      toast("已复制本图完整生成参数。", "ok");
+    };
+
+    // OAuth 账号绑定向导与快捷多选
+    $("btnTopBindAccount").onclick = openLoginDialog;
+    $("btnBindAccount").onclick = openLoginDialog;
+    $("btnLoginClose").onclick = () => $("loginDialog").close();
+    $("btnLoginStart").onclick = async () => {
+      $("loginStatusMsg").textContent = "正在生成 Google OAuth 授权链接...";
+      try {
+        const res = await api("/api/accounts/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account_hint: $("loginHintInput").value.trim() || null, open_browser: true }),
+        });
+        const d = res.data || {};
+        state.loginFlowId = d.flow_id || "";
+        state.loginAuthUrl = d.auth_url || d.url || "";
+        $("loginUrlBox").classList.toggle("hidden", !state.loginAuthUrl);
+        $("loginStatusMsg").textContent = "请在浏览器中登录并允许授权，然后粘贴回调地址或授权码点击「完成绑定」。";
+      } catch (e) {
+        $("loginStatusMsg").textContent = `生成授权链接失败: ${e.message}`;
+      }
+    };
+    $("btnOpenLoginUrl").onclick = () => openExternalUrl(state.loginAuthUrl);
+    $("btnCopyLoginUrl").onclick = () => {
+      if (state.loginAuthUrl) {
+        navigator.clipboard.writeText(state.loginAuthUrl);
+        toast("已复制 OAuth 授权链接", "ok");
+      }
+    };
+    $("btnLoginFinish").onclick = async () => {
+      const code = $("loginCodeInput").value.trim();
+      if (!state.loginFlowId || !code) {
+        toast("请先点击「1. 生成授权链接」并在浏览器完成后粘贴授权码。", "warn");
+        return;
+      }
+      $("loginStatusMsg").textContent = "正在校验授权码并保存账号凭据...";
+      try {
+        await api("/api/accounts/login/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            flow_id: state.loginFlowId,
+            code,
+            account: $("loginHintInput").value.trim() || null,
+          }),
+        });
+        $("loginDialog").close();
+        toast("Google 账号绑定成功！", "ok");
+        refreshAccounts(true);
+      } catch (e) {
+        $("loginStatusMsg").textContent = `绑定失败: ${e.message}`;
+      }
+    };
+    $("btnSelectAllAccounts").onclick = () => {
+      document.querySelectorAll("#accountList input[type=checkbox]").forEach((cb) => { cb.checked = true; });
+    };
+    $("btnSelectOneAccount").onclick = () => {
+      document.querySelectorAll("#accountList input[type=checkbox]").forEach((cb, i) => { cb.checked = i === 0; });
+    };
+
+    // Drive 前置权限检测与一键引导
+    $("btnCheckDrive").onclick = () => checkDriveStatus(false);
+    $("btnAutoEnableDrive").onclick = () => checkDriveStatus(true);
+    $("btnDriveRecheck").onclick = () => checkDriveStatus(true);
+    $("btnDriveOpenUrl").onclick = () => state.driveAction && openExternalUrl(state.driveAction.url);
+    $("btnDriveEnableUrl").onclick = () => state.driveAction && openExternalUrl(state.driveAction.enable_url);
+
+    // 排队立即重问 & 打开画廊文件夹
+    $("btnRetryNow").onclick = async () => {
+      const res = await api("/api/runtime/retry-now", { method: "POST" });
+      toast(res.triggered ? "已立即触发下一轮 GPU 问卡！" : "当前未处于排队状态。", "info");
+    };
+    $("btnOpenGalleryFolder").onclick = async () => {
+      try {
+        await api("/api/system/open-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+      } catch (e) {
+        toast(`打开文件夹失败: ${e.message}`, "error");
+      }
+    };
+
+    // 按钮动作
+    $("btnQuickDeploy").onclick = () => handleDeploy(false);
+    $("btnDeployFromCompute").onclick = () => handleDeploy(false);
+    $("btnForceTakeover412").onclick = async () => {
+      const ok = await confirmModal(
+        "确认接管外部 Colab 运行时",
+        "将先停止冲突账号上已有的外部 Colab 会话并重新分配 GPU，确定继续吗？"
+      );
+      if (ok) handleDeploy(true);
+    };
+    $("btnGenerate").onclick = () => handleGenerate();
+    $("btnRunComfyJson").onclick = () => handleGenerate("comfy_workflow");
+    $("btnAddLora").onclick = () => addLoraRow();
+    $("btnRefreshAccounts").onclick = () => refreshAccounts(true);
+    $("btnRefreshGallery").onclick = async () => {
+      const r = await api("/api/gallery");
+      state.gallery = r.items || [];
+      renderGallery();
+    };
+    $("rawLogCheck").onchange = rerenderAllLogs;
+    $("btnCopyLogs").onclick = () => {
+      const rawMode = $("rawLogCheck").checked;
+      const text = state.logEntries.map((x) => `[${x.ts}] ${rawMode ? x.raw : x.plain}`).join("\n");
+      navigator.clipboard.writeText(text || "(暂无日志)");
+    };
+    $("btnCopyApi").onclick = () => {
+      const apiUrl = `${window.location.origin}/v1/images/generations`;
+      navigator.clipboard.writeText(apiUrl);
+      toast(`已复制 OpenAI 兼容生图 API 地址：${apiUrl}`, "ok");
+    };
+    $("btnReleaseGpu").onclick = async () => {
+      const ok = await confirmModal("释放云端 GPU", "确定要立即停止并释放当前云端 Colab 运行时吗？");
+      if (!ok) return;
+      const res = await api("/api/runtime/stop?release_colab=true", { method: "POST" });
+      renderTelemetry(res.status);
+    };
+    $("btnShutdown").onclick = async () => {
+      const ok = await confirmModal("安全退出", "退出前将自动释放云端 GPU 与后台桥接进程，确定退出吗？");
+      if (!ok) return;
+      await api("/api/system/shutdown", { method: "POST" });
+      window.close();
+    };
+    $("btnSaveConfig").onclick = async () => {
+      await api("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preferred_mode: $("modeSelect").value,
+          default_engine: $("engineSelect").value,
+          active_scenario: state.selectedScenarioId,
+          acquire_strategy: $("strategySelect").value,
+          queue_retry_on_no_gpu: $("queueRetryCheck").checked,
+          queue_max_minutes: parseInt($("queueMaxMinInput").value || "30", 10),
+          drive_cache_enabled: $("driveCacheCheck").checked,
+          drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
+          free_idle_stop_minutes: parseInt($("idleMinutesInput").value || "20", 10),
+          civitai_api_key: $("civitaiKeyInput").value.trim(),
+          hf_token: $("hfTokenInput").value.trim(),
+          selected_accounts: getSelectedAccountsWithTiers().accounts,
+        }),
+      });
+      toast("配置已原子保存到本地 config/config.json。", "ok");
+    };
+
+    setInterval(pollLoop, 2500);
+  }
+
+  window.addEventListener("DOMContentLoaded", init);
+})();

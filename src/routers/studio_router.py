@@ -1,0 +1,444 @@
+"""FastAPI router for Colab Image Studio WebUI & system control endpoints."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+try:
+    from ..core.bridge_adapter import detect_colab_cli_version
+    from ..core.desktop_shell import compute_disk_build_id
+    from ..core.engine_base import GenerateRequest, LoraSpec
+    from ..core.model_catalog import (
+        FREE_ALLOWED_GPUS,
+        PRO_ALLOWED_GPUS,
+        SINGLE_SHAPE_GPUS,
+        assess_vram_fit,
+        list_scenarios,
+    )
+    from ..core.storage_utils import atomic_write_json
+except (ImportError, ValueError):
+    from core.bridge_adapter import detect_colab_cli_version  # type: ignore
+    from core.desktop_shell import compute_disk_build_id  # type: ignore
+    from core.engine_base import GenerateRequest, LoraSpec  # type: ignore
+    from core.model_catalog import (  # type: ignore
+        FREE_ALLOWED_GPUS,
+        PRO_ALLOWED_GPUS,
+        SINGLE_SHAPE_GPUS,
+        assess_vram_fit,
+        list_scenarios,
+    )
+    from core.storage_utils import atomic_write_json  # type: ignore
+
+
+class LoraItemIn(BaseModel):
+    name: str
+    weight: float = 0.8
+    url: str = ""
+
+
+class GenerateBody(BaseModel):
+    prompt: str = Field(default="")
+    negative_prompt: str = Field(default="")
+    width: int = Field(default=1024, ge=256, le=2048)
+    height: int = Field(default=1024, ge=256, le=2048)
+    steps: int = Field(default=12, ge=1, le=80)
+    cfg_scale: float = Field(default=1.0, ge=0.5, le=20.0)
+    sampler: str = Field(default="euler")
+    seed: int = Field(default=-1)
+    batch_count: int = Field(default=1, ge=1, le=16)
+    strength: float = Field(default=0.75, ge=0.05, le=1.0)
+    init_image_b64: Optional[str] = None
+    mask_image_b64: Optional[str] = None
+    loras: List[LoraItemIn] = Field(default_factory=list)
+    mode: str = Field(default="txt2img")
+    comfy_workflow: Optional[Dict[str, Any]] = None
+
+
+def _is_runtime_token_expired(rt: Dict[str, Any]) -> bool:
+    exp_raw = str(rt.get("token_expires_at") or "").strip()
+    if not exp_raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt < datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
+def build_studio_router(
+    *,
+    app_id: str,
+    src_dir: Path,
+    config_file: Path,
+    data_dir: Path,
+    cfg: Dict[str, Any],
+    adapter: Any,
+    runtime_mgr: Any,
+    gallery: Any,
+    boot_build_id: str,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/api/health")
+    def api_health(request: Request) -> Dict[str, Any]:
+        if getattr(request.app.state, "shutting_down", False):
+            raise HTTPException(status_code=503, detail="shutting_down")
+        disk_id = compute_disk_build_id(src_dir)
+        return {
+            "ok": True,
+            "app_id": app_id,
+            "pid": os.getpid(),
+            "build_id": boot_build_id,
+            "build_stale": disk_id != boot_build_id,
+            "ts": time.time(),
+        }
+
+    @router.get("/api/bootstrap")
+    def api_bootstrap() -> Dict[str, Any]:
+        waifu_dir = src_dir.parent.parent / "colab-waifu2x-gui"
+        cli_info = detect_colab_cli_version(src_dir.parent, str(cfg.get("colab_bridge_home") or ""))
+        return {
+            "ok": True,
+            "config": cfg,
+            "scenarios": list_scenarios(),
+            "free_gpus": list(FREE_ALLOWED_GPUS),
+            "pro_gpus": list(PRO_ALLOWED_GPUS),
+            "single_shape_gpus": sorted(SINGLE_SHAPE_GPUS),
+            "status": runtime_mgr.get_public_status(),
+            "gallery": gallery.list_items(limit=60),
+            "waifu2x_available": waifu_dir.is_dir(),
+            "colab_cli": cli_info,
+        }
+
+    @router.get("/api/vram-assess")
+    def api_vram_assess(estimated_gib: float = 7.8, gpu: str = "T4") -> Dict[str, Any]:
+        return {"ok": True, "assessment": assess_vram_fit(estimated_gib, gpu)}
+
+    @router.get("/api/accounts")
+    def api_accounts(refresh: bool = False) -> Dict[str, Any]:
+        rt_warning = ""
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_acc = pool.submit(adapter.list_accounts, refresh_usage=refresh)
+                fut_rt = pool.submit(adapter.list_runtimes, sync_remote=refresh) if hasattr(adapter, "list_runtimes") else None
+                acc_data = fut_acc.result()
+                rt_data: Dict[str, Any] = {"runtimes": []}
+                if fut_rt is not None:
+                    try:
+                        rt_data = fut_rt.result() or {"runtimes": []}
+                    except Exception as rt_exc:
+                        rt_warning = str(rt_exc)
+        except Exception as exc:
+            return {"ok": False, "accounts": [], "runtimes": [], "error": str(exc)}
+
+        raw_accounts = acc_data.get("accounts") if isinstance(acc_data, dict) else []
+        raw_runtimes_all = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+        raw_runtimes: List[Dict[str, Any]] = []
+        stale_filtered = 0
+        for rt in (raw_runtimes_all or []):
+            if not isinstance(rt, dict):
+                continue
+            if (not refresh) and _is_runtime_token_expired(rt):
+                stale_filtered += 1
+                continue
+            raw_runtimes.append(rt)
+
+        rt_by_acc: Dict[str, List[Dict[str, Any]]] = {}
+        for rt in raw_runtimes:
+            rt_by_acc.setdefault(str(rt.get("account") or ""), []).append(rt)
+
+        enriched: List[Dict[str, Any]] = []
+        for acc in (raw_accounts or []):
+            if not isinstance(acc, dict):
+                continue
+            name = str(acc.get("account") or acc.get("name") or "")
+            tier = str(acc.get("tier") or "free").lower()
+            enriched.append({**acc, "account": name, "tier": tier, "active_runtimes": rt_by_acc.get(name, [])})
+
+        enriched.sort(key=lambda a: (0 if a["tier"] == "free" else 1, a["account"]))
+        return {
+            "ok": True,
+            "refreshed_at": time.strftime("%H:%M:%S"),
+            "warning": rt_warning,
+            "stale_runtimes_filtered": stale_filtered,
+            "default_account": acc_data.get("default_account") if isinstance(acc_data, dict) else None,
+            "low_ccu_warnings": acc_data.get("low_ccu_warnings") if isinstance(acc_data, dict) else [],
+            "accounts": enriched,
+            "runtimes": raw_runtimes,
+        }
+
+    @router.post("/api/accounts/login/start")
+    def api_login_start(payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            res = adapter.login_start(
+                account_hint=(payload or {}).get("account_hint") or None,
+                label=(payload or {}).get("label") or None,
+                open_browser=bool((payload or {}).get("open_browser", True)),
+            )
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/accounts/login/finish")
+    def api_login_finish(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        flow_id = str(body.get("flow_id") or "").strip()
+        code = str(body.get("code") or "").strip()
+        if not flow_id or not code:
+            raise HTTPException(status_code=400, detail="flow_id 和授权码（或回调地址）均不能为空")
+        try:
+            res = adapter.login_finish(
+                flow_id=flow_id,
+                code=code,
+                account=body.get("account") or None,
+                label=body.get("label") or None,
+            )
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/accounts/default")
+    def api_set_default_account(payload: Dict[str, Any]) -> Dict[str, Any]:
+        acct = str((payload or {}).get("account") or "").strip()
+        if not acct:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.set_default_account(acct)
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/accounts/{account_name}")
+    def api_remove_account(account_name: str) -> Dict[str, Any]:
+        acct = str(account_name or "").strip()
+        if not acct:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.remove_account(acct)
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/runtimes/stop")
+    def api_stop_account_runtime(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        account = str(body.get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.stop_runtime(
+                account=account,
+                session_name=body.get("session_name") or None,
+                stop_all_for_account=bool(body.get("stop_all_for_account", False)),
+            )
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/drive/status")
+    def api_drive_status(account: str = "", auto_enable: bool = False) -> Dict[str, Any]:
+        if not hasattr(adapter, "prepare_drive_cache"):
+            return {"ok": True, "enabled": False, "reason": "当前适配器未启用 Drive 状态检测"}
+        try:
+            target = (account or "").strip() or str(cfg.get("drive_cache_account") or "auto")
+            res = adapter.prepare_drive_cache(
+                account=target,
+                preferred_account=str(cfg.get("drive_cache_account") or ""),
+                cached_quota_projects=dict(cfg.get("drive_quota_projects") or {}),
+                auto_enable=bool(auto_enable),
+                timeout_sec=40.0 if auto_enable else 20.0,
+            )
+            if isinstance(res, dict) and isinstance(res.get("quota_map_updates"), dict) and res["quota_map_updates"]:
+                merged = dict(cfg.get("drive_quota_projects") or {})
+                merged.update(res["quota_map_updates"])
+                cfg["drive_quota_projects"] = merged
+                atomic_write_json(config_file, cfg)
+            return res if isinstance(res, dict) else {"ok": False, "enabled": False, "reason": "无效返回"}
+        except Exception as exc:
+            return {"ok": False, "enabled": False, "reason": str(exc)}
+
+    @router.post("/api/config")
+    def api_save_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+        allowed_keys = {
+            "preferred_mode",
+            "default_session_name",
+            "default_engine",
+            "active_scenario",
+            "acquire_strategy",
+            "queue_retry_on_no_gpu",
+            "queue_retry_interval_sec",
+            "queue_max_minutes",
+            "free_idle_stop_minutes",
+            "pro_idle_stop_minutes",
+            "drive_cache_enabled",
+            "drive_cache_dir",
+            "drive_cache_account",
+            "civitai_api_key",
+            "hf_token",
+            "selected_accounts",
+            "proxy_url",
+        }
+        for k, v in payload.items():
+            if k in allowed_keys:
+                cfg[k] = v
+        atomic_write_json(config_file, cfg)
+        return {"ok": True, "config": cfg}
+
+    @router.get("/api/runtime/status")
+    def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "status": runtime_mgr.get_public_status(),
+            "logs": runtime_mgr.get_logs(since_seq=since_seq),
+        }
+
+    @router.post("/api/runtime/deploy")
+    def api_runtime_deploy(payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            # Persist user's chosen preferences atomically (WYSIWYG state truth)
+            for k in ("mode", "engine", "scenario_id", "acquire_strategy", "drive_cache_enabled", "drive_cache_account"):
+                if k in payload:
+                    mapped = {
+                        "mode": "preferred_mode",
+                        "engine": "default_engine",
+                        "scenario_id": "active_scenario",
+                    }.get(k, k)
+                    cfg[mapped] = payload[k]
+            if isinstance(payload.get("accounts"), list):
+                cfg["selected_accounts"] = payload["accounts"]
+            atomic_write_json(config_file, cfg)
+            status = runtime_mgr.start_deploy(payload)
+            return {"ok": True, "status": status}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @router.post("/api/runtime/stop")
+    def api_runtime_stop(release_colab: bool = True) -> Dict[str, Any]:
+        st = runtime_mgr.stop_active_runtime(release_colab=release_colab)
+        return {"ok": True, "status": st}
+
+    @router.post("/api/runtime/retry-now")
+    def api_runtime_retry_now() -> Dict[str, Any]:
+        triggered = bool(runtime_mgr.trigger_retry_now()) if hasattr(runtime_mgr, "trigger_retry_now") else False
+        return {"ok": True, "triggered": triggered, "status": runtime_mgr.get_public_status()}
+
+    @router.post("/api/generate")
+    def api_generate(body: GenerateBody) -> Dict[str, Any]:
+        if body.mode != "comfy_workflow" and not body.prompt.strip():
+            raise HTTPException(status_code=400, detail="请输入正向提示词（Prompt）")
+        req = GenerateRequest(
+            prompt=body.prompt,
+            negative_prompt=body.negative_prompt,
+            width=body.width,
+            height=body.height,
+            steps=body.steps,
+            cfg_scale=body.cfg_scale,
+            sampler=body.sampler,
+            seed=body.seed,
+            batch_count=body.batch_count,
+            strength=body.strength,
+            init_image_b64=body.init_image_b64,
+            mask_image_b64=body.mask_image_b64,
+            loras=[LoraSpec(name=x.name, weight=x.weight, url=x.url) for x in body.loras if x.name.strip()],
+            mode=body.mode,
+            comfy_workflow=body.comfy_workflow,
+        )
+        saved_records: List[Dict[str, Any]] = []
+
+        def _on_img(item: Any, _idx: int, _total: int) -> None:
+            meta = dict(item.metadata)
+            meta.update({"seed": item.seed, "width": item.width, "height": item.height, "elapsed_sec": item.elapsed_sec})
+            saved_records.append(gallery.save_image(item.png_bytes, meta))
+
+        try:
+            runtime_mgr.generate_images(req, on_image=_on_img)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {"ok": True, "items": saved_records}
+
+    @router.get("/api/gallery")
+    def api_gallery(limit: int = 80) -> Dict[str, Any]:
+        return {"ok": True, "items": gallery.list_items(limit=limit)}
+
+    @router.get("/api/gallery/file/{rel_path:path}")
+    def api_gallery_file(rel_path: str) -> FileResponse:
+        try:
+            p = gallery.resolve_file(rel_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="图片不存在")
+        return FileResponse(p, media_type="image/png")
+
+    @router.delete("/api/gallery/{item_id}")
+    def api_gallery_delete(item_id: str) -> Dict[str, Any]:
+        ok = gallery.delete_item(item_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        return {"ok": True}
+
+    @router.post("/api/system/open-url")
+    def api_open_url(payload: Dict[str, Any]) -> Dict[str, Any]:
+        raw_url = str((payload or {}).get("url") or "").strip()
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise HTTPException(status_code=400, detail="仅允许打开安全的 HTTPS 链接")
+        webbrowser.open(raw_url, new=2)
+        return {"ok": True, "url": raw_url}
+
+    @router.post("/api/system/open-folder")
+    def api_open_folder(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        raw_path = str((payload or {}).get("path") or "").strip()
+        gallery_root = (data_dir / "gallery").resolve()
+        gallery_root.mkdir(parents=True, exist_ok=True)
+        target = gallery_root if not raw_path else Path(raw_path).resolve()
+        allowed_roots = [gallery_root, data_dir.resolve()]
+        if not any(target.is_relative_to(r) for r in allowed_roots):
+            raise HTTPException(status_code=403, detail="仅允许打开本工具的数据/画廊输出目录")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"路径不存在: {target}")
+        if os.name == "nt":
+            if target.is_file():
+                subprocess.Popen(["explorer.exe", "/select,", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["explorer.exe", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "path": str(target)}
+        return {"ok": False, "unsupported": True, "message": "非 Windows 环境请直接下载原图"}
+
+    @router.post("/api/system/open-gui")
+    def api_open_gui(request: Request) -> Dict[str, Any]:
+        cb = getattr(request.app.state, "on_open_gui", None)
+        if callable(cb):
+            threading.Thread(target=cb, daemon=True).start()
+        return {"ok": True}
+
+    @router.post("/api/system/shutdown")
+    def api_system_shutdown(request: Request) -> Dict[str, Any]:
+        def _bg_stop() -> None:
+            time.sleep(0.15)
+            runtime_mgr.shutdown()
+            req_shutdown = getattr(request.app.state, "request_shutdown", None)
+            if callable(req_shutdown):
+                req_shutdown()
+
+        threading.Thread(target=_bg_stop, daemon=True).start()
+        return {"ok": True, "message": "正在释放云端算力并安全退出..."}
+
+    return router

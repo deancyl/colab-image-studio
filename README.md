@@ -1,0 +1,141 @@
+# Colab Image Studio
+
+[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
+**Colab Image Studio** 是一款基于 Google Colab 云端 GPU 的**双引擎 AI 生图桌面工作台**。它面向 Windows 本地桌面体验设计，提供类似 Stable Diffusion WebUI / Forge 的零门槛交互界面、无黑框独立窗口与系统托盘常驻、多 Google 账号“仅抢单卡”算力调度、Google Drive 无头缓存加速，以及本地 OpenAI 兼容生图 API。
+
+---
+
+## 核心特性
+
+### 1. 双引擎云端架构（零公网隧道风控）
+- **主引擎 `stable-diffusion.cpp`（`sd-server` 常驻 + `sd-cli` 兜底）**：纯 C++/CUDA 编译执行，无 Python 依赖冲突；首次按云端显卡架构（T4 `sm_75` / L4 `sm_89` / A100 `sm_80`）自动编译并缓存二进制产物与模型权重至 Google Drive，后续重连秒级恢复；同模型重连自动复用在运行中的 `sd-server`。
+- **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，不暴露任何公网 WebUI 隧道（规避 Colab 风控），支持导入标准 `workflow_api.json` 执行复杂工作流。
+- **可扩展引擎抽象 (`ImageEngineAdapter`)**：已预留 `diffusers` 等外部引擎扩展接口。
+
+### 2. 全场景模型生态（Free T4 15.00 GiB 精确核算）
+严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`），内置 4 套傻瓜式最优场景预设与自由自定义权重源（HuggingFace / Civitai / Google Drive）：
+
+| 预设场景 | 推荐模型 | 适用场景 | 推荐步数 |
+| :--- | :--- | :--- | :--- |
+| **极速通用 / 中英海报** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 日常通用出图、中英文文字排版海报 | 8 步 |
+| **写实摄影 / 人像写真** | `FLUX.2 Klein 4B / 9B (GGUF)` + LoRA | 真实感摄影、光影人像、商业视觉 | 4–20 步 |
+| **指令修图 / 图生图** | `Qwen-Image-Edit (GGUF)` | 自然语言指令改图、局部重绘（HTML5 画笔/橡皮擦蒙版） | 8–20 步 |
+| **二次元 / 自由创作** | `Illustrious XL` / `NoobAI XL` / `Pony V6 XL` + 多 LoRA | 动漫插画、角色创作（直拉 HF/Civitai 权重，不附加 Safety Checker） | 20–28 步 |
+
+### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家
+- **严格单活跃 GPU 节点**：多账号池仅用于抢占 **1 张**在线 GPU 卡——支持顺序容灾或 2×2 交错 `1.5s` 并发竞速；一旦抢到首张卡立即唤醒释放信号，对冗余抢到的实例原子调用 `stop_runtime` 归还额度。
+- **Free / Pro 严格物理隔离**：Free 池绝不越权消耗 Pro 账号额度，Pro 会话内置 `pending` 防漏停预登记机制，避免误烧 CCU。
+- **零摩擦防风控与断点自愈**：
+  - 优先领养复用已有在线会话，遇 `HTTP 412` 时在前端显性弹窗引导用户选择“接管/释放”，绝不盲杀他人任务；
+  - 0-CCU / 无卡时支持 60s 抖动自动排队重试，并提供「立即重试」按钮；
+  - 常驻 NDJSON Bridge Worker 池（`max_workers=4`）遇到 `SSLEOFError` / `WinError 10054` / `ProxyError` 自动回收重建连接；
+  - `google-colab-cli >= 0.8.1` 版本门禁自动检测；
+  - 后台异步部署状态（`deploy_status.json`）4 秒级实时进度条反馈，配合空闲超时自动释放与显存/内存/磁盘遥测面板。
+
+### 4. Google Drive 无头缓存与权限自检
+- 摒弃在无头 Colab 内核中极易卡死的 `google.colab.drive.mount`，改用 **Drive REST API v3 + 短期 OAuth Token + `X-Goog-User-Project`** 方案；短期凭据用毕在 `finally` 中立即销毁。
+- 支持配置**共享网盘主账号**：多小号轮流抢卡时统一读写同一 Google Drive 缓存目录，避免重复下载 10GB 级模型权重与重编二进制。
+- 内置一键「检测状态 / 尝试自动启用」权限自检卡片，前置引导缺失的 GCP/Drive API 授权。
+
+### 5. 零门槛 WebUI + Windows 桌面原生体验
+- **Stable Diffusion WebUI 风格界面**：顶部标签页涵盖「文生图 / 图生图 / 局部重绘 / 指令改图 / 历史画廊 / 云端算力与模型」；提供魔法提示词标签、画质档位预设、实时出图预览与灯箱大图、一键发送到图生图/重绘/改图、不打断文本选区的增量日志流。
+- **无黑框独立窗口与系统托盘**：通过纯 ASCII `run-gui.vbs` 脱钩拉起，独立 Edge `--app` 窗口配专属 `--user-data-dir` 防止与主浏览器冲突；内置 Win32 `Local\` 单实例互斥锁与右下角 `pystray` 托盘，支持**双轨退出模式**（“仅退出本地保留 Free / 强停 Pro” 或 “彻底退出并释放全部云端 GPU”）。
+
+### 6. 本地 OpenAI 兼容生图 API
+本地服务默认监听 `http://127.0.0.1:18792`（端口冲突自动递增），可直接接入各类支持 OpenAI Images 协议的客户端与 Agent：
+- `GET  /v1/models`
+- `POST /v1/images/generations`
+- `POST /v1/images/edits`
+
+---
+
+## 环境要求
+
+- **操作系统**：Windows 10 / 11（64 位）
+- **Python**：3.10 及以上（`run.ps1` 会自动在项目目录创建独立 `.venv`）
+- **浏览器**：Microsoft Edge（系统自带）或 Google Chrome（用于 `--app` 独立桌面窗口；不可用时自动回退默认浏览器）
+- **Colab Bridge 后端**：需本机已配置 [`colab-bridge`](https://github.com/deancyl/antigravity-colab-bridge) 或通过应用内「云端算力与模型 → 新增账号」完成 Google OAuth 登录（需 `google-colab-cli >= 0.8.1`）
+
+---
+
+## 快速开始
+
+### 方式一：下载 Release 便携包（推荐）
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.0.0.zip` 并解压到任意目录。
+2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
+3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
+4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。
+
+### 方式二：源码克隆运行
+```powershell
+git clone https://github.com/deancyl/colab-image-studio.git
+cd colab-image-studio
+
+# 1. 首次初始化虚拟环境并启动
+.\run.ps1
+
+# 2. 创建桌面快捷方式（可选）
+.\create-shortcut.ps1
+
+# 3. 日常无黑框独立窗口启动
+wscript.exe .\run-gui.vbs
+
+# 4. 优雅停止本地服务并释放云端算力
+.\stop.ps1
+```
+
+---
+
+## 目录结构
+
+```text
+colab-image-studio/
+├── assets/                     # 应用图标 (colab-image-studio.ico)
+├── config/
+│   └── config.example.json     # 配置模板（运行后自动生成本地 config/config.json）
+├── scripts/
+│   └── make_icon.py            # 图标生成脚本
+├── src/
+│   ├── main.py                 # FastAPI 主入口与桌面壳编排
+│   ├── core/
+│   │   ├── bridge_adapter.py   # 常驻 NDJSON Worker 池与传输层自愈
+│   │   ├── bridge_worker_cli.py# Colab Bridge RPC 进程工作器
+│   │   ├── desktop_shell.py    # Win32 单实例互斥、Edge --app、pystray 托盘
+│   │   ├── engine_base.py      # 引擎统一抽象基类
+│   │   ├── engine_sdcpp.py     # stable-diffusion.cpp + 无头 Drive REST 缓存
+│   │   ├── engine_comfy_diffusers.py # ComfyUI Headless API 适配器
+│   │   ├── gallery_store.py    # 原子 PNG + tEXt 元数据画廊存储
+│   │   ├── model_catalog.py    # 显存二进制核算与模型预设目录
+│   │   ├── runtime_manager.py  # 多账号仅抢单卡调度、竞速与异步部署
+│   │   └── storage_utils.py    # 原子落盘、.corrupted 备份、Windows 路径守卫
+│   ├── routers/
+│   │   ├── studio_router.py    # 工作台核心 REST API
+│   │   └── openai_images_router.py # OpenAI 兼容 /v1/images/* API
+│   └── static/                 # 前端页面 (index.html / styles.css / app.js / canvas_mask.js)
+├── tests/                      # 30 项单元与集成回归测试
+├── create-shortcut.ps1         # 一键创建桌面快捷方式
+├── requirements.txt            # Python 依赖清单
+├── run-gui.vbs                 # 纯 ASCII 无黑框脱钩启动器
+├── run.ps1                     # 环境自检、初始化与启动脚本
+├── stop.ps1                    # 优雅停止脚本
+├── ITERATION_LOG.md            # 版本迭代记录
+└── LICENSE                     # MIT License
+```
+
+---
+
+## 运行测试
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+---
+
+## 许可协议
+
+本项目采用 [MIT License](./LICENSE) 开源。
