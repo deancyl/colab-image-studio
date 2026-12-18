@@ -76,7 +76,15 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.1")
+    app = FastAPI(title="Colab Image Studio", version="1.1.2")
+
+    @app.middleware("http")
+    async def _no_cache_local_assets(request, call_next):
+        resp = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store, must-revalidate"
+        return resp
     app.include_router(
         build_studio_router(
             app_id=APP_ID,

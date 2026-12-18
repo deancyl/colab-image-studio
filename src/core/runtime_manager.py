@@ -767,6 +767,13 @@ class RuntimeManager:
         except Exception as exc:
             self.append_log(f"注入 Drive 缓存令牌告警（已自动回退容器本地目录）: {exc}", level="warn")
 
+    def _resolve_deploy_timeout_sec(self, plan: Dict[str, Any]) -> float:
+        """Return deploy polling timeout: explicit cfg wins; sd-cpp source compile gets 45 min for 2-core T4."""
+        if self.cfg.get("deploy_timeout_sec"):
+            return max(10.0, float(self.cfg["deploy_timeout_sec"]))
+        eng = str(plan.get("engine") or "").strip().lower()
+        return 2700.0 if eng == "sd-cpp" else 1200.0
+
     def _launch_and_poll_remote_deploy(
         self,
         deploy_code: str,
@@ -779,18 +786,25 @@ class RuntimeManager:
         """Launch deploy_worker.py detached inside Colab and poll deploy_status.json for live progress."""
         deploy_id = str(plan.get("deploy_id") or "")
         poll_interval = max(0.05, float(self.cfg.get("deploy_poll_interval_sec") or 4.0))
-        max_wait_sec = max(10.0, float(self.cfg.get("deploy_timeout_sec") or 1200.0))
+        max_wait_sec = self._resolve_deploy_timeout_sec(plan)
 
-        self.append_log(f"正在向 [{acc}/{sess}] 启动后台无头部署器（实时同步进度条）...")
+        self.append_log(f"正在向 [{acc}/{sess}] 启动后台无头部署器（实时同步进度条，上限 {int(max_wait_sec // 60)} 分钟）...")
         launcher = (
-            "import json, subprocess, sys\n"
+            "import contextlib, json, os, signal, subprocess, sys, time\n"
             "from pathlib import Path\n"
             "wd = Path('/content/colab_image_studio'); wd.mkdir(parents=True, exist_ok=True)\n"
+            "pf = wd / 'deploy_worker.pid'\n"
+            "if pf.is_file():\n"
+            "    old_pid = pf.read_text(encoding='utf-8').strip()\n"
+            "    if old_pid.isdigit() and Path(f'/proc/{old_pid}').exists():\n"
+            "        with contextlib.suppress(Exception):\n"
+            "            os.killpg(int(old_pid), signal.SIGTERM)\n"
+            "            time.sleep(0.5)\n"
             f"script = wd / 'deploy_worker.py'\n"
             f"script.write_text({deploy_code!r}, encoding='utf-8')\n"
             "logf = open(wd / 'deploy_worker.log', 'w', encoding='utf-8')\n"
             "p = subprocess.Popen([sys.executable, str(script)], stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
-            "(wd / 'deploy_worker.pid').write_text(str(p.pid), encoding='utf-8')\n"
+            "pf.write_text(str(p.pid), encoding='utf-8')\n"
             "print('DEPLOY_LAUNCHED:' + json.dumps({'pid': p.pid}))\n"
         )
         launch_res = self._run_with_transient_retry(
@@ -820,7 +834,11 @@ class RuntimeManager:
         last_msg = ""
         while not self._is_cancelled(gen, cancel_ev):
             if time.monotonic() > deadline:
-                raise RuntimeError("远端部署超时（已超过最大等待时限）")
+                tail_hint = f"（最后进度: {last_msg}）" if last_msg else ""
+                raise RuntimeError(
+                    f"远端部署超时（已超过 {int(max_wait_sec // 60)} 分钟上限）{tail_hint}；"
+                    "若未释放 GPU，可直接再次点击启动，CMake 将自动增量续编已完成的产物"
+                )
             if cancel_ev.wait(poll_interval):
                 return
             try:

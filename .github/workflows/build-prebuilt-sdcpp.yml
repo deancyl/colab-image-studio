@@ -1,0 +1,129 @@
+name: Build Prebuilt stable-diffusion.cpp (Colab CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      archs:
+        description: "Comma-separated CUDA SM architectures (75=T4, 89=L4, 80=A100)"
+        required: false
+        default: "75"
+      sdcpp_ref:
+        description: "stable-diffusion.cpp git branch/tag/commit (default: master)"
+        required: false
+        default: "master"
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    name: Resolve target CUDA archs
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Parse arch list
+        id: set-matrix
+        shell: bash
+        run: |
+          RAW="${{ github.event.inputs.archs || '75' }}"
+          JSON="$(python3 -c 'import json,sys; xs=[x.strip() for x in sys.argv[1].split(",") if x.strip().isdigit()]; print(json.dumps(xs or ["75"]))' "$RAW")"
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build CUDA sm_${{ matrix.arch }}
+    needs: plan
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.2.2-devel-ubuntu22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq git cmake ninja-build build-essential ca-certificates curl
+          cmake --version
+          nvcc --version
+          nproc
+
+      - name: Clone stable-diffusion.cpp
+        shell: bash
+        run: |
+          REF="${{ github.event.inputs.sdcpp_ref || 'master' }}"
+          git clone --depth 1 --branch "$REF" --recursive https://github.com/leejet/stable-diffusion.cpp /tmp/sd_cpp
+          git -C /tmp/sd_cpp rev-parse --short HEAD > /tmp/sd_cpp_rev.txt
+          cat /tmp/sd_cpp_rev.txt
+
+      - name: Configure & compile sd-server (sm_${{ matrix.arch }})
+        shell: bash
+        run: |
+          mkdir -p /tmp/sd_cpp/build
+          cd /tmp/sd_cpp/build
+          cmake .. \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSD_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} \
+            -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+            -DGGML_BUILD_TESTS=OFF \
+            -DGGML_BUILD_EXAMPLES=OFF
+          cmake --build . --target sd-server -j "$(nproc)"
+
+      - name: Package sd-cpp-sm${{ matrix.arch }}.tar.gz
+        shell: bash
+        run: |
+          mkdir -p /tmp/dist_bin "$GITHUB_WORKSPACE/dist"
+          BIN_PATH="$(find /tmp/sd_cpp/build -type f -name sd-server -perm -111 | head -n 1)"
+          test -n "$BIN_PATH"
+          cp "$BIN_PATH" /tmp/dist_bin/sd-server
+          chmod 755 /tmp/dist_bin/sd-server
+          echo "=== ldd sd-server ==="
+          ldd /tmp/dist_bin/sd-server || true
+          tar -czf "$GITHUB_WORKSPACE/dist/sd-cpp-sm${{ matrix.arch }}.tar.gz" -C /tmp/dist_bin sd-server
+          cp /tmp/sd_cpp_rev.txt "$GITHUB_WORKSPACE/dist/sd_cpp_rev.txt"
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - name: Upload built artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-cpp-sm${{ matrix.arch }}
+          path: dist/
+          retention-days: 7
+
+  publish:
+    name: Publish to prebuilt-sdcpp Release
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload assets to prebuilt-sdcpp Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh artifacts/
+          REV="$(cat artifacts/sd_cpp_rev.txt 2>/dev/null || echo 'master')"
+          NOTES="Prebuilt \`stable-diffusion.cpp\` (\`${REV}\`) CUDA Linux x86_64 binaries compiled on Ubuntu 22.04 + CUDA 12.2 for Google Colab zero-compile startup."
+          if ! gh release view prebuilt-sdcpp --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create prebuilt-sdcpp \
+              --repo "${{ github.repository }}" \
+              --title "Prebuilt sd-cpp CUDA Binaries (Colab)" \
+              --notes "$NOTES"
+          else
+            gh release edit prebuilt-sdcpp \
+              --repo "${{ github.repository }}" \
+              --notes "$NOTES"
+          fi
+          for f in artifacts/sd-cpp-sm*.tar.gz; do
+            echo "Uploading $f ..."
+            gh release upload prebuilt-sdcpp "$f" --repo "${{ github.repository }}" --clobber
+          done

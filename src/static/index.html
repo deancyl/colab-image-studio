@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.2" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -329,7 +329,6 @@
       <!-- 3 大环境预热方式（大白话利弊对比） -->
       <div class="warmup-head">
         <h3 class="sub-heading">选择云端环境预热方式（3 选 1）</h3>
-        <label class="check-inline"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
       </div>
       <div class="warmup-grid" id="warmupModeGrid">
         <div class="warmup-card" data-warmup="release_first" tabindex="0">
@@ -337,19 +336,19 @@
             <strong>⚡ 极速预编译（推荐 · 方案 1）</strong>
             <span class="badge ok">3~10 秒秒启</span>
           </div>
-          <p class="warmup-desc">优先读你的 Google Drive 缓存 → 没缓存则直拉 GitHub Release 预编译包并自动烟测 → 仍无匹配才回退源码编译。</p>
-          <div class="warmup-pros"><b>优点：</b>免去首次 8~12 分钟等待，完整保留 GGUF 低显存优势（免费 T4 跑 Z-Image / FLUX.2 / Qwen-Edit 最稳）。</div>
-          <div class="warmup-cons"><b>注意：</b>跟随预编译包版本，若想第一时间尝鲜上游最新代码，切右侧「最新源码编译」刷一次即可。</div>
+          <p class="warmup-desc">优先读 Drive 缓存 → 无缓存则拉预编译包 → 仍无匹配才源码编译。</p>
+          <div class="warmup-pros"><b>优点：</b>命中缓存免等编译，保留 GGUF 低显存优势（T4 跑 Z-Image / FLUX.2 最稳）。</div>
+          <div class="warmup-cons"><b>注意：</b>首次无缓存时会回退源码编译（约 15~30 分钟，编完自动缓存）。</div>
         </div>
 
         <div class="warmup-card" data-warmup="source_compile" tabindex="0">
           <div class="warmup-title-row">
-            <strong>🔧 最新源码现场编译（含 Drive 缓存）</strong>
+            <strong>🔧 最新源码现场编译（含缓存）</strong>
             <span class="badge">最新算子</span>
           </div>
-          <p class="warmup-desc">拉取 stable-diffusion.cpp 最新 master 源码，按当前 GPU 架构（如 T4 sm_75）现场编译，编完自动存回共享网盘供下次秒启。</p>
-          <div class="warmup-pros"><b>优点：</b>紧跟上游最新模型与 CUDA 优化；GGUF 量化在 T4 15 GiB 显存下最省显存、最防 OOM。</div>
-          <div class="warmup-cons"><b>注意：</b>每个显卡架构首次编译（或勾选上方强制重编）需等待约 8~12 分钟，之后再开就是 3~5 秒秒启。</div>
+          <p class="warmup-desc">拉取 stable-diffusion.cpp 最新源码按当前显卡（如 T4 sm_75）编译并存入网盘。</p>
+          <div class="warmup-pros"><b>优点：</b>紧跟上游最新模型与 CUDA 优化，GGUF 量化最省显存、最防 OOM。</div>
+          <div class="warmup-cons"><b>注意：</b>T4 首次编译需 15~30 分钟（已支持增量续编），之后再开 3~5 秒秒启。</div>
         </div>
 
         <div class="warmup-card" data-warmup="diffusers_zero_build" tabindex="0">
@@ -357,13 +356,14 @@
             <strong>🚀 PyTorch Diffusers 免编译（方案 2）</strong>
             <span class="badge warn">0 编译 · 适合 SDXL</span>
           </div>
-          <p class="warmup-desc">直接复用 Colab 自带的 PyTorch + CUDA，20~40 秒装完轻量依赖即开跑，完全跳过 C++ 编译。</p>
-          <div class="warmup-pros"><b>优点：</b>真正 0 编译、冷启最快；对二次元 SDXL（Illustrious / NoobAI / Pony）原生权重兼容性最好。</div>
-          <div class="warmup-cons"><b>注意：</b>不走 GGUF 量化，跑超大模型（FLUX.2 / Qwen-Edit）时 T4 显存压力明显高于 sd-cpp（自动开 CPU 卸载保底）。</div>
+          <p class="warmup-desc">直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完依赖即开跑。</p>
+          <div class="warmup-pros"><b>优点：</b>真正 0 编译、冷启最快；二次元 SDXL（Illustrious / Pony）兼容性最好。</div>
+          <div class="warmup-cons"><b>注意：</b>仅支持 SDXL 等单文件权重，不支持 GGUF 量化模型（FLUX.2 / Z-Image）。</div>
         </div>
       </div>
       <details class="warmup-adv">
-        <summary>高级：自定义预编译包 Release 地址模板（仅「极速预编译」使用，一般无需修改）</summary>
+        <summary>高级预热选项：强制源码重编 / 自定义预编译包地址（一般无需修改）</summary>
+        <label class="check-inline mt-8"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
         <input type="text" id="prebuiltUrlInput" placeholder="https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz" />
       </details>
 
@@ -544,7 +544,7 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="/static/canvas_mask.js?v=1.1.2"></script>
+  <script src="/static/app.js?v=1.1.2"></script>
 </body>
 </html>

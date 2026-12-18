@@ -239,12 +239,13 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 except Exception:
                     return None
 
-            def verify_sdcpp_binaries(sd_server, sd_cli):
-                if not (sd_server.is_file() and sd_cli.is_file()):
+            def verify_sdcpp_binaries(sd_server, sd_cli=None):
+                if not sd_server.is_file():
                     return False
                 try:
                     os.chmod(sd_server, 0o755)
-                    os.chmod(sd_cli, 0o755)
+                    if sd_cli and sd_cli.is_file():
+                        os.chmod(sd_cli, 0o755)
                     r = subprocess.run([str(sd_server), "--help"], capture_output=True, timeout=10)
                     return r.returncode == 0
                 except Exception:
@@ -303,24 +304,30 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         write_status("downloading_engine", f"GitHub Release 暂未托管 {{tar_name}}，自动无缝回退最新源码编译...", 18)
 
                 if force_rebuild:
-                    write_status("downloading_engine", f"已开启「强制最新源码重编」，正在重新编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 8~12 分钟）...", 18)
+                    write_status("downloading_engine", f"已开启「强制最新源码重编」，正在重新编译 stable-diffusion.cpp CUDA (sm_{{arch}})（T4 约 15~30 分钟）...", 18)
                 else:
-                    write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（约 8~12 分钟，完成后自动回传至 Drive 缓存，下次秒启）...", 18)
+                    write_status("downloading_engine", f"首次编译 stable-diffusion.cpp CUDA (sm_{{arch}})（T4 首次约 15~30 分钟，完成后自动回传至 Drive 缓存，下次秒启）...", 18)
                 src_dir = WORK_DIR / "sd_cpp_src"
                 if not src_dir.is_dir():
                     write_status("downloading_engine", "正在拉取 stable-diffusion.cpp 源码仓库...", 18)
                     run_cmd(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp", str(src_dir)])
                 build_dir = src_dir / "build"
                 build_dir.mkdir(exist_ok=True)
-                write_status("downloading_engine", f"正在配置 CMake CUDA (sm_{{arch}}) 构建环境...", 19)
-                run_cmd([
+                write_status("downloading_engine", f"正在配置 CMake CUDA (sm_{{arch}}) 构建环境（已裁剪无关量化模板与测试）...", 19)
+                cmake_cmd = [
                     "cmake", "..",
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DSD_CUDA=ON",
                     f"-DCMAKE_CUDA_ARCHITECTURES={{arch}}",
-                ], cwd=str(build_dir))
+                    "-DGGML_CUDA_FA_ALL_QUANTS=OFF",
+                    "-DGGML_BUILD_TESTS=OFF",
+                    "-DGGML_BUILD_EXAMPLES=OFF",
+                ]
+                if not (build_dir / "CMakeCache.txt").is_file() and shutil.which("ninja"):
+                    cmake_cmd.extend(["-G", "Ninja"])
+                run_cmd(cmake_cmd, cwd=str(build_dir))
 
-                build_cmd = ["cmake", "--build", ".", "--target", "sd-server", "sd-cli", "-j", str(os.cpu_count() or 2)]
+                build_cmd = ["cmake", "--build", ".", "--target", "sd-server", "-j", str(os.cpu_count() or 2)]
                 proc = subprocess.Popen(
                     build_cmd,
                     cwd=str(build_dir),
@@ -331,7 +338,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 )
                 last_lines = []
                 last_emit = 0.0
-                pct_re = re.compile(r"\\[\\s*(\\d{{1,3}})%\\]\\s*(.*)")
+                pct_re = re.compile(r"\\[(?:\\s*(\\d{{1,3}})%|(\\d+)/(\\d+))\\]\\s*(.*)")
                 assert proc.stdout is not None
                 for raw_ln in proc.stdout:
                     ln = raw_ln.strip()
@@ -342,13 +349,17 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     m = pct_re.match(ln)
                     now_t = time.time()
                     if m and (now_t - last_emit >= 2.0):
-                        bpct = max(0, min(100, int(m.group(1))))
-                        detail = m.group(2).strip()
+                        if m.group(1):
+                            bpct = max(0, min(100, int(m.group(1))))
+                        else:
+                            cur_s, tot_s = int(m.group(2)), max(1, int(m.group(3)))
+                            bpct = max(0, min(100, int(cur_s * 100 / tot_s)))
+                        detail = (m.group(4) or "").strip()
                         short_target = detail.split("/")[-1][:42] if detail else ""
                         mapped_pct = 19 + int(bpct * 0.11)
                         write_status(
                             "downloading_engine",
-                            f"正在编译 stable-diffusion.cpp CUDA (sm_{{arch}}) [{{bpct}}%] {{short_target}}（首次约 8~12 分钟）...",
+                            f"正在编译 stable-diffusion.cpp CUDA (sm_{{arch}}) [{{bpct}}%] {{short_target}}（T4 首次约 15~30 分钟）...",
                             mapped_pct,
                         )
                         last_emit = now_t
@@ -356,17 +367,17 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 if rc != 0:
                     raise RuntimeError(f"Command failed ({{rc}}): {{' '.join(build_cmd)}}\\n" + "\\n".join(last_lines[-20:]))
 
-                for name in ("sd-server", "sd-cli"):
-                    found = list(build_dir.rglob(name))
-                    if not found:
-                        raise RuntimeError(f"Compiled binary {{name}} not found in build output")
-                    shutil.copy2(found[0], bin_dir / name)
-                    os.chmod(bin_dir / name, 0o755)
+                found = list(build_dir.rglob("sd-server"))
+                if not found:
+                    raise RuntimeError("Compiled binary sd-server not found in build output")
+                shutil.copy2(found[0], bin_dir / "sd-server")
+                os.chmod(bin_dir / "sd-server", 0o755)
 
                 if drive_cli:
                     try:
-                        write_status("downloading_engine", "正在将编译好的 sd-cpp 回传至 Google Drive（下次换号秒启）...", 30)
-                        run_cmd(["tar", "-czf", str(local_tar), "-C", str(bin_dir), "sd-server", "sd-cli"], check=False)
+                        write_status("downloading_engine", "正在将编译好的 sd-server 回传至 Google Drive（下次换号秒启）...", 30)
+                        tar_members = ["sd-server"] + (["sd-cli"] if sd_cli.is_file() else [])
+                        run_cmd(["tar", "-czf", str(local_tar), "-C", str(bin_dir), *tar_members], check=False)
                         if local_tar.is_file():
                             drive_cli.upload_file("bin", tar_name, local_tar)
                             with contextlib.suppress(OSError):

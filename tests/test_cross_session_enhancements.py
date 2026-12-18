@@ -581,6 +581,35 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             self.assertTrue(any("deploy_worker.pid" in c for c in seen_codes))
             self.assertTrue(any("/proc/" in c for c in seen_codes))
 
+    def test_v112_sdcpp_compile_trim_and_extended_timeout(self) -> None:
+        import ast
+        from core.engine_sdcpp import StableDiffusionCppEngine
+
+        eng = StableDiffusionCppEngine()
+        script = eng.build_deploy_script({
+            "deploy_id": "d-trim",
+            "warmup_mode": "source_compile",
+            "sd_server_port": 8088,
+            "model_spec": {"mode": "checkpoint", "checkpoint_repo": "org/m", "checkpoint_file": "m.safetensors"},
+        })
+        ast.parse(script)
+        # CMake must trim unnecessary GGML quant-FA templates, tests, examples and build only sd-server
+        self.assertIn("-DGGML_CUDA_FA_ALL_QUANTS=OFF", script)
+        self.assertIn("-DGGML_BUILD_TESTS=OFF", script)
+        self.assertIn("-DGGML_BUILD_EXAMPLES=OFF", script)
+        self.assertIn('shutil.which("ninja")', script)
+        self.assertIn('["cmake", "--build", ".", "--target", "sd-server"', script)
+        self.assertNotIn('"sd-server", "sd-cli"', script)
+
+        # Timeout policy: sd-cpp gets >= 2700s (45m) default for first-time 2-core T4 compile, diffusers gets 1200s, explicit cfg wins
+        stub = RichStubAdapter()
+        with tempfile.TemporaryDirectory() as tmpd:
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={})
+            self.assertGreaterEqual(rm._resolve_deploy_timeout_sec({"engine": "sd-cpp"}), 2700.0)
+            self.assertEqual(rm._resolve_deploy_timeout_sec({"engine": "diffusers"}), 1200.0)
+            rm_custom = RuntimeManager(adapter=stub, data_dir=Path(tmpd), cfg={"deploy_timeout_sec": 300})
+            self.assertEqual(rm_custom._resolve_deploy_timeout_sec({"engine": "sd-cpp"}), 300.0)
+
 
 if __name__ == "__main__":
     unittest.main()
