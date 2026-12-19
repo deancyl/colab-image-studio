@@ -26,8 +26,10 @@ try:
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
         assess_vram_fit,
+        get_scenario,
         list_scenarios,
     )
+    from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
     from core.bridge_adapter import detect_colab_cli_version  # type: ignore
@@ -38,8 +40,10 @@ except (ImportError, ValueError):
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
         assess_vram_fit,
+        get_scenario,
         list_scenarios,
     )
+    from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection  # type: ignore
     from core.storage_utils import atomic_write_json  # type: ignore
 
 
@@ -85,8 +89,10 @@ def _sanitize_config_for_ui(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
     safe = dict(raw_cfg)
     civitai = str(safe.pop("civitai_api_key", "") or "").strip()
     hf_tok = str(safe.pop("hf_token", "") or "").strip()
+    llm_key = str(safe.pop("prompt_llm_api_key", "") or "").strip()
     safe["has_civitai_api_key"] = bool(civitai)
     safe["has_hf_token"] = bool(hf_tok)
+    safe["has_prompt_llm_api_key"] = bool(llm_key)
     return safe
 
 
@@ -131,6 +137,8 @@ def build_studio_router(
             "status": runtime_mgr.get_public_status(),
             "gallery": gallery.list_items(limit=60),
             "colab_cli": cli_info,
+            "optimizer_styles": [{"id": k, "label": v["label"]} for k, v in STYLE_PRESETS.items()],
+            "optimizer_shots": [{"id": k, "label": v["label"]} for k, v in SHOT_PRESETS.items()],
         }
 
     @router.get("/api/vram-assess")
@@ -293,6 +301,7 @@ def build_studio_router(
             "warmup_mode",
             "force_rebuild_engine",
             "prebuilt_release_url_template",
+            "enable_dit_cache",
             "active_scenario",
             "acquire_strategy",
             "queue_retry_on_no_gpu",
@@ -304,6 +313,9 @@ def build_studio_router(
             "drive_cache_account",
             "selected_accounts",
             "proxy_url",
+            "prompt_llm_enabled",
+            "prompt_llm_base_url",
+            "prompt_llm_model",
         }
         for k, v in payload.items():
             if k in allowed_keys:
@@ -311,13 +323,62 @@ def build_studio_router(
                     continue
                 cfg[k] = v
         # Preserve stored secrets unless a non-empty new value or explicit clear flag is sent
-        for sec_key, clear_flag in (("civitai_api_key", "clear_civitai_api_key"), ("hf_token", "clear_hf_token")):
+        for sec_key, clear_flag in (
+            ("civitai_api_key", "clear_civitai_api_key"),
+            ("hf_token", "clear_hf_token"),
+            ("prompt_llm_api_key", "clear_prompt_llm_api_key"),
+        ):
             if payload.get(clear_flag):
                 cfg[sec_key] = ""
             elif sec_key in payload and str(payload.get(sec_key) or "").strip():
                 cfg[sec_key] = str(payload[sec_key]).strip()
         atomic_write_json(config_file, cfg)
         return {"ok": True, "config": _sanitize_config_for_ui(cfg)}
+
+    @router.post("/api/prompt/optimize")
+    def api_prompt_optimize(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        raw_prompt = str(body.get("prompt") or "").strip()
+        if not raw_prompt:
+            raise HTTPException(status_code=400, detail="请先输入简短想法或关键词后再点击优化")
+        scenario_id = str(body.get("scenario_id") or cfg.get("active_scenario") or "moss-image-sft")
+        scenario = get_scenario(scenario_id)
+        llm_cfg = {
+            "enabled": bool(cfg.get("prompt_llm_enabled", False)),
+            "base_url": str(cfg.get("prompt_llm_base_url") or "").strip(),
+            "api_key": str(cfg.get("prompt_llm_api_key") or "").strip(),
+            "model": str(cfg.get("prompt_llm_model") or "").strip(),
+        }
+        try:
+            res = optimize_prompt(
+                raw_prompt,
+                scenario=scenario,
+                mode=str(body.get("mode") or "txt2img"),
+                style=str(body.get("style") or "auto"),
+                shot=str(body.get("shot") or "auto"),
+                single_frame=bool(body.get("single_frame", True)),
+                preserve_human_face=bool(body.get("preserve_human_face", True)),
+                explicit_limb_pose=bool(body.get("explicit_limb_pose", True)),
+                current_negative=str(body.get("negative_prompt") or ""),
+                llm_cfg=llm_cfg,
+            )
+            return {"ok": True, **res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @router.post("/api/prompt/llm-test")
+    def api_prompt_llm_test(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = payload or {}
+        base_url = str(body.get("base_url") or cfg.get("prompt_llm_base_url") or "").strip()
+        api_key = str(body.get("api_key") or "").strip() or str(cfg.get("prompt_llm_api_key") or "").strip()
+        if not base_url:
+            raise HTTPException(status_code=400, detail="请先填写 LLM API Base URL")
+        try:
+            return test_llm_connection(base_url, api_key)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "models": []}
 
     @router.get("/api/runtime/status")
     def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
@@ -343,6 +404,7 @@ def build_studio_router(
                 "warmup_mode",
                 "force_rebuild_engine",
                 "prebuilt_release_url_template",
+                "enable_dit_cache",
                 "scenario_id",
                 "acquire_strategy",
                 "drive_cache_enabled",

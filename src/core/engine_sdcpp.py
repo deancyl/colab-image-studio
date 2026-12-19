@@ -38,11 +38,25 @@ def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> L
             args.extend(["--llm_vision", "{LLM_VISION_PATH}"])
 
     if plan.get("diffusion_fa", True):
-        args.append("--diffusion-fa")
+        args.extend(["--attn-type", "off,diffusion=flash"])
     if plan.get("offload_to_cpu", False):
         args.append("--offload-to-cpu")
     if plan.get("lora_dir"):
         args.extend(["--lora-model-dir", "{LORA_DIR}"])
+    sched = str(plan.get("scheduler") or "").strip().lower()
+    if sched:
+        args.extend(["--scheduler", sched])
+    flow_shift = plan.get("flow_shift")
+    if flow_shift is not None and float(flow_shift) > 0:
+        fs_val = float(flow_shift)
+        fs_str = str(int(fs_val)) if abs(fs_val - round(fs_val)) < 1e-6 else f"{fs_val:g}"
+        args.extend(["--flow-shift", fs_str])
+    cache_mode = str(plan.get("cache_mode") or "").strip().lower()
+    if cache_mode:
+        args.extend(["--cache-mode", cache_mode])
+        cache_opt = str(plan.get("cache_option") or "").strip()
+        if cache_opt:
+            args.extend(["--cache-option", cache_opt])
     # Never enable any NSFW / safety checker filter; full user prompt passthrough.
     return args
 
@@ -64,6 +78,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "diffusion_fa": bool(plan.get("diffusion_fa", True)),
             "offload_to_cpu": bool(plan.get("offload_to_cpu", False)),
             "lora_dir": True,
+            "scheduler": plan.get("scheduler") or "",
+            "flow_shift": plan.get("flow_shift"),
+            "cache_mode": plan.get("cache_mode") or "",
+            "cache_option": plan.get("cache_option") or "",
         }, server_mode=True)
         plan_with_cli = dict(plan)
         plan_with_cli["_sd_server_cli_template"] = cli_template
@@ -428,10 +446,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         pass
                 return sd_server, sd_cli
 
-            def download_asset(repo, filename, direct_url, target_dir, drive_cli=None, min_bytes=1024 * 1024, keep_basename=False):
+            def download_asset(repo, filename, direct_url, target_dir, drive_cli=None, min_bytes=1024 * 1024, keep_basename=False, preferred_name=""):
                 target_dir.mkdir(parents=True, exist_ok=True)
                 if direct_url:
-                    fname = direct_url.split("?")[0].rstrip("/").split("/")[-1] or "custom_model.safetensors"
+                    fname = str(preferred_name or "").strip() or direct_url.split("?")[0].rstrip("/").split("/")[-1] or "custom_model.safetensors"
                     if not any(fname.endswith(ext) for ext in (".safetensors", ".gguf", ".ckpt", ".pt", ".json")):
                         fname += ".safetensors"
                     dst = target_dir / fname
@@ -449,8 +467,20 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         url = f"{{url}}{{sep}}token={{civitai_key}}"
                     req = urllib.request.Request(url, headers=headers)
                     tmp = dst.with_suffix(dst.suffix + ".part")
-                    with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as out:
-                        shutil.copyfileobj(resp, out, 1024 * 1024)
+                    with urllib.request.urlopen(req, timeout=600) as resp:
+                        ctype = str(resp.headers.get("Content-Type") or "").lower()
+                        if "text/html" in ctype or "application/xhtml" in ctype:
+                            raise RuntimeError(
+                                "下载返回了登录网页而非模型权重文件（常见于 Civitai 需要鉴权或账号未开启 NSFW 展示）。"
+                                "请检查 Civitai API Key 是否有效并已保存在设置中。"
+                            )
+                        with open(tmp, "wb") as out:
+                            shutil.copyfileobj(resp, out, 1024 * 1024)
+                    if not tmp.is_file() or tmp.stat().st_size < min_bytes:
+                        sz = tmp.stat().st_size if tmp.is_file() else 0
+                        with contextlib.suppress(OSError):
+                            tmp.unlink()
+                        raise RuntimeError(f"下载的模型文件过小（{{sz}} 字节），疑似下载被拦截或链接失效")
                     os.replace(tmp, dst)
                     if drive_cli and dst.stat().st_size < 4 * 1024 * 1024 * 1024:
                         with contextlib.suppress(Exception):
@@ -507,11 +537,25 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     tokenizer_path = None
                     llm_vision_path = None
                     if mode == "checkpoint":
-                        model_path = download_asset(spec.get("checkpoint_repo"), spec.get("checkpoint_file"), spec.get("checkpoint_url", ""), models_dir, drive_cli)
+                        model_path = download_asset(
+                            spec.get("checkpoint_repo"),
+                            spec.get("checkpoint_file"),
+                            spec.get("checkpoint_url", ""),
+                            models_dir,
+                            drive_cli,
+                            preferred_name=spec.get("checkpoint_filename", ""),
+                        )
                         vae_path = None
                         llm_path = None
                     else:
-                        model_path = download_asset(spec.get("diffusion_repo"), spec.get("diffusion_file"), spec.get("diffusion_url", ""), models_dir, drive_cli)
+                        model_path = download_asset(
+                            spec.get("diffusion_repo"),
+                            spec.get("diffusion_file"),
+                            spec.get("diffusion_url", ""),
+                            models_dir,
+                            drive_cli,
+                            preferred_name=spec.get("diffusion_filename", ""),
+                        )
                         write_status("downloading_model", "主权重就绪，正在拉取 VAE / 文本编码器与词表...", 58)
                         vae_path = download_asset(spec.get("vae_repo"), spec.get("vae_file"), spec.get("vae_url", ""), models_dir, drive_cli)
                         llm_path = download_asset(spec.get("llm_repo"), spec.get("llm_file"), spec.get("llm_url", ""), models_dir, drive_cli)
@@ -525,34 +569,6 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         raise RuntimeError("未找到可用的主模型权重文件")
 
                     port = int(CFG.get("sd_server_port") or 8088)
-                    # Idempotent reattach: if sd-server is already healthy with the exact same model & vision/tokenizer slots, do not respawn (prevents OOM)
-                    if (
-                        prev_status.get("model_path") == str(model_path)
-                        and prev_status.get("tokenizer_path", "") == (str(tokenizer_path) if tokenizer_path else "")
-                        and prev_status.get("llm_vision_path", "") == (str(llm_vision_path) if llm_vision_path else "")
-                        and prev_status.get("port") == port
-                    ):
-                        try:
-                            with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
-                                if resp.status == 200:
-                                    write_status("ready", "sd-server 同模型热机已幂等附着（免重载防 OOM）", 100, {{
-                                        "gpu_name": gpu_name,
-                                        "mem_mib": mem_mib,
-                                        "model_path": str(model_path),
-                                        "tokenizer_path": str(tokenizer_path) if tokenizer_path else "",
-                                        "llm_vision_path": str(llm_vision_path) if llm_vision_path else "",
-                                        "loras_dir": str(loras_dir),
-                                        "port": port,
-                                        "reattached": True,
-                                    }})
-                                    return
-                        except Exception:
-                            pass
-
-                    # Kill any previous inference engine processes to prevent cross-engine VRAM OOM
-                    for pat in ("sd-server", "diffusers_server:app", "ComfyUI/main.py"):
-                        subprocess.run(["pkill", "-f", pat], check=False)
-                    time.sleep(0.5)
                     tpl_args = list(CFG.get("_sd_server_cli_template") or [])
                     repl_map = {{
                         "{{MODEL_PATH}}": str(model_path),
@@ -574,6 +590,38 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                             continue
                         cmd.append(tok)
                         idx_a += 1
+                    cli_sig = json.dumps(cmd, ensure_ascii=False)
+
+                    # Idempotent reattach: only reuse live sd-server when model slots + exact CLI flags match
+                    if (
+                        prev_status.get("model_path") == str(model_path)
+                        and prev_status.get("tokenizer_path", "") == (str(tokenizer_path) if tokenizer_path else "")
+                        and prev_status.get("llm_vision_path", "") == (str(llm_vision_path) if llm_vision_path else "")
+                        and prev_status.get("cli_sig") == cli_sig
+                        and prev_status.get("port") == port
+                    ):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
+                                if resp.status == 200:
+                                    write_status("ready", "sd-server 同模型热机已幂等附着（免重载防 OOM）", 100, {{
+                                        "gpu_name": gpu_name,
+                                        "mem_mib": mem_mib,
+                                        "model_path": str(model_path),
+                                        "tokenizer_path": str(tokenizer_path) if tokenizer_path else "",
+                                        "llm_vision_path": str(llm_vision_path) if llm_vision_path else "",
+                                        "cli_sig": cli_sig,
+                                        "loras_dir": str(loras_dir),
+                                        "port": port,
+                                        "reattached": True,
+                                    }})
+                                    return
+                        except Exception:
+                            pass
+
+                    # Kill any previous inference engine processes to prevent cross-engine VRAM OOM
+                    for pat in ("sd-server", "diffusers_server:app", "ComfyUI/main.py"):
+                        subprocess.run(["pkill", "-f", pat], check=False)
+                    time.sleep(0.5)
 
                     write_status("starting_server", f"正在启动常驻 sd-server (端口 {{port}}) 并装载显存...", 78)
                     log_fh = open(LOG_FILE, "w", encoding="utf-8")
@@ -599,6 +647,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         "model_path": str(model_path),
                         "tokenizer_path": str(tokenizer_path) if tokenizer_path else "",
                         "llm_vision_path": str(llm_vision_path) if llm_vision_path else "",
+                        "cli_sig": cli_sig,
                         "loras_dir": str(loras_dir),
                         "port": port,
                     }})

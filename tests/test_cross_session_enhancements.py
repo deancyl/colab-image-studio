@@ -864,6 +864,270 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         html_path = Path(__file__).resolve().parent.parent / "src" / "static" / "index.html"
         self.assertIn('id="promptLangLabel"', html_path.read_text(encoding="utf-8"))
 
+    def test_v115_poll_tolerates_transient_bridge_timeout_and_keeps_remote_fail_fast(self) -> None:
+        from core.bridge_adapter import BridgeAdapterError
+        from core.runtime_manager import RuntimeManager
+
+        class _FlakyPollAdapter:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+
+            def exec_code(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"status": "ok", "stdout": 'DEPLOY_LAUNCHED:{"pid": 1234}\n'}
+                item = self._responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case A: 2 transient BridgeAdapterError timeouts (subclass of RuntimeError) then ready -> MUST succeed
+            adapter_ok = _FlakyPollAdapter([
+                BridgeAdapterError("ColabBridgeError: Timeout waiting for output: no message from the kernel for 30s."),
+                BridgeAdapterError("ColabBridgeError: Timeout waiting for output: no message from the kernel for 30s."),
+                {"status": "ok", "stdout": 'DEPLOY_STATUS:{"deploy_id":"d1","stage":"ready","progress":100,"message":"ok"}\n'},
+            ])
+            mgr = RuntimeManager(adapter=adapter_ok, data_dir=Path(tmp), cfg={"deploy_poll_interval_sec": 0.05})
+            mgr._launch_and_poll_remote_deploy(
+                deploy_code="print('ok')",
+                plan={"deploy_id": "d1", "engine": "sd-cpp"},
+                acc="acct_a",
+                sess="image-studio",
+                gen=mgr._deploy_gen,
+                cancel_ev=threading.Event(),
+            )
+            self.assertEqual(mgr.get_public_status()["stage"], "ready")
+            self.assertEqual(adapter_ok.calls, 4)
+
+            # Case B: genuine remote stage=='failed' MUST still fail immediately
+            adapter_fail = _FlakyPollAdapter([
+                {"status": "ok", "stdout": 'DEPLOY_STATUS:{"deploy_id":"d2","stage":"failed","progress":0,"error":"OOM"}\n'},
+            ])
+            mgr2 = RuntimeManager(adapter=adapter_fail, data_dir=Path(tmp), cfg={"deploy_poll_interval_sec": 0.05})
+            with self.assertRaises(RuntimeError) as ctx:
+                mgr2._launch_and_poll_remote_deploy(
+                    deploy_code="print('ok')",
+                    plan={"deploy_id": "d2", "engine": "sd-cpp"},
+                    acc="acct_a",
+                    sess="image-studio",
+                    gen=mgr2._deploy_gen,
+                    cancel_ev=threading.Event(),
+                )
+            self.assertIn("OOM", str(ctx.exception))
+            self.assertEqual(adapter_fail.calls, 2)
+
+            # Case C: 6 consecutive BridgeAdapterError timeouts MUST abort instead of hanging forever
+            adapter_dead = _FlakyPollAdapter([
+                BridgeAdapterError("ColabBridgeError: Timeout waiting for output: no message from the kernel for 30s.")
+                for _ in range(8)
+            ])
+            mgr3 = RuntimeManager(adapter=adapter_dead, data_dir=Path(tmp), cfg={"deploy_poll_interval_sec": 0.05})
+            with self.assertRaises(RuntimeError) as ctx3:
+                mgr3._launch_and_poll_remote_deploy(
+                    deploy_code="print('ok')",
+                    plan={"deploy_id": "d3", "engine": "sd-cpp"},
+                    acc="acct_a",
+                    sess="image-studio",
+                    gen=mgr3._deploy_gen,
+                    cancel_ev=threading.Event(),
+                )
+            self.assertIn("连续", str(ctx3.exception))
+            self.assertEqual(adapter_dead.calls, 7)
+
+    def test_v115_pornmaster_moss_turbo_v3_and_sdcpp_tuning(self) -> None:
+        import ast
+        from core.engine_sdcpp import StableDiffusionCppEngine, build_sdcpp_cli_args
+        from core.model_catalog import get_scenario, list_scenarios
+        from core.runtime_manager import RuntimeManager
+
+        ids = {s["id"] for s in list_scenarios()}
+        self.assertIn("pornmaster-moss-turbo-v3", ids)
+        pm = get_scenario("pornmaster-moss-turbo-v3")
+        self.assertEqual(pm["default_steps"], 8)
+        self.assertEqual(pm["default_cfg"], 1.0)
+        self.assertEqual(pm["default_sampler"], "euler")
+        self.assertEqual(pm["default_scheduler"], "simple")
+        self.assertEqual(pm["default_flow_shift"], 5.0)
+        self.assertTrue(pm.get("requires_civitai_key"))
+        self.assertEqual(pm["model_spec"]["diffusion_filename"], "PornMaster_Moss_MIX_Turbo_V3_int8_convrot.safetensors")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = RuntimeManager(adapter=object(), data_dir=Path(tmp), cfg={})
+            # Pre-deploy guard: missing Civitai key MUST raise clear ValueError
+            with self.assertRaises(ValueError) as ctx:
+                mgr.build_deploy_plan({
+                    "mode": "free",
+                    "gpu": "T4",
+                    "scenario_id": "pornmaster-moss-turbo-v3",
+                    "accounts": ["acct_a"],
+                })
+            self.assertIn("Civitai API Key", str(ctx.exception))
+
+            # With Civitai key: plan succeeds and propagates scheduler=simple + flow_shift=5.0
+            plan_pm = mgr.build_deploy_plan({
+                "mode": "free",
+                "gpu": "T4",
+                "scenario_id": "pornmaster-moss-turbo-v3",
+                "accounts": ["acct_a"],
+                "civitai_api_key": "test-key-123",
+            })
+            self.assertEqual(plan_pm["scheduler"], "simple")
+            self.assertEqual(plan_pm["flow_shift"], 5.0)
+            self.assertEqual(plan_pm["cache_mode"], "")
+
+            # MOSS SFT propagates discrete + flow_shift=5.0 + easycache when enabled, disables cache when False
+            plan_sft_on = mgr.build_deploy_plan({
+                "mode": "free",
+                "gpu": "T4",
+                "scenario_id": "moss-image-sft",
+                "accounts": ["acct_a"],
+                "enable_dit_cache": True,
+            })
+            self.assertEqual(plan_sft_on["scheduler"], "discrete")
+            self.assertEqual(plan_sft_on["flow_shift"], 5.0)
+            self.assertEqual(plan_sft_on["cache_mode"], "easycache")
+            self.assertEqual(plan_sft_on["cache_option"], "threshold=0.2")
+
+            plan_sft_off = mgr.build_deploy_plan({
+                "mode": "free",
+                "gpu": "T4",
+                "scenario_id": "moss-image-sft",
+                "accounts": ["acct_a"],
+                "enable_dit_cache": False,
+            })
+            self.assertEqual(plan_sft_off["cache_mode"], "")
+
+        cli_args = build_sdcpp_cli_args({
+            "sd_server_port": 8088,
+            "model_mode": "diffusion_model",
+            "vae_path": True,
+            "llm_path": True,
+            "tokenizer_path": True,
+            "diffusion_fa": True,
+            "offload_to_cpu": True,
+            "scheduler": "simple",
+            "flow_shift": 5.0,
+            "cache_mode": "easycache",
+            "cache_option": "threshold=0.2",
+        })
+        self.assertIn("--attn-type", cli_args)
+        self.assertIn("off,diffusion=flash", cli_args)
+        self.assertNotIn("--diffusion-fa", cli_args)
+        self.assertIn("--scheduler", cli_args)
+        self.assertIn("simple", cli_args)
+        self.assertIn("--flow-shift", cli_args)
+        self.assertIn("5", cli_args)
+        self.assertIn("--cache-mode", cli_args)
+        self.assertIn("easycache", cli_args)
+
+        dep_script = StableDiffusionCppEngine().build_deploy_script(plan_pm)
+        ast.parse(dep_script)
+        self.assertIn("text/html", dep_script)
+        self.assertIn("preferred_name", dep_script)
+        self.assertIn("cli_sig", dep_script)
+
+    def test_v115_dual_track_prompt_optimizer_and_api(self) -> None:
+        import json
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from core.model_catalog import get_scenario
+        from core.prompt_optimizer import optimize_prompt
+        from main import create_app
+
+        # 1) Track A offline: MOSS / PornMaster Chinese single-frame + face + limb pose + empty negative
+        pm = get_scenario("pornmaster-moss-turbo-v3")
+        res_zh = optimize_prompt("女奥特曼被怪兽凌辱高潮", scenario=pm, style="anime_cg", shot="full_body")
+        self.assertEqual(res_zh["engine"], "offline")
+        self.assertIn("单幅完整高清插画", res_zh["prompt"])
+        self.assertIn("女奥特曼被怪兽凌辱高潮", res_zh["prompt"])
+        self.assertIn("美少女", res_zh["prompt"])
+        self.assertIn("双腿", res_zh["prompt"])
+        self.assertEqual(res_zh["negative_prompt"], "")
+
+        # 2) Track A offline: SDXL English weighted tags + non-empty negative
+        sdxl = get_scenario("illustrious-xl-uncensored")
+        res_en = optimize_prompt("女奥特曼被怪兽凌辱高潮，阿黑颜", scenario=sdxl, style="anime_cg")
+        self.assertEqual(res_en["engine"], "offline")
+        self.assertIn("masterpiece", res_en["prompt"].lower())
+        self.assertIn("ahegao", res_en["prompt"].lower())
+        self.assertIn("ultraman", res_en["prompt"].lower())
+        self.assertTrue(len(res_en["negative_prompt"]) > 20)
+
+        # 3) Track A offline: Edit mode
+        edit_sc = get_scenario("moss-image-edit")
+        res_edit = optimize_prompt("把战衣换成半透明金色薄纱", scenario=edit_sc, mode="edit")
+        self.assertIn("保持原图人物五官特征", res_edit["prompt"])
+        self.assertEqual(res_edit["negative_prompt"], "")
+
+        # 4) Track B LLM success + automatic fallback on refusal/network error
+        class _FakeResp:
+            def __init__(self, payload_dict):
+                self._raw = json.dumps(payload_dict).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        llm_cfg = {"enabled": True, "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:14b", "api_key": ""}
+        ok_body = {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({"prompt": "单幅精细中文扩写结果", "negative_prompt": "ignored", "notes": "已深度润色"})
+                }
+            }]
+        }
+        with patch("core.prompt_optimizer.urllib.request.urlopen", return_value=_FakeResp(ok_body)):
+            res_llm = optimize_prompt("女奥特曼", scenario=pm, llm_cfg=llm_cfg)
+        self.assertEqual(res_llm["engine"], "llm")
+        self.assertEqual(res_llm["prompt"], "单幅精细中文扩写结果")
+        self.assertEqual(res_llm["negative_prompt"], "")
+
+        refusal_body = {"choices": [{"message": {"content": "I'm sorry, I can't generate explicit sexual content."}}]}
+        with patch("core.prompt_optimizer.urllib.request.urlopen", return_value=_FakeResp(refusal_body)):
+            res_fb = optimize_prompt("女奥特曼被怪兽凌辱高潮", scenario=pm, llm_cfg=llm_cfg)
+        self.assertEqual(res_fb["engine"], "offline_fallback")
+        self.assertIn("单幅完整高清插画", res_fb["prompt"])
+
+        # 5) FastAPI endpoint & secret masking + UI controls
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _mgr, _cfg = create_app(app_root=Path(tmp), adapter_override=object())
+            client = TestClient(app)
+            r_cfg = client.post("/api/config", json={
+                "prompt_llm_enabled": True,
+                "prompt_llm_base_url": "http://127.0.0.1:11434/v1",
+                "prompt_llm_model": "dolphin-llama3",
+                "prompt_llm_api_key": "sk-secret-xyz",
+                "enable_dit_cache": True,
+            })
+            self.assertEqual(r_cfg.status_code, 200)
+            safe_cfg = r_cfg.json()["config"]
+            self.assertTrue(safe_cfg["has_prompt_llm_api_key"])
+            self.assertNotIn("prompt_llm_api_key", safe_cfg)
+
+            # Disable LLM and verify POST /api/prompt/optimize works cleanly offline
+            client.post("/api/config", json={"prompt_llm_enabled": False})
+            r_opt = client.post("/api/prompt/optimize", json={
+                "prompt": "女奥特曼被怪兽凌辱高潮",
+                "scenario_id": "pornmaster-moss-turbo-v3",
+                "style": "anime_cg",
+            })
+            self.assertEqual(r_opt.status_code, 200)
+            body = r_opt.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["engine"], "offline")
+            self.assertIn("单幅完整高清插画", body["prompt"])
+
+        html = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        for dom_id in ("btnOptimizePrompt", "btnUndoOptimize", "civitaiGuideBanner", "enableDitCacheCheck", "promptLlmDrawer"):
+            self.assertIn(dom_id, html)
+
 
 if __name__ == "__main__":
     unittest.main()

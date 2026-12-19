@@ -410,6 +410,17 @@ class RuntimeManager:
         idle_minutes = max(0, min(int(payload.get("idle_stop_minutes", default_idle)), 240))
         queue_max_minutes = max(1, min(int(payload.get("queue_max_minutes", self.cfg.get("queue_max_minutes") or 30)), 180))
 
+        civitai_api_key = str(payload.get("civitai_api_key") or self.cfg.get("civitai_api_key") or "").strip()
+        if scenario.get("requires_civitai_key") and not custom_source and not civitai_api_key:
+            raise ValueError(
+                f"场景 [{scenario['title']}] 需从 Civitai 拉取权重大文件（匿名直连会被跳转登录页）。"
+                "请先在下方「Civitai API Key」填写你的免费密钥后再点击启动。"
+            )
+
+        enable_dit_cache = bool(payload.get("enable_dit_cache", self.cfg.get("enable_dit_cache", True)))
+        cache_mode = str(scenario.get("cache_mode") or "").strip() if enable_dit_cache else ""
+        cache_option = str(scenario.get("cache_option") or "").strip() if cache_mode else ""
+
         return {
             "mode": mode,
             "gpu": gpu,
@@ -424,12 +435,17 @@ class RuntimeManager:
             "model_spec": model_spec,
             "diffusion_fa": bool(payload.get("diffusion_fa", scenario.get("diffusion_fa", True))),
             "offload_to_cpu": bool(payload.get("offload_to_cpu", scenario.get("offload_to_cpu", False))),
+            "scheduler": str(payload.get("scheduler") or scenario.get("default_scheduler") or "").strip(),
+            "flow_shift": payload.get("flow_shift", scenario.get("default_flow_shift")),
+            "enable_dit_cache": enable_dit_cache,
+            "cache_mode": cache_mode,
+            "cache_option": cache_option,
             "clip_skip": int(payload.get("clip_skip", scenario.get("clip_skip", 1)) or 1),
             "drive_cache_enabled": bool(payload.get("drive_cache_enabled", self.cfg.get("drive_cache_enabled", True))),
             "drive_cache_account": str(payload.get("drive_cache_account") or self.cfg.get("drive_cache_account") or "auto").strip(),
             "sd_server_port": int(self.cfg.get("sd_server_port") or 8088),
             "comfy_port": int(self.cfg.get("comfy_port") or 8188),
-            "civitai_api_key": str(payload.get("civitai_api_key") or self.cfg.get("civitai_api_key") or "").strip(),
+            "civitai_api_key": civitai_api_key,
             "hf_token": str(payload.get("hf_token") or self.cfg.get("hf_token") or "").strip(),
             "accounts": accounts,
             "session_name": str(payload.get("session_name") or self.cfg.get("default_session_name") or "image-studio").strip(),
@@ -839,8 +855,13 @@ class RuntimeManager:
             "        data = {'stage': 'failed', 'progress': 0, 'message': '远端部署进程意外退出（可能发生 OOM 或异常崩溃）', 'error': tail or 'deploy_worker exited unexpectedly'}\n"
             "print('DEPLOY_STATUS:' + json.dumps(data, ensure_ascii=False))\n"
         )
+        class _RemoteDeployFailedError(RuntimeError):
+            pass
+
         deadline = time.monotonic() + max_wait_sec
         last_msg = ""
+        consecutive_poll_errors = 0
+        max_consecutive_poll_errors = 6
         while not self._is_cancelled(gen, cancel_ev):
             if time.monotonic() > deadline:
                 tail_hint = f"（最后进度: {last_msg}）" if last_msg else ""
@@ -851,7 +872,8 @@ class RuntimeManager:
             if cancel_ev.wait(poll_interval):
                 return
             try:
-                res = self.adapter.exec_code(code=poll_code, account=acc, session_name=sess, timeout_sec=30.0, auto_create=False)
+                res = self.adapter.exec_code(code=poll_code, account=acc, session_name=sess, timeout_sec=45.0, auto_create=False)
+                consecutive_poll_errors = 0
                 stdout = str(res.get("stdout") or "") if isinstance(res, dict) else ""
                 st = _extract_marked_json(stdout, "DEPLOY_STATUS:")
                 if not st:
@@ -868,13 +890,20 @@ class RuntimeManager:
                     self._update_state(stage="ready", progress=100, message=msg or "推理引擎已就绪")
                     return
                 if stage == "failed":
-                    raise RuntimeError(str(st.get("error") or msg or "远端部署失败"))
+                    raise _RemoteDeployFailedError(str(st.get("error") or msg or "远端部署失败"))
                 self._update_state(stage=stage, progress=max(12, min(prog, 99)), message=msg or "部署中...")
-            except RuntimeError:
-                raise
+            except _RemoteDeployFailedError as exc:
+                raise RuntimeError(str(exc)) from None
             except Exception as exc:
-                if not is_transport_error(str(exc)):
-                    self.append_log(f"轮询部署进度临时告警: {exc}", level="warn")
+                consecutive_poll_errors += 1
+                self.append_log(
+                    f"轮询部署进度暂遇内核响应超时/波动（第 {consecutive_poll_errors}/{max_consecutive_poll_errors} 次，后台部署仍在继续，自动重试）: {exc}",
+                    level="warn",
+                )
+                if consecutive_poll_errors >= max_consecutive_poll_errors:
+                    raise RuntimeError(
+                        f"远端部署轮询连续 {consecutive_poll_errors} 次无响应（可能 Colab 节点断联或被回收），最后错误: {exc}"
+                    ) from exc
 
     def _ensure_monitor_thread(self) -> None:
         if self._monitor_thread and self._monitor_thread.is_alive():

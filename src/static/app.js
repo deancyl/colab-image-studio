@@ -63,6 +63,7 @@
     loginFlowId: "",
     loginAuthUrl: "",
     driveAction: null,
+    lastPromptBeforeOptimize: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -210,13 +211,37 @@
     updateParamSummary();
   }
 
+  function isKnownPresetNegative(val) {
+    const trimmed = String(val || "").trim();
+    if (!trimmed) return true;
+    if (trimmed === DEFAULT_NEG_PRESET.trim()) return true;
+    return state.scenarios.some((s) => s && s.default_negative && String(s.default_negative).trim() === trimmed);
+  }
+
+  function updateCivitaiGuideBanner() {
+    const banner = $("civitaiGuideBanner");
+    if (!banner) return;
+    const sc = getSelectedScenario();
+    const hasCustomSrc = Boolean($("customModelSource") && $("customModelSource").value.trim());
+    const hasKey = Boolean(state.config.has_civitai_api_key) || Boolean($("civitaiKeyInput") && $("civitaiKeyInput").value.trim());
+    const needWarn = Boolean(sc && sc.requires_civitai_key && !hasCustomSrc && !hasKey);
+    banner.classList.toggle("hidden", !needWarn);
+  }
+
   function applyScenarioDefaults(sc) {
     if (!sc) return;
     setSize(sc.default_width, sc.default_height);
     $("samplerSelect").value = sc.default_sampler;
     applyQualityPreset(state.qualityPreset);
-    if (sc.default_negative && !$("negPromptInput").value.trim()) {
-      $("negPromptInput").value = sc.default_negative;
+    const negEl = $("negPromptInput");
+    if (negEl) {
+      const curNeg = negEl.value.trim();
+      if (sc.default_negative) {
+        if (!curNeg) negEl.value = sc.default_negative;
+      } else if (curNeg && isKnownPresetNegative(curNeg)) {
+        negEl.value = "";
+        toast(`已自动清空残留的 SDXL 负向词，以适配 [${sc.title}]。`, "info", 3200);
+      }
     }
     const badgesEl = $("activeScenarioBadges");
     badgesEl.innerHTML = "";
@@ -230,13 +255,14 @@
     const promptEl = $("promptInput");
     if (langLbl && promptEl) {
       if (sc.prompt_lang === "english_clip") {
-        langLbl.textContent = "正向提示词（⚠️ 当前 SDXL 仅识别英文 / Danbooru 标签，支持超长句与 (词:1.3) 加权）";
-        promptEl.placeholder = "请输入英文标签（勿直接输中文），例如：masterpiece, best quality, 1girl, solo, golden palace, (ahegao:1.2)...";
+        langLbl.textContent = "正向提示词（⚠️ 当前 SDXL 仅识别英文 / Danbooru 标签，可点「🪄 一键优化」中译英加权）";
+        promptEl.placeholder = "可输中文后点「🪄 一键优化」，或直接输入英文标签：masterpiece, best quality, 1girl, (ahegao:1.2)...";
       } else {
-        langLbl.textContent = "正向提示词（✅ 原生支持中英文超长自然语言，无审查直通）";
-        promptEl.placeholder = "直接用中文或英文大白话详细描述画面，例如：电影级光影，东方龙女站在金色宫殿回眸全身，精致鹿角龙须...";
+        langLbl.textContent = "正向提示词（✅ 原生支持中英文超长自然语言，短句建议点「🪄 一键优化」补全单幅与姿势）";
+        promptEl.placeholder = "直接写中文想法即可；短句建议点右上角「🪄 一键优化提示词」自动补全单幅构图、画风与手脚姿势...";
       }
     }
+    updateCivitaiGuideBanner();
   }
 
   function selectScenario(id, applyDefaults = true) {
@@ -863,6 +889,16 @@
       switchTab("compute");
       return;
     }
+    const curSc = getSelectedScenario();
+    const hasCustomSrc = Boolean($("customModelSource") && $("customModelSource").value.trim());
+    const hasCivitaiKey = Boolean(state.config.has_civitai_api_key) || Boolean($("civitaiKeyInput") && $("civitaiKeyInput").value.trim());
+    if (curSc && curSc.requires_civitai_key && !hasCustomSrc && !hasCivitaiKey) {
+      switchTab("compute");
+      updateCivitaiGuideBanner();
+      if ($("civitaiKeyInput")) $("civitaiKeyInput").focus();
+      toast(`场景 [${curSc.title}] 需先填写免费的 Civitai API Key（可点黄色提示条一键前往获取），填完后再点击启动。`, "warn", 6500);
+      return;
+    }
     const payload = {
       mode: $("modeSelect").value,
       gpu: $("gpuSelect").value,
@@ -870,6 +906,7 @@
       engine: $("engineSelect").value,
       warmup_mode: state.warmupMode || "release_first",
       force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
+      enable_dit_cache: Boolean(!$("enableDitCacheCheck") || $("enableDitCacheCheck").checked),
       prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
       scenario_id: state.selectedScenarioId,
       accounts,
@@ -1076,6 +1113,59 @@
         ? "已安全保存在本地（留空保持不变，输入新值可覆盖）"
         : "hf_...";
     }
+    if ($("promptLlmApiKey")) {
+      $("promptLlmApiKey").placeholder = state.config.has_prompt_llm_api_key
+        ? "已安全保存在本地（留空保持不变，输入新值可覆盖）"
+        : "sk-...（本地 Ollama/LM Studio 可留空）";
+    }
+    updateCivitaiGuideBanner();
+  }
+
+  async function handleOptimizePrompt() {
+    const promptEl = $("promptInput");
+    const negEl = $("negPromptInput");
+    const rawPrompt = (promptEl && promptEl.value || "").trim();
+    if (!rawPrompt) {
+      toast("请先输入简短想法或关键词（哪怕几个字也行），再点击一键优化。", "warn");
+      if (promptEl) promptEl.focus();
+      return;
+    }
+    const btn = $("btnOptimizePrompt");
+    if (btn) { btn.disabled = true; btn.textContent = "⏳ 优化中..."; }
+    try {
+      const res = await api("/api/prompt/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: rawPrompt,
+          negative_prompt: negEl ? negEl.value : "",
+          scenario_id: state.selectedScenarioId,
+          mode: state.activeTab,
+          style: ($("optStyleSelect") && $("optStyleSelect").value) || "auto",
+          shot: ($("optShotSelect") && $("optShotSelect").value) || "auto",
+          single_frame: Boolean(!$("optSingleFrameCheck") || $("optSingleFrameCheck").checked),
+          preserve_human_face: Boolean(!$("optHumanFaceCheck") || $("optHumanFaceCheck").checked),
+          explicit_limb_pose: Boolean(!$("optLimbPoseCheck") || $("optLimbPoseCheck").checked),
+        }),
+      });
+      state.lastPromptBeforeOptimize = { prompt: promptEl.value, negative: negEl ? negEl.value : "" };
+      promptEl.value = res.prompt || rawPrompt;
+      if (negEl && typeof res.negative_prompt === "string") {
+        negEl.value = res.negative_prompt;
+      }
+      if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.remove("hidden");
+      const noteBar = $("optNoteBar");
+      if (noteBar) {
+        const engineTag = res.engine === "llm" ? `🤖 LLM (${res.model || "外部"})` : (res.engine === "offline_fallback" ? "⚡ 离线兜底扩写" : "⚡ 离线结构化扩写");
+        noteBar.textContent = `${engineTag}：${res.notes || "优化完成"}`;
+        noteBar.classList.remove("hidden");
+      }
+      toast(res.engine === "llm" ? "已通过无审查 LLM 深度润色提示词！" : "已按当前模型完成提示词扩写（不满意可点「↩ 还原原句」）。", "ok", 4000);
+    } catch (e) {
+      toast(`提示词优化失败: ${e.message}`, "error", 5000);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "🪄 一键优化提示词"; }
+    }
   }
 
   // ==================== 初始化 ====================
@@ -1100,6 +1190,10 @@
     syncIdleMinutesInput();
     syncSecretPlaceholders();
     if ($("forceRebuildCheck")) $("forceRebuildCheck").checked = Boolean(state.config.force_rebuild_engine);
+    if ($("enableDitCacheCheck")) $("enableDitCacheCheck").checked = state.config.enable_dit_cache !== false;
+    if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = Boolean(state.config.prompt_llm_enabled);
+    if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = state.config.prompt_llm_base_url || "";
+    if ($("promptLlmModel")) $("promptLlmModel").value = state.config.prompt_llm_model || "";
     if ($("prebuiltUrlInput")) {
       $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
         || "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz";
@@ -1168,12 +1262,92 @@
     });
     $("btnSwapWH").onclick = () => setSize(parseInt($("heightSlider").value, 10), parseInt($("widthSlider").value, 10));
 
-    // 提示词与标签
+    // 提示词、优化器与标签
+    if ($("btnOptimizePrompt")) $("btnOptimizePrompt").onclick = () => handleOptimizePrompt();
+    if ($("btnUndoOptimize")) {
+      $("btnUndoOptimize").onclick = () => {
+        if (!state.lastPromptBeforeOptimize) return;
+        $("promptInput").value = state.lastPromptBeforeOptimize.prompt;
+        $("negPromptInput").value = state.lastPromptBeforeOptimize.negative;
+        state.lastPromptBeforeOptimize = null;
+        $("btnUndoOptimize").classList.add("hidden");
+        if ($("optNoteBar")) $("optNoteBar").classList.add("hidden");
+        toast("已还原为优化前的原始提示词。", "info", 2400);
+      };
+    }
+    if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
     $("btnClearPrompt").onclick = () => { $("promptInput").value = ""; };
     $("btnFillNegPreset").onclick = () => { $("negPromptInput").value = DEFAULT_NEG_PRESET; };
     $("btnRandomSeed").onclick = () => { $("seedInput").value = "-1"; };
     $("btnReuseLastSeed").onclick = () => { if (state.lastSeed >= 0) $("seedInput").value = String(state.lastSeed); };
+
+    if ($("civitaiKeyInput")) $("civitaiKeyInput").oninput = () => updateCivitaiGuideBanner();
+    if ($("customModelSource")) $("customModelSource").oninput = () => updateCivitaiGuideBanner();
+    if ($("btnOpenCivitaiKeyPage")) {
+      $("btnOpenCivitaiKeyPage").onclick = async () => {
+        try {
+          await api("/api/system/open-url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: "https://civitai.com/user/account" }),
+          });
+        } catch (e) {
+          toast(`打开链接失败: ${e.message}`, "error");
+        }
+      };
+    }
+    if ($("btnFocusCivitaiInput")) {
+      $("btnFocusCivitaiInput").onclick = () => {
+        const el = $("civitaiKeyInput");
+        if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+      };
+    }
+    document.querySelectorAll("[data-llm-preset]").forEach((btn) => {
+      btn.onclick = () => {
+        if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = btn.dataset.llmPreset || "";
+        if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = true;
+        toast(`已填入本地预设 ${btn.dataset.llmPreset}，请点击「测试连接 & 拉取模型」并保存设置。`, "info", 3500);
+      };
+    });
+    if ($("btnTestPromptLlm")) {
+      $("btnTestPromptLlm").onclick = async () => {
+        const baseUrl = ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "";
+        const apiKey = ($("promptLlmApiKey") && $("promptLlmApiKey").value.trim()) || "";
+        const stEl = $("promptLlmTestStatus");
+        if (!baseUrl) { toast("请先填写 API Base URL 或点上方本地快捷预设。", "warn"); return; }
+        if (stEl) stEl.textContent = "测试中...";
+        try {
+          const res = await api("/api/prompt/llm-test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+          });
+          if (res.ok) {
+            const list = $("promptLlmModelList");
+            if (list) {
+              list.innerHTML = "";
+              (res.models || []).forEach((m) => {
+                const opt = document.createElement("option");
+                opt.value = m;
+                list.appendChild(opt);
+              });
+            }
+            if ($("promptLlmModel") && !$("promptLlmModel").value.trim() && res.models && res.models.length) {
+              $("promptLlmModel").value = res.models[0];
+            }
+            if (stEl) stEl.textContent = `✅ 连接成功，发现 ${(res.models || []).length} 个模型`;
+            toast(`LLM 连接成功，已拉取 ${(res.models || []).length} 个可用模型。`, "ok");
+          } else {
+            if (stEl) stEl.textContent = `❌ ${res.error || "连接失败"}`;
+            toast(`LLM 测试失败: ${res.error || "连接失败"}`, "error", 5000);
+          }
+        } catch (e) {
+          if (stEl) stEl.textContent = `❌ ${e.message}`;
+          toast(`LLM 测试失败: ${e.message}`, "error", 5000);
+        }
+      };
+    }
 
     // 拖拽与上传底图
     const handleFile = (file) => {
@@ -1358,6 +1532,7 @@
         default_engine: $("engineSelect").value,
         warmup_mode: state.warmupMode || "release_first",
         force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
+        enable_dit_cache: Boolean(!$("enableDitCacheCheck") || $("enableDitCacheCheck").checked),
         prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
         active_scenario: state.selectedScenarioId,
         acquire_strategy: $("strategySelect").value,
@@ -1366,13 +1541,18 @@
         drive_cache_enabled: $("driveCacheCheck").checked,
         drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
         selected_accounts: getSelectedAccountsWithTiers().accounts,
+        prompt_llm_enabled: Boolean($("promptLlmEnabledCheck") && $("promptLlmEnabledCheck").checked),
+        prompt_llm_base_url: ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "",
+        prompt_llm_model: ($("promptLlmModel") && $("promptLlmModel").value.trim()) || "",
       };
       if (modeVal === "pro") cfgBody.pro_idle_stop_minutes = idleVal;
       else cfgBody.free_idle_stop_minutes = idleVal;
       const newCivitai = $("civitaiKeyInput").value.trim();
       const newHf = $("hfTokenInput").value.trim();
+      const newLlmKey = ($("promptLlmApiKey") && $("promptLlmApiKey").value.trim()) || "";
       if (newCivitai) cfgBody.civitai_api_key = newCivitai;
       if (newHf) cfgBody.hf_token = newHf;
+      if (newLlmKey) cfgBody.prompt_llm_api_key = newLlmKey;
       try {
         const res = await api("/api/config", {
           method: "POST",
@@ -1384,6 +1564,7 @@
           syncSecretPlaceholders();
           $("civitaiKeyInput").value = "";
           $("hfTokenInput").value = "";
+          if ($("promptLlmApiKey")) $("promptLlmApiKey").value = "";
         }
         toast("配置已原子保存到本地 config/config.json。", "ok");
       } catch (e) {

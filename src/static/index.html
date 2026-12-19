@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.1.4" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.5" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -74,10 +74,44 @@
           <div class="card-head">
             <label for="promptInput" id="promptLangLabel">正向提示词 (Prompt · 无审查直通)</label>
             <div class="inline-actions">
-              <button class="btn xs ghost" id="btnToggleTags" type="button">✨ 小白快捷标签</button>
+              <button class="btn xs primary" id="btnOptimizePrompt" type="button" title="按当前模型一键扩写为高质量单幅提示词（离线可用，可接入无审查 LLM）">🪄 一键优化提示词</button>
+              <button class="btn xs warn hidden" id="btnUndoOptimize" type="button" title="撤销优化并恢复原句">↩ 还原原句</button>
+              <button class="btn xs ghost" id="btnToggleOptOptions" type="button" title="选择画风、景别与防崩选项">⚙ 优化选项</button>
+              <button class="btn xs ghost" id="btnToggleTags" type="button">✨ 快捷标签</button>
               <button class="btn xs ghost" id="btnClearPrompt" type="button">清空</button>
             </div>
           </div>
+
+          <!-- 提示词优化器偏好条（可折叠，零配置即用） -->
+          <div id="optOptionsPanel" class="opt-panel hidden">
+            <div class="opt-row">
+              <label class="opt-field">
+                <span>画风</span>
+                <select id="optStyleSelect">
+                  <option value="auto">自动跟随模型</option>
+                  <option value="anime_cg">二次元厚涂 CG</option>
+                  <option value="photo_real">真人写真摄影</option>
+                  <option value="render_3d">3D 虚幻引擎渲染</option>
+                  <option value="anime_cel">日系赛璐璐动漫</option>
+                  <option value="cinematic_dark">暗黑电影质感</option>
+                </select>
+              </label>
+              <label class="opt-field">
+                <span>景别</span>
+                <select id="optShotSelect">
+                  <option value="auto">景别自动</option>
+                  <option value="full_body">全身构图</option>
+                  <option value="half_body">半身构图</option>
+                  <option value="closeup">表情特写</option>
+                </select>
+              </label>
+              <label class="check-inline"><input type="checkbox" id="optSingleFrameCheck" checked /> 单幅防分镜</label>
+              <label class="check-inline"><input type="checkbox" id="optHumanFaceCheck" checked /> 保留美少女面容</label>
+              <label class="check-inline"><input type="checkbox" id="optLimbPoseCheck" checked /> 补全手脚姿势</label>
+            </div>
+          </div>
+          <div id="optNoteBar" class="opt-note hidden"></div>
+
           <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
 
           <!-- 小白快捷标签抽屉（点击即追加） -->
@@ -362,10 +396,20 @@
         </div>
       </div>
       <details class="warmup-adv">
-        <summary>高级预热选项：强制源码重编 / 自定义预编译包地址（一般无需修改）</summary>
+        <summary>高级预热选项：DiT 特征缓存加速 / 强制源码重编 / 自定义预编译包地址</summary>
+        <label class="check-inline mt-8"><input type="checkbox" id="enableDitCacheCheck" checked /> 启用 DiT 特征缓存加速（EasyCache · 原版 MOSS SFT 预计提速 ~1.5×–1.8×，画质近无损）</label>
         <label class="check-inline mt-8"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
         <input type="text" id="prebuiltUrlInput" placeholder="https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz" />
       </details>
+
+      <!-- Civitai API Key 前置引导横幅（仅选中需鉴权 Civitai 场景且未填 Key 时显示） -->
+      <div id="civitaiGuideBanner" class="alert-banner warn hidden mt-8">
+        <span>当前所选场景（如 PornMaster Moss Turbo V3）需从 Civitai 拉取权重，匿名下载会被跳转登录页。请先填写免费的 Civitai API Key 并保存后再启动。</span>
+        <div class="inline-actions">
+          <button class="btn xs primary" id="btnOpenCivitaiKeyPage" type="button">打开 Civitai 获取免费 Key</button>
+          <button class="btn xs ghost" id="btnFocusCivitaiInput" type="button">定位到填写框</button>
+        </div>
+      </div>
 
       <!-- 算力与账号配置表单 -->
       <div class="compute-grid">
@@ -481,6 +525,45 @@
             </div>
           </div>
 
+          <details class="sub-drawer mt-8" id="promptLlmDrawer">
+            <summary>🪄 提示词优化器 LLM（可选 · 默认已内置离线无审查扩写）</summary>
+            <div class="sub-drawer-body">
+              <label class="check-inline">
+                <input type="checkbox" id="promptLlmEnabledCheck" />
+                启用外部/本地 OpenAI 兼容无审查 LLM 深度润色（不可用时自动无缝回退离线扩写）
+              </label>
+              <div class="inline-actions">
+                <span class="muted-text">本地快捷填入：</span>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:11434/v1">Ollama (11434)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:1234/v1">LM Studio (1234)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:8080/v1">llama-server (8080)</button>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="promptLlmBaseUrl">API Base URL（OpenAI 兼容）</label>
+                  <input type="text" id="promptLlmBaseUrl" placeholder="例如 http://127.0.0.1:11434/v1 或 https://api.xxx.com/v1" />
+                </div>
+                <div class="field">
+                  <label for="promptLlmApiKey">API Key（本地 Ollama/LM Studio 可留空）</label>
+                  <input type="password" id="promptLlmApiKey" placeholder="sk-...（仅本地加密/脱敏保存）" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="promptLlmModel">Model ID（可点右侧测试自动拉取）</label>
+                  <input type="text" id="promptLlmModel" list="promptLlmModelList" placeholder="例如 qwen2.5:14b / dolphin-llama3" />
+                  <datalist id="promptLlmModelList"></datalist>
+                </div>
+                <div class="field" style="justify-content:flex-end;">
+                  <div class="inline-actions" style="margin-top:18px;">
+                    <button class="btn xs primary" id="btnTestPromptLlm" type="button">测试连接 &amp; 拉取模型</button>
+                    <span id="promptLlmTestStatus" class="muted-text"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+
           <details class="sub-drawer mt-8">
             <summary>进阶：直接投递 ComfyUI API Workflow JSON（无需学节点连线）</summary>
             <div class="sub-drawer-body">
@@ -544,7 +627,7 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.1.4"></script>
-  <script src="/static/app.js?v=1.1.4"></script>
+  <script src="/static/canvas_mask.js?v=1.1.5"></script>
+  <script src="/static/app.js?v=1.1.5"></script>
 </body>
 </html>

@@ -1,5 +1,17 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.5 (2026-12-20)
+
+- **接入 8 步极速无审查中文模型 `PornMaster Moss MIX Turbo V3`**：
+  - 新增 `pornmaster-moss-turbo-v3` 场景（`8 步 / CFG 1.0 / Shift 5 / euler + simple`、`768×1024`，复用 Qwen3.5-9B / FLUX.2 VAE / tokenizer.json 与 CUDA 13.0 `sd-server`），增加 Civitai API Key 前置门禁与一键引导横幅，下载端显式命名并拦截 `text/html` 登录页。
+- **上线双轨无审查提示词优化器**：
+  - 新增 `src/core/prompt_optimizer.py` 与 `POST /api/prompt/optimize`、`POST /api/prompt/llm-test`：轨道 A 零配置离线扩写（单幅防分镜 + 保留美少女面容 + 手脚姿势补全，支持 MOSS 中文长句与 SDXL 加权英文标签）；轨道 B 可选接入本地 Ollama / LM Studio / llama-server 或任意 OpenAI 兼容无审查 LLM，异常/拒答自动降级轨道 A，Key 脱敏存储。
+- **MOSS 调优与轮询容错加固**：
+  - `engine_sdcpp.py` 将弃用 `--diffusion-fa` 升级为 `--attn-type off,diffusion=flash`，补全 `--scheduler` / `--flow-shift` / `--cache-mode easycache` / `--cache-option` 透传，并将 `cli_sig` 纳入热机幂等附着；按实机日志校准 MOSS SFT 耗时预估。
+  - 修复 `runtime_manager.py` 轮询阶段 `BridgeAdapterError` 命中 `except RuntimeError: raise` 导致单次 30s 内核超时误判部署失败的缺陷（改用 `_RemoteDeployFailedError`，超时放宽至 45s、最多 5 次瞬态重试）。
+  - 前端切换至无负向词模型时自动清空残留 SDXL 预设负向词。
+- **测试**：全量单测增至 **43/43** 通过。
+
 ## v1.1.4 (2026-12-20)
 
 - **接入 `MOSS-Image` 双方案预设（原生中文 4K 长句 + 高自由度无审查）**：

@@ -432,3 +432,24 @@ input[type="range"] { width: 100%; accent-color: var(--primary); cursor: pointer
 }
 .warmup-adv summary { cursor: pointer; }
 .warmup-adv input { margin-top: 8px; font-family: Consolas, monospace; font-size: 12px; }
+.warmup-adv .check-inline input { margin-top: 0; }
+
+/* 提示词优化器偏好条 */
+.opt-panel {
+  margin: 6px 0 8px; padding: 8px 10px;
+  background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); border-radius: 8px;
+}
+.opt-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.opt-field {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+}
+.opt-field select {
+  padding: 3px 7px; font-size: 12px; border-radius: 6px; width: auto;
+}
+.opt-note {
+  margin-bottom: 6px; padding: 5px 9px; border-radius: 6px;
+  background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25);
+  color: #bae6fd; font-size: 11.5px; line-height: 1.4;
+}

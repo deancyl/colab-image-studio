@@ -31,6 +31,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "warmup_mode": "release_first",
     "force_rebuild_engine": False,
     "prebuilt_release_url_template": "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz",
+    "enable_dit_cache": True,
     "active_scenario": "z-image-turbo",
     "acquire_strategy": "sequential",
     "queue_retry_on_no_gpu": True,
@@ -45,6 +46,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "diffusers_port": 8090,
     "civitai_api_key": "",
     "hf_token": "",
+    "prompt_llm_enabled": False,
+    "prompt_llm_base_url": "",
+    "prompt_llm_api_key": "",
+    "prompt_llm_model": "",
     "selected_accounts": [],
     "colab_bridge_home": "",
     "proxy_url": "",
@@ -76,7 +81,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.4")
+    app = FastAPI(title="Colab Image Studio", version="1.1.5")
 
     @app.middleware("http")
     async def _no_cache_local_assets(request, call_next):

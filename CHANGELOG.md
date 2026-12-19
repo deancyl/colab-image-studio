@@ -4,6 +4,41 @@
 
 ---
 
+## v1.1.5 (2026-12-20)
+
+### 1. 新增 8 步极速无审查中文场景 `PornMaster Moss MIX Turbo V3`（提速约 5 倍）
+- **大白话**：
+  - 原版 `MOSS-Image SFT` 跑 20 步 + CFG 3.0（40 次 DiT 前向推理），在免费 T4 上实测要约 **148 秒/张**，且原版在成人细节和解剖结构上容易糊掉。
+  - 现已新增专属极速卡片 **「极速中文 NSFW · PornMaster Moss Turbo V3」**：直接锁定社区作者推荐的 **`8 步 / CFG 1.0 / Shift 5 / euler + simple`**，计算量直降 **5 倍**，免费 T4 预计压到 **~25–35 秒/张**，同时专修 NSFW 解剖、保留原版画风与中文长句理解力，且 **100% 复用已缓存的 Qwen3.5-9B / FLUX.2 VAE / tokenizer.json 与预编译 CUDA 13.0 `sd-server`**（无需折腾 ComfyUI 插件）。
+  - 因 Civitai V3 权重大文件需免费账号鉴权，选该卡片未填密钥时会自动弹出黄色引导条（一键直达 Civitai 获取免费 API Key）并在启动前拦截，绝不白跑抢卡或把登录网页误存成权重文件。
+- **技术细节**：
+  - `src/core/model_catalog.py`：新增 `pornmaster-moss-turbo-v3` 场景（`diffusion_url = https://civitai.com/api/download/models/3515737?fileId=3432588`、`diffusion_filename = PornMaster_Moss_MIX_Turbo_V3_int8_convrot.safetensors`、`default_steps = 8`、`default_cfg = 1.0`、`default_scheduler = "simple"`、`default_flow_shift = 5.0`、`requires_civitai_key = True`）。
+  - `src/core/engine_sdcpp.py`：`download_asset()` 支持显式 `preferred_name`、拦截 `Content-Type: text/html` 登录页并校验最小体积；热机幂等附着检查纳入完整 `cli_sig`，切换模型或加速参数必定重启 `sd-server` 生效。
+  - `src/core/runtime_manager.py`：`build_deploy_plan()` 增加 `requires_civitai_key` 前置门禁并透传 `scheduler` / `flow_shift` / `cache_mode` / `cache_option`。
+
+### 2. 上线「双轨无审查提示词优化器」（告别短句出图分镜、铁头套与手脚错位）
+- **大白话**：
+  - 直接输十来个字（如没写清画风、没强调“单幅插画”、没写清手脚放在哪），大模型经常会脑补成六格同人漫画、把战衣角色画成经典金属头套或手脚粘连。
+  - 现在创作页正向输入框右上角直接上线 **「🪄 一键优化提示词」**（附 **「↩ 还原原句」** 与 **「⚙ 优化选项」**）：
+    - **轨道 A（默认开箱即用 · 0 配置 · 0ms 延迟 · 100% 无审查）**：无需任何 API Key，一键按所选画风（二次元厚涂 CG / 真人写真摄影 / 3D 渲染 / 日系赛璐璐 / 暗黑电影感）+ 景别 + **单幅防分镜** + **保留美少女人类面容** + **补全手脚姿势**，自动生成适配 MOSS/FLUX 的自然中文长句（并自动清空负向词），或为 SDXL 翻译生成带 `(关键词:权重)` 的英文 Danbooru 标签与配套防崩词。
+    - **轨道 B（可选升级 · 本地/外部 OpenAI 兼容无审查 LLM）**：在「云端算力与模型」页可一键填入本机 `Ollama (11434)` / `LM Studio (1234)` / `llama-server (8080)` 或任意外部无审查 API，点击「测试连接 & 拉取模型」即升级为真 LLM 语义润色；若外部接口超时、断联或拒答，自动无缝回退到离线扩写，绝不卡住创作。
+- **技术细节**：
+  - `src/core/prompt_optimizer.py`（新增）：纯标准库零第三方依赖实现 `optimize_offline()`、`optimize_with_llm()`、`optimize_prompt()`、`test_llm_connection()`，内置 120+ 最长优先中→英视觉词库、拒绝语检测与自动降级 `offline_fallback`。
+  - `src/routers/studio_router.py`：新增 `POST /api/prompt/optimize`、`POST /api/prompt/llm-test`；`_sanitize_config_for_ui()` 与 `/api/config` 对 `prompt_llm_api_key` 实施脱敏掩码保护。
+  - `src/static/index.html`、`src/static/styles.css`、`src/static/app.js`：上线优化器按钮/选项面板/还原机制、Civitai Key 前置引导横幅、EasyCache 开关及 LLM 快捷配置抽屉。
+
+### 3. MOSS-Image SFT 官方参数补齐、EasyCache 提速、切模型自动清负向词与轮询防假失败
+- **大白话**：
+  - **原版 MOSS SFT 提质提速**：补齐官方 `--scheduler discrete --flow-shift 5`，升级已弃用的 `--diffusion-fa`，并默认开启 `sd-server` 原生 **EasyCache DiT 特征缓存加速**（可在高级预热区手动开关），配合 `768×1024` 默认 3:4 画幅预计从实测 `~148s` 降至 `~55–85s`（卡片文案按实测诚实标注，绝不虚标速度）。
+  - **切模型自动清理残留负向词**：从 SDXL 切到 MOSS / FLUX / Z-Image 时，若负向词框还是系统预设的 SDXL 防崩词，会自动清空并弹轻提示避免干扰构图（手写自定义负向词保留不强清）。
+  - **修复部署期单次 30 秒内核超时误判失败**：拉取 8GB 级大模型期间若远端内核偶发 30 秒未回包，以前会立刻误报「部署失败」；现在改为自动黄色告警重试（单次超时放宽至 45 秒、连续 6 次无响应才判定断联），后台部署稳稳跑完不再假中断。
+- **技术细节**：
+  - `src/core/engine_sdcpp.py`：`build_sdcpp_cli_args()` 将 `--diffusion-fa` 替换为实机核验的 `--attn-type off,diffusion=flash`，并透传 `--scheduler`、`--flow-shift`、`--cache-mode`、`--cache-option`。
+  - `src/core/runtime_manager.py`：`_launch_and_poll_remote_deploy()` 使用私有 `_RemoteDeployFailedError` 严格区分远端真失败与 `BridgeAdapterError`（`RuntimeError` 子类）瞬态轮询超时，放宽单次轮询至 `45s` 并引入 `max_consecutive_poll_errors = 6` 退避计数。
+  - **验证**：新增 3 组 `v1.1.5` 专项单元测试（含轮询超时容错、PornMaster V3 门禁与参数、双轨优化器与脱敏 API），全量 **43/43** 单元测试通过（`2.07s`）。
+
+---
+
 ## v1.1.4 (2026-12-20)
 
 ### 1. 新增原生中文 4K 长句全能模型 `MOSS-Image`（双方案免编译直跑）

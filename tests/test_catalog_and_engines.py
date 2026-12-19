@@ -37,7 +37,9 @@ class TestCatalogAndEngines(unittest.TestCase):
             "lora_dir": "/loras",
         })
         self.assertIn("--diffusion-model", args_dit)
-        self.assertIn("--diffusion-fa", args_dit)
+        self.assertIn("--attn-type", args_dit)
+        self.assertIn("off,diffusion=flash", args_dit)
+        self.assertNotIn("--diffusion-fa", args_dit)
         self.assertIn("--offload-to-cpu", args_dit)
         self.assertIn("--lora-model-dir", args_dit)
         self.assertNotIn("--safety-checker", args_dit)
