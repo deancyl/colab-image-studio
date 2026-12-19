@@ -154,7 +154,49 @@ app = FastAPI()
 PIPE = None
 PIPE_I2I = None
 PIPE_INPAINT = None
-PIPE_META = {"model_path": os.environ.get("CIS_MODEL_PATH", ""), "model_repo": os.environ.get("CIS_MODEL_REPO", "")}
+BASE_SCHED_CFG = None
+CUR_SAMPLER = ""
+PIPE_META = {
+    "model_path": os.environ.get("CIS_MODEL_PATH", ""),
+    "model_repo": os.environ.get("CIS_MODEL_REPO", ""),
+    "offload_to_cpu": os.environ.get("CIS_OFFLOAD_TO_CPU", "0") == "1",
+    "default_clip_skip": int(os.environ.get("CIS_CLIP_SKIP", "1") or "1"),
+}
+
+def _apply_scheduler(pipe, sampler: str):
+    global BASE_SCHED_CFG, CUR_SAMPLER
+    key = str(sampler or "euler_a").strip().lower()
+    if BASE_SCHED_CFG is None:
+        BASE_SCHED_CFG = dict(pipe.scheduler.config)
+    if key == CUR_SAMPLER:
+        return
+    from diffusers import (
+        DDIMScheduler,
+        DPMSolverMultistepScheduler,
+        DPMSolverSinglestepScheduler,
+        EulerAncestralDiscreteScheduler,
+        EulerDiscreteScheduler,
+        HeunDiscreteScheduler,
+        LCMScheduler,
+    )
+    cfg = dict(BASE_SCHED_CFG)
+    if key == "euler_a":
+        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(cfg)
+    elif key == "euler":
+        pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
+    elif key in ("dpm++2m", "dpm++2mv2"):
+        pipe.scheduler = DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=True, algorithm_type="dpmsolver++")
+    elif key in ("dpm++2s_a", "dpm2"):
+        pipe.scheduler = DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=True)
+    elif key == "heun":
+        pipe.scheduler = HeunDiscreteScheduler.from_config(cfg)
+    elif key == "ddim_trailing":
+        pipe.scheduler = DDIMScheduler.from_config(cfg, timestep_spacing="trailing")
+    elif key == "lcm":
+        pipe.scheduler = LCMScheduler.from_config(cfg)
+    else:
+        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(cfg)
+    CUR_SAMPLER = key
 
 def load_pipe():
     global PIPE
@@ -173,7 +215,17 @@ def load_pipe():
         pipe.safety_checker = None
     if hasattr(pipe, "enable_vae_slicing"):
         pipe.enable_vae_slicing()
-    if hasattr(pipe, "enable_model_cpu_offload"):
+    if hasattr(pipe, "enable_vae_tiling"):
+        pipe.enable_vae_tiling()
+    use_offload = bool(PIPE_META["offload_to_cpu"])
+    if not use_offload and torch.cuda.is_available():
+        try:
+            total_gib = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if total_gib < 11.5:
+                use_offload = True
+        except Exception:
+            pass
+    if use_offload and hasattr(pipe, "enable_model_cpu_offload"):
         pipe.enable_model_cpu_offload()
     else:
         pipe = pipe.to("cuda")
@@ -201,11 +253,105 @@ class GenPayload(BaseModel):
     height: int = 1024
     steps: int = 24
     cfg_scale: float = 6.5
+    sampler: str = "euler_a"
+    clip_skip: int = 1
     seed: int = -1
     mode: str = "txt2img"
     strength: float = 0.75
     init_image_b64: Optional[str] = None
     mask_image_b64: Optional[str] = None
+
+def _parse_prompt_weights(text: str):
+    """Parse A1111/SD-WebUI prompt emphasis syntax: (phrase:1.3), (phrase), [phrase], escaped parens."""
+    import re
+    s = str(text or "")
+    out = []
+    pos = 0
+    pat = re.compile(r"\\\\([()\\[\\]])|\\(([^()]+?)(?::([0-9]+(?:\\.[0-9]+)?))?\\)|\\[([^\\[\\]]+?)\\]")
+    for m in pat.finditer(s):
+        if m.start() > pos:
+            plain = s[pos:m.start()]
+            if plain:
+                out.append((plain, 1.0))
+        if m.group(1) is not None:
+            out.append((m.group(1), 1.0))
+        elif m.group(2) is not None:
+            w = float(m.group(3)) if m.group(3) else 1.1
+            out.append((m.group(2), max(0.1, min(w, 2.5))))
+        elif m.group(4) is not None:
+            out.append((m.group(4), 1.0 / 1.1))
+        pos = m.end()
+    if pos < len(s):
+        out.append((s[pos:], 1.0))
+    return out or [("", 1.0)]
+
+def _tokenize_weighted(tokenizer, text: str):
+    segs = _parse_prompt_weights(text)
+    ids = []
+    weights = []
+    for seg_txt, w in segs:
+        if not seg_txt:
+            continue
+        toks = tokenizer(seg_txt, add_special_tokens=False).input_ids
+        ids.extend(toks)
+        weights.extend([w] * len(toks))
+    return ids, weights
+
+def _encode_sdxl_long_prompt(pipe, prompt: str, neg_prompt: str, clip_skip: Optional[int]):
+    """Chunked 75-token SDXL encoder breaking the 77-token CLIP truncation limit with (word:weight) support."""
+    if not (hasattr(pipe, "tokenizer") and hasattr(pipe, "tokenizer_2") and hasattr(pipe, "text_encoder") and hasattr(pipe, "text_encoder_2")):
+        return None
+    has_weights = any(ch in (prompt or "") or ch in (neg_prompt or "") for ch in ("(", ")", "[", "]"))
+    p_ids1, p_w1 = _tokenize_weighted(pipe.tokenizer, prompt or "")
+    n_ids1, n_w1 = _tokenize_weighted(pipe.tokenizer, neg_prompt or "")
+    p_ids2, p_w2 = _tokenize_weighted(pipe.tokenizer_2, prompt or "")
+    n_ids2, n_w2 = _tokenize_weighted(pipe.tokenizer_2, neg_prompt or "")
+    if not has_weights and max(len(p_ids1), len(n_ids1), len(p_ids2), len(n_ids2)) <= 75:
+        return None
+
+    max_len = max(len(p_ids1), len(n_ids1), len(p_ids2), len(n_ids2), 1)
+    num_chunks = (max_len + 74) // 75
+    cskip = int(clip_skip) if clip_skip and int(clip_skip) >= 2 else 1
+    layer_idx = -(cskip + 1)
+
+    def _run_enc(tokenizer, encoder, ids, ws, is_te2: bool):
+        device = getattr(encoder, "device", torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        bos = tokenizer.bos_token_id
+        eos = tokenizer.eos_token_id
+        pad_id = 0 if is_te2 else (tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos)
+        chunk_embs = []
+        pooled_first = None
+        for ci in range(num_chunks):
+            sl_ids = ids[ci * 75 : (ci + 1) * 75]
+            sl_ws = ws[ci * 75 : (ci + 1) * 75]
+            pad_n = 75 - len(sl_ids)
+            full_ids = [bos] + sl_ids + [eos] + ([pad_id] * pad_n)
+            full_ws = [1.0] + sl_ws + [1.0] + ([1.0] * pad_n)
+            inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+            with torch.no_grad():
+                out = encoder(inp, output_hidden_states=True)
+            hid = out.hidden_states[layer_idx]
+            if is_te2 and pooled_first is None:
+                pooled_first = out[0]
+            if any(abs(x - 1.0) > 1e-4 for x in full_ws):
+                w_t = torch.tensor(full_ws, dtype=hid.dtype, device=hid.device).view(1, -1, 1)
+                orig_mean = hid.mean(dim=(-2, -1), keepdim=True)
+                scaled = hid * w_t
+                new_mean = scaled.mean(dim=(-2, -1), keepdim=True)
+                hid = scaled * (orig_mean / (new_mean + 1e-6))
+            chunk_embs.append(hid)
+        return torch.cat(chunk_embs, dim=1), pooled_first
+
+    p_e1, _ = _run_enc(pipe.tokenizer, pipe.text_encoder, p_ids1, p_w1, False)
+    n_e1, _ = _run_enc(pipe.tokenizer, pipe.text_encoder, n_ids1, n_w1, False)
+    p_e2, p_pool = _run_enc(pipe.tokenizer_2, pipe.text_encoder_2, p_ids2, p_w2, True)
+    n_e2, n_pool = _run_enc(pipe.tokenizer_2, pipe.text_encoder_2, n_ids2, n_w2, True)
+    return {
+        "prompt_embeds": torch.cat([p_e1, p_e2], dim=-1),
+        "negative_prompt_embeds": torch.cat([n_e1, n_e2], dim=-1),
+        "pooled_prompt_embeds": p_pool,
+        "negative_pooled_prompt_embeds": n_pool,
+    }
 
 @app.get("/health")
 def health():
@@ -214,15 +360,34 @@ def health():
 @app.post("/generate")
 def generate(req: GenPayload):
     if req.mode == "edit":
-        raise HTTPException(status_code=400, detail="PyTorch Diffusers 免编译模式暂不支持自然语言指令改图，请切回 sd-cpp + Qwen-Image-Edit 场景")
+        raise HTTPException(status_code=400, detail="PyTorch Diffusers 免编译模式暂不支持自然语言指令改图，请切回 sd-cpp + MOSS-Image Edit / Qwen-Image-Edit 场景")
     seed = req.seed if req.seed >= 0 else int(time.time() * 1000) % 2147483647
     gen = torch.Generator(device="cuda").manual_seed(seed)
+    cskip = req.clip_skip if req.clip_skip and req.clip_skip >= 2 else (PIPE_META["default_clip_skip"] if PIPE_META["default_clip_skip"] >= 2 else None)
+    if req.mode == "inpaint" and req.init_image_b64 and req.mask_image_b64:
+        p = _get_inpaint_pipe()
+    elif req.mode == "img2img" and req.init_image_b64:
+        p = _get_i2i_pipe()
+    else:
+        p = load_pipe()
+    _apply_scheduler(p, req.sampler)
+
+    embeds_kw = None
+    try:
+        embeds_kw = _encode_sdxl_long_prompt(p, req.prompt, req.negative_prompt or "", cskip)
+    except Exception:
+        embeds_kw = None
+
+    prompt_kw = embeds_kw if embeds_kw is not None else {
+        "prompt": req.prompt,
+        "negative_prompt": req.negative_prompt or None,
+        **({"clip_skip": cskip} if cskip else {}),
+    }
+
     if req.mode == "inpaint" and req.init_image_b64 and req.mask_image_b64:
         init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
         mask_img = Image.open(io.BytesIO(base64.b64decode(req.mask_image_b64))).convert("L").resize((req.width, req.height))
-        res = _get_inpaint_pipe()(
-            prompt=req.prompt,
-            negative_prompt=req.negative_prompt or None,
+        res = p(
             image=init_img,
             mask_image=mask_img,
             width=req.width,
@@ -231,27 +396,26 @@ def generate(req: GenPayload):
             num_inference_steps=req.steps,
             guidance_scale=req.cfg_scale,
             generator=gen,
+            **prompt_kw,
         )
     elif req.mode == "img2img" and req.init_image_b64:
         init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
-        res = _get_i2i_pipe()(
-            prompt=req.prompt,
-            negative_prompt=req.negative_prompt or None,
+        res = p(
             image=init_img,
             strength=req.strength,
             num_inference_steps=req.steps,
             guidance_scale=req.cfg_scale,
             generator=gen,
+            **prompt_kw,
         )
     else:
-        res = load_pipe()(
-            prompt=req.prompt,
-            negative_prompt=req.negative_prompt or None,
+        res = p(
             width=req.width,
             height=req.height,
             num_inference_steps=req.steps,
             guidance_scale=req.cfg_scale,
             generator=gen,
+            **prompt_kw,
         )
     img = res.images[0]
     buf = io.BytesIO()
@@ -349,6 +513,8 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                 env = os.environ.copy()
                 env["CIS_MODEL_PATH"] = model_path
                 env["CIS_MODEL_REPO"] = model_repo
+                env["CIS_OFFLOAD_TO_CPU"] = "1" if CFG.get("offload_to_cpu") else "0"
+                env["CIS_CLIP_SKIP"] = str(int(CFG.get("clip_skip") or 1))
                 log_fh = open(LOG_FILE, "w", encoding="utf-8")
                 subprocess.Popen(
                     [sys.executable, "-m", "uvicorn", "diffusers_server:app", "--host", "127.0.0.1", "--port", "{port}"],
@@ -393,6 +559,8 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             "height": int(req.height),
             "steps": int(req.steps),
             "cfg_scale": float(req.cfg_scale),
+            "sampler": str(req.sampler or "euler_a"),
+            "clip_skip": int(plan.get("clip_skip") or 1),
             "seed": int(req.seed),
             "mode": str(req.mode or "txt2img"),
             "strength": float(req.strength),

@@ -32,6 +32,10 @@ def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> L
             args.extend(["--vae", "{VAE_PATH}"])
         if plan.get("llm_path"):
             args.extend(["--llm", "{LLM_PATH}"])
+        if plan.get("tokenizer_path"):
+            args.extend(["--tokenizer", "{TOKENIZER_PATH}"])
+        if plan.get("llm_vision_path"):
+            args.extend(["--llm_vision", "{LLM_VISION_PATH}"])
 
     if plan.get("diffusion_fa", True):
         args.append("--diffusion-fa")
@@ -55,6 +59,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "model_mode": str(spec.get("mode") or "diffusion_model"),
             "vae_path": bool(spec.get("vae_repo") or spec.get("vae_url")),
             "llm_path": bool(spec.get("llm_repo") or spec.get("llm_url")),
+            "tokenizer_path": bool(spec.get("tokenizer_repo") or spec.get("tokenizer_url")),
+            "llm_vision_path": bool(spec.get("llm_vision_repo") or spec.get("llm_vision_url")),
             "diffusion_fa": bool(plan.get("diffusion_fa", True)),
             "offload_to_cpu": bool(plan.get("offload_to_cpu", False)),
             "lora_dir": True,
@@ -422,14 +428,14 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         pass
                 return sd_server, sd_cli
 
-            def download_asset(repo, filename, direct_url, target_dir, drive_cli=None):
+            def download_asset(repo, filename, direct_url, target_dir, drive_cli=None, min_bytes=1024 * 1024, keep_basename=False):
                 target_dir.mkdir(parents=True, exist_ok=True)
                 if direct_url:
                     fname = direct_url.split("?")[0].rstrip("/").split("/")[-1] or "custom_model.safetensors"
-                    if not any(fname.endswith(ext) for ext in (".safetensors", ".gguf", ".ckpt", ".pt")):
+                    if not any(fname.endswith(ext) for ext in (".safetensors", ".gguf", ".ckpt", ".pt", ".json")):
                         fname += ".safetensors"
                     dst = target_dir / fname
-                    if dst.is_file() and dst.stat().st_size > 1024 * 1024:
+                    if dst.is_file() and dst.stat().st_size >= min_bytes:
                         return dst
                     if drive_cli:
                         with contextlib.suppress(Exception):
@@ -453,9 +459,9 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
                 if not repo or not filename:
                     return None
-                safe_name = filename.replace("/", "_")
+                safe_name = Path(filename).name if keep_basename else filename.replace("/", "_")
                 dst = target_dir / safe_name
-                if dst.is_file() and dst.stat().st_size > 1024 * 1024:
+                if dst.is_file() and dst.stat().st_size >= min_bytes:
                     return dst
                 if drive_cli:
                     with contextlib.suppress(Exception):
@@ -498,22 +504,34 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     spec = CFG.get("model_spec") or {{}}
                     write_status("downloading_model", "正在拉取/校验模型权重（命中 Drive 缓存将免重下）...", 40)
                     mode = spec.get("mode", "diffusion_model")
+                    tokenizer_path = None
+                    llm_vision_path = None
                     if mode == "checkpoint":
                         model_path = download_asset(spec.get("checkpoint_repo"), spec.get("checkpoint_file"), spec.get("checkpoint_url", ""), models_dir, drive_cli)
                         vae_path = None
                         llm_path = None
                     else:
                         model_path = download_asset(spec.get("diffusion_repo"), spec.get("diffusion_file"), spec.get("diffusion_url", ""), models_dir, drive_cli)
-                        write_status("downloading_model", "主权重就绪，正在拉取 VAE / 文本编码器...", 58)
+                        write_status("downloading_model", "主权重就绪，正在拉取 VAE / 文本编码器与词表...", 58)
                         vae_path = download_asset(spec.get("vae_repo"), spec.get("vae_file"), spec.get("vae_url", ""), models_dir, drive_cli)
                         llm_path = download_asset(spec.get("llm_repo"), spec.get("llm_file"), spec.get("llm_url", ""), models_dir, drive_cli)
+                        tokenizer_path = download_asset(spec.get("tokenizer_repo"), spec.get("tokenizer_file"), spec.get("tokenizer_url", ""), models_dir, drive_cli, min_bytes=1024)
+                        llm_vision_path = download_asset(spec.get("llm_vision_repo"), spec.get("llm_vision_file"), spec.get("llm_vision_url", ""), models_dir, drive_cli)
+                        if spec.get("edit_lora_repo") and spec.get("edit_lora_file"):
+                            write_status("downloading_model", "正在拉取内置改图 HQ LoRA...", 70)
+                            download_asset(spec.get("edit_lora_repo"), spec.get("edit_lora_file"), spec.get("edit_lora_url", ""), loras_dir, drive_cli, keep_basename=True)
 
                     if not model_path or not Path(model_path).is_file():
                         raise RuntimeError("未找到可用的主模型权重文件")
 
                     port = int(CFG.get("sd_server_port") or 8088)
-                    # Idempotent reattach: if sd-server is already healthy with the exact same model, do not respawn (prevents OOM)
-                    if prev_status.get("model_path") == str(model_path) and prev_status.get("port") == port:
+                    # Idempotent reattach: if sd-server is already healthy with the exact same model & vision/tokenizer slots, do not respawn (prevents OOM)
+                    if (
+                        prev_status.get("model_path") == str(model_path)
+                        and prev_status.get("tokenizer_path", "") == (str(tokenizer_path) if tokenizer_path else "")
+                        and prev_status.get("llm_vision_path", "") == (str(llm_vision_path) if llm_vision_path else "")
+                        and prev_status.get("port") == port
+                    ):
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/v1/models", timeout=2.0) as resp:
                                 if resp.status == 200:
@@ -521,6 +539,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                                         "gpu_name": gpu_name,
                                         "mem_mib": mem_mib,
                                         "model_path": str(model_path),
+                                        "tokenizer_path": str(tokenizer_path) if tokenizer_path else "",
+                                        "llm_vision_path": str(llm_vision_path) if llm_vision_path else "",
                                         "loras_dir": str(loras_dir),
                                         "port": port,
                                         "reattached": True,
@@ -538,6 +558,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         "{{MODEL_PATH}}": str(model_path),
                         "{{VAE_PATH}}": str(vae_path) if vae_path else "",
                         "{{LLM_PATH}}": str(llm_path) if llm_path else "",
+                        "{{TOKENIZER_PATH}}": str(tokenizer_path) if tokenizer_path else "",
+                        "{{LLM_VISION_PATH}}": str(llm_vision_path) if llm_vision_path else "",
                         "{{LORA_DIR}}": str(loras_dir),
                     }}
                     cmd = [str(sd_server)]
@@ -575,6 +597,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         "gpu_name": gpu_name,
                         "mem_mib": mem_mib,
                         "model_path": str(model_path),
+                        "tokenizer_path": str(tokenizer_path) if tokenizer_path else "",
+                        "llm_vision_path": str(llm_vision_path) if llm_vision_path else "",
                         "loras_dir": str(loras_dir),
                         "port": port,
                     }})
@@ -597,6 +621,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             tag = f"<lora:{lora.name}:{lora.weight:.2f}>"
             if tag not in prompt_text:
                 prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
+        use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
+        edit_lora_name = str((plan.get("model_spec") or {}).get("edit_lora_name") or "").strip()
+        if req.mode == "edit" and use_edits and edit_lora_name and f"<lora:{edit_lora_name}:" not in prompt_text:
+            prompt_text = f"{prompt_text}<lora:{edit_lora_name}:1.0>"
 
         extra_args: Dict[str, Any] = {
             "negative_prompt": req.negative_prompt or "",
@@ -607,7 +635,6 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 "guidance": {"txt_cfg": float(req.cfg_scale)},
             },
         }
-        use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
         if use_edits:
             extra_args["strength"] = float(req.strength)
         prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"

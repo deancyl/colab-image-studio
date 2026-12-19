@@ -1,5 +1,20 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.4 (2026-12-20)
+
+- **接入 `MOSS-Image` 双方案预设（原生中文 4K 长句 + 高自由度无审查）**：
+  - 新增 `moss-image-sft`（8.24 GiB 核心四件套，`MOSS-Image-SFT-Q4_K` + `Qwen3.5-9B-IQ4_XS` + `FLUX.2 VAE` + `tokenizer.json`）与 `moss-image-edit`（9.56 GiB，含 `mmproj-BF16.gguf` 与 `armV5-moss-edit-lora.safetensors`）。
+  - `engine_sdcpp.py` 补齐 `--tokenizer`、`--llm_vision`、小体积 `.json`（`min_bytes=1024`）下载校验、`loras/` 原名落盘及 `edit` 模式自动注入 Edit LoRA；热机幂等附着同步校验词表与视觉槽位。
+- **Diffusers 提质提速 + 突破 77-token 截断 + 专职 NSFW 成品模型**：
+  - 新增 `cyberrealistic-xl-nsfw`（`CyberRealisticXLPlay_V10.0_FP16`），升级 `illustrious-xl-uncensored` 至 `waiIllustriousSDXL_v160`。
+  - `engine_comfy_diffusers.py` 补齐真实采样器切换、`clip_skip`、T4 全 GPU 常驻提速（54s -> ~23-30s），并实现纯 PyTorch 75-token 双编码器分块长提示词与 `(词:1.3)` / `[词]` 权重语法解析。
+  - 前端新增动态 `#promptLangLabel` 语言能力提示、SDXL 中文误输温和预警与 GGUF 场景自动切回 `release_first`。
+- **CUDA 13.0 预编译 CI + 5 项深层稳定性根因修复**：
+  - GitHub Actions 升级为 `ubuntu-24.04` + `nvidia/cuda:13.0.0-devel-ubuntu24.04` 并成功发布原生 CUDA 13.0 `sd-cpp-sm75.tar.gz`。
+  - `/api/runtime/status` 暴露 `server_pid` / `build_id` / `build_stale`，前端重启自动清日志重拉与版本变更自动刷新；静态资源强制 `Cache-Control: no-store`。
+  - 修复 `_cuda_env()` 库路径顺序与 `Popen(env=...)` 漏传、`/api/runtime/deploy` 先校验后落盘与空串不覆写默认模板、`adopt_runtime` 原地清理僵尸本地会话、取消部署防误入排队、三引擎启动前跨引擎互斥清理进程与 `.drive_auth.json` 兜底删除。
+- **测试**：全量单测增至 **40/40** 通过。
+
 ## v1.1.1 (2026-12-18)
 
 - **全量 `/ponytail-audit` 审计修复（17 项全部闭环）**：

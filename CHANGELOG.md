@@ -4,6 +4,41 @@
 
 ---
 
+## v1.1.4 (2026-12-20)
+
+### 1. 新增原生中文 4K 长句全能模型 `MOSS-Image`（双方案免编译直跑）
+- **大白话**：
+  - 以前想用纯中文大白话长句子直接生图/改图，SDXL 模型完全看不懂中文；现在正式接入开源新王牌 **MOSS-Image SFT（5B DiT + Qwen3.5-9B 文本编码器，Apache 2.0，原生高自由度无审查）**，直接复用已发布好的原生 CUDA 13.0 预编译包，**0 编译 10 秒拉起引擎**，并提供 2 张独立卡片按需选：
+    1. **中文长句全能 / 高自由度无审查（`moss-image-sft`，8.24 GiB）**：核心四件套（`MOSS-Image-SFT-Q4_K` + `Qwen3.5-9B-IQ4_XS` + `FLUX.2 VAE` + `tokenizer.json`），为免费 Colab T4 12.67 GiB 内存留足安全余量，中英文 4K 超长句直懂。
+    2. **MOSS 全能文生图 + 中文一句话改图（`moss-image-edit`，9.56 GiB）**：额外自动挂载 Qwen3.5 视觉投影与 `MOSS-Image-Edit-HQ` LoRA，同一套模型同时搞定中文文生图和发图一句话指令改图。
+- **技术细节**：
+  - `src/core/engine_sdcpp.py`：`build_sdcpp_cli_args()` 与远端部署脚本新增 `--tokenizer`、`--llm_vision` 槽位；`download_asset()` 新增 `min_bytes` 与 `keep_basename` 参数以兼容小体积 `.json` 词表及 `loras/` 原名落盘；热机幂等附着检查同步校验 `(model_path, tokenizer_path, llm_vision_path, port)`；`edit` 模式自动注入 `<lora:armV5-moss-edit-lora:1.0>`。
+  - `src/core/model_catalog.py`：全量场景补充 `prompt_lang`（`bilingual_llm` / `english_clip`）能力元数据。
+
+### 2. 写实 & 二次元专职无审查 SDXL 全面升级 + Diffusers 提质提速 3 倍 + 突破 77-Token 截断
+- **大白话**：
+  - **换掉毛坯底模，上真成品**：新增 **「真人写实 Cosplay / 成人写真（免编译）— CyberRealistic XL Play v10.0」**；将「二次元 / 成人向自由创作」从早期粗糙基座升级为社区 T0 成品 **`WAI-NSFW-Illustrious-SDXL v16.0`**（公开免登录直拉，6.46 GiB FP16）。
+  - **画质脱胎换骨 + 提速 2~3 倍**：修复了之前 Diffusers 忽略前端采样器和 `clip_skip`、且在 T4 上无谓开启 CPU 卸载导致 54 秒出图的问题，现在 T4 跑 SDXL 直接常驻显存，单张降到约 **20~30 秒**，线条、肤质和光影明显提升。
+  - **彻底告别长提示词“后半截被吃掉”**：以前 SDXL 超过 77 token 的描述（例如写在末尾的宫殿背景、回眸构图、表情词）会被静默截断，现在支持任意长度长提示词和 `(关键词:1.3)` / `[降权]` 加权语法。
+  - **告别误导性中文提示**：输入框标题随模型自动切换，切到纯英文 SDXL 模型时明确提示“仅识别英文 / Danbooru 标签”，误输汉字时弹出温和提醒；切到 GGUF 场景时自动从 Diffusers 切回「极速预编译」。
+- **技术细节**：
+  - `src/core/engine_comfy_diffusers.py`：新增 `_apply_scheduler()` 真调度器切换（`Euler a`、`DPM++ 2M Karras`、`DPM++ 2S a Karras`、`Euler`、`Heun`、`DDIM`、`LCM`）、`clip_skip` 透传、T4 显存充足时默认 `pipe.to("cuda")` + `enable_vae_slicing()` + `enable_vae_tiling()`；零新增 pip 依赖实现纯 PyTorch `_parse_prompt_weights()` 与 `_encode_sdxl_long_prompt()`（75-token 双编码器分块拼接 + 块均值归一化权重缩放，全覆盖 `txt2img` / `img2img` / `inpaint`）。
+  - `src/static/index.html` & `src/static/app.js`：动态 `#promptLangLabel`、占位符切换、汉字检测 Toast 预警与 GGUF 场景自动对齐 `release_first`。
+
+### 3. 彻底打通 Colab CUDA 13.0 预编译秒启 + 根治“重启后假装还在编译”等 5 项深层缺陷
+- **大白话**：
+  - **为什么之前预编译包老是回退编译**：Colab T4 容器已升级到 **Ubuntu 24.04 + CUDA 13.0**，而最初的预编译包是 CUDA 12.2 编的。现已将 GitHub Actions 升级为原生 **Ubuntu 24.04 + CUDA 13.0** 并重新发布 `sd-cpp-sm75.tar.gz`，以后「方案 1 极速预编译」真正 10 秒直拉免编译。
+  - **为什么重启后界面日志还冻死在旧编译画面**：重启桌面端时会置顶旧 Edge 窗口，旧页面记着上一任后台的大日志编号，新后台重启归零后前端一直拉不到新日志。现在前后端自动核对进程 PID 和版本号，重启后**自动清空旧日志重拉、代码更新自动刷新页面**。
+  - **账号池与多引擎稳定性加固**：自动清理远端已失效的本地僵尸会话（不再反复报 `Session already exists`）；跨引擎切换时自动清理另外两套推理进程防爆显存；首次编译（若手动选源码编译）精简无关量化模板与 `sd-cli`、超时上限放宽至 45 分钟并支持增量续编。
+- **技术细节**：
+  - `.github/workflows/build-prebuilt-sdcpp.yml`：升级至 `ubuntu-24.04` + `nvidia/cuda:13.0.0-devel-ubuntu24.04`，裁剪 `-DGGML_CUDA_FA_ALL_QUANTS=OFF`、`-DGGML_BUILD_TESTS=OFF`、`-DGGML_BUILD_EXAMPLES=OFF`，仅构建 `sd-server` 并发布至 `prebuilt-sdcpp` Release。
+  - `src/core/engine_sdcpp.py`：`_cuda_env()` 按系统 CUDA 路径优先 + Python `nvidia/*/lib` 兜底构造 `LD_LIBRARY_PATH`，并在正式 `subprocess.Popen(..., env=_cuda_env())` 补传环境变量；预编译烟测失败明文输出原因不再吞错；三大引擎启动前统一 `pkill` 互斥清理并在 `finally` 删除 `.drive_auth.json`。
+  - `src/routers/studio_router.py` & `src/core/runtime_manager.py` & `src/main.py`：`/api/runtime/status` 返回 `server_pid` / `build_id` / `build_stale`；`/api/runtime/deploy` 先校验后落盘，空串不覆写 `prebuilt_release_url_template`；本地静态资源响应强制 `Cache-Control: no-store, must-revalidate`；取消部署不再误入 `queued` 态；`sd-cpp` 默认等待上限 45 分钟。
+  - `src/core/bridge_worker_cli.py`：`adopt_runtime` 新增 `_prune_stale_local_sessions()` 原地清理僵尸会话。
+  - **验证**：新增 4 组专项回归测试，全量 **40/40** 单元测试通过（`1.16s`）。
+
+---
+
 ## v1.1.1 (2026-12-18)
 
 ### 1. 修复 9 项核心体验断点与安全隐患（全量 `/ponytail-audit` 审计收口）

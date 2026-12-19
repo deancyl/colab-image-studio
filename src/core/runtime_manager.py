@@ -424,6 +424,7 @@ class RuntimeManager:
             "model_spec": model_spec,
             "diffusion_fa": bool(payload.get("diffusion_fa", scenario.get("diffusion_fa", True))),
             "offload_to_cpu": bool(payload.get("offload_to_cpu", scenario.get("offload_to_cpu", False))),
+            "clip_skip": int(payload.get("clip_skip", scenario.get("clip_skip", 1)) or 1),
             "drive_cache_enabled": bool(payload.get("drive_cache_enabled", self.cfg.get("drive_cache_enabled", True))),
             "drive_cache_account": str(payload.get("drive_cache_account") or self.cfg.get("drive_cache_account") or "auto").strip(),
             "sd_server_port": int(self.cfg.get("sd_server_port") or 8088),

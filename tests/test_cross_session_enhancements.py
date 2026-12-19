@@ -731,6 +731,139 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         self.assertEqual([s.endpoint for s in kept], ["ep-live"])
         self.assertEqual(removed, [("acct_a", "image-studio")])
 
+    def test_v114_diffusers_quality_speed_and_nsfw_presets(self) -> None:
+        import ast
+        from core.engine_base import GenerateRequest
+        from core.engine_comfy_diffusers import DiffusersZeroBuildEngine
+        from core.model_catalog import get_scenario, list_scenarios
+
+        ids = {s["id"] for s in list_scenarios()}
+        self.assertIn("cyberrealistic-xl-nsfw", ids)
+        real_sc = get_scenario("cyberrealistic-xl-nsfw")
+        self.assertEqual(real_sc["model_spec"]["checkpoint_repo"], "cyberdelia/CyberRealisticXL")
+        self.assertEqual(real_sc["model_spec"]["checkpoint_file"], "CyberRealisticXLPlay_V10.0_FP16.safetensors")
+        self.assertTrue(real_sc["uncensored"])
+
+        anime_sc = get_scenario("illustrious-xl-uncensored")
+        self.assertEqual(anime_sc["model_spec"]["checkpoint_repo"], "IbarakiDouji/WAI-NSFW-illustrious-SDXL")
+        self.assertEqual(anime_sc["model_spec"]["checkpoint_file"], "waiIllustriousSDXL_v160.safetensors")
+        self.assertEqual(anime_sc.get("clip_skip"), 2)
+
+        eng = DiffusersZeroBuildEngine()
+        dep = eng.build_deploy_script({
+            "deploy_id": "d-114",
+            "diffusers_port": 8090,
+            "offload_to_cpu": False,
+            "clip_skip": 2,
+            "model_spec": anime_sc["model_spec"],
+        })
+        ast.parse(dep)
+        self.assertIn("EulerAncestralDiscreteScheduler", dep)
+        self.assertIn("DPMSolverMultistepScheduler", dep)
+        self.assertIn("use_karras_sigmas=True", dep)
+        self.assertIn("CIS_OFFLOAD_TO_CPU", dep)
+        self.assertIn("clip_skip", dep)
+
+        gen = eng.build_generate_code(
+            GenerateRequest(prompt="1girl, masterpiece", sampler="dpm++2m", width=896, height=1152, steps=24),
+            {"diffusers_port": 8090, "clip_skip": 2},
+            "/tmp/out.png",
+        )
+        ast.parse(gen)
+        self.assertIn('"sampler": "dpm++2m"', gen)
+        self.assertIn('"clip_skip": 2', gen)
+
+    def test_v114_moss_image_slots_and_diffusers_long_prompt(self) -> None:
+        import ast
+        from core.engine_base import GenerateRequest
+        from core.engine_comfy_diffusers import DiffusersZeroBuildEngine, _DIFFUSERS_SERVER_SOURCE
+        from core.engine_sdcpp import StableDiffusionCppEngine, build_sdcpp_cli_args
+        from core.model_catalog import assess_vram_fit, get_scenario, list_scenarios
+
+        # 1) Both moss-image-sft (Scheme A) and moss-image-edit (Scheme B) exist with valid prompt_lang on all scenarios
+        scenarios = list_scenarios()
+        ids = {s["id"] for s in scenarios}
+        self.assertIn("moss-image-sft", ids)
+        self.assertIn("moss-image-edit", ids)
+        for sc in scenarios:
+            self.assertIn(sc.get("prompt_lang"), {"bilingual_llm", "english_clip"})
+
+        moss_a = get_scenario("moss-image-sft")
+        self.assertEqual(moss_a["prompt_lang"], "bilingual_llm")
+        self.assertEqual(moss_a["model_spec"]["tokenizer_repo"], "OpenMOSS-Team/MOSS-Image-Base")
+        self.assertEqual(moss_a["model_spec"]["tokenizer_file"], "tokenizer/tokenizer.json")
+        self.assertEqual(assess_vram_fit(moss_a["estimated_vram_gib"], "T4")["level"], "comfortable")
+
+        moss_b = get_scenario("moss-image-edit")
+        self.assertTrue(moss_b["capabilities"]["edit"])
+        self.assertEqual(moss_b["model_spec"]["llm_vision_repo"], "unsloth/Qwen3.5-9B-GGUF")
+        self.assertEqual(moss_b["model_spec"]["llm_vision_file"], "mmproj-BF16.gguf")
+        self.assertEqual(moss_b["model_spec"]["edit_lora_name"], "armV5-moss-edit-lora")
+
+        # 2) sd-cpp CLI & deploy script support --tokenizer, --llm_vision, small JSON min_bytes=1024, and edit_lora auto-injection
+        args = build_sdcpp_cli_args({
+            "sd_server_port": 8088,
+            "model_mode": "diffusion_model",
+            "vae_path": True,
+            "llm_path": True,
+            "tokenizer_path": True,
+            "llm_vision_path": True,
+            "lora_dir": True,
+        })
+        self.assertIn("--tokenizer", args)
+        self.assertIn("{TOKENIZER_PATH}", args)
+        self.assertIn("--llm_vision", args)
+        self.assertIn("{LLM_VISION_PATH}", args)
+
+        sd_eng = StableDiffusionCppEngine()
+        dep_code = sd_eng.build_deploy_script({
+            "deploy_id": "d-moss",
+            "warmup_mode": "release_first",
+            "sd_server_port": 8088,
+            "offload_to_cpu": True,
+            "model_spec": moss_b["model_spec"],
+        })
+        ast.parse(dep_code)
+        self.assertIn("tokenizer_repo", dep_code)
+        self.assertIn("llm_vision_repo", dep_code)
+        self.assertIn("edit_lora_repo", dep_code)
+        self.assertIn("min_bytes=1024", dep_code)
+
+        edit_code = sd_eng.build_generate_code(
+            GenerateRequest(prompt="把衣服换成金色薄纱", mode="edit", init_image_b64="aW5pdA=="),
+            {"sd_server_port": 8088, "model_spec": moss_b["model_spec"]},
+            "/tmp/out.png",
+        )
+        ast.parse(edit_code)
+        self.assertIn("<lora:armV5-moss-edit-lora:1.0>", edit_code)
+
+        # 3) Diffusers long-prompt chunking & (word:weight) emphasis parser
+        diff_eng = DiffusersZeroBuildEngine()
+        diff_dep = diff_eng.build_deploy_script({
+            "deploy_id": "d-diff-long",
+            "diffusers_port": 8090,
+            "model_spec": get_scenario("illustrious-xl-uncensored")["model_spec"],
+        })
+        ast.parse(diff_dep)
+        self.assertIn("_parse_prompt_weights", _DIFFUSERS_SERVER_SOURCE)
+        self.assertIn("_encode_sdxl_long_prompt", _DIFFUSERS_SERVER_SOURCE)
+        self.assertIn("prompt_embeds", _DIFFUSERS_SERVER_SOURCE)
+
+        # Unit-test the pure weight parser function directly from _DIFFUSERS_SERVER_SOURCE
+        ns: dict = {}
+        tree = ast.parse(_DIFFUSERS_SERVER_SOURCE)
+        fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_parse_prompt_weights"]
+        self.assertEqual(len(fn_nodes), 1)
+        exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), "<diffusers>", "exec"), ns)
+        parsed = ns["_parse_prompt_weights"]("masterpiece, (ahegao:1.3), [blurry], (golden palace)")
+        self.assertTrue(any(txt.strip() == "ahegao" and abs(w - 1.3) < 1e-6 for txt, w in parsed))
+        self.assertTrue(any(txt.strip() == "blurry" and w < 1.0 for txt, w in parsed))
+        self.assertTrue(any(txt.strip() == "golden palace" and abs(w - 1.1) < 1e-6 for txt, w in parsed))
+
+        # 4) Frontend HTML contains dynamic promptLangLabel
+        html_path = Path(__file__).resolve().parent.parent / "src" / "static" / "index.html"
+        self.assertIn('id="promptLangLabel"', html_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -226,13 +226,29 @@
       sp.textContent = b;
       badgesEl.appendChild(sp);
     });
+    const langLbl = $("promptLangLabel");
+    const promptEl = $("promptInput");
+    if (langLbl && promptEl) {
+      if (sc.prompt_lang === "english_clip") {
+        langLbl.textContent = "正向提示词（⚠️ 当前 SDXL 仅识别英文 / Danbooru 标签，支持超长句与 (词:1.3) 加权）";
+        promptEl.placeholder = "请输入英文标签（勿直接输中文），例如：masterpiece, best quality, 1girl, solo, golden palace, (ahegao:1.2)...";
+      } else {
+        langLbl.textContent = "正向提示词（✅ 原生支持中英文超长自然语言，无审查直通）";
+        promptEl.placeholder = "直接用中文或英文大白话详细描述画面，例如：电影级光影，东方龙女站在金色宫殿回眸全身，精致鹿角龙须...";
+      }
+    }
   }
 
   function selectScenario(id, applyDefaults = true) {
     state.selectedScenarioId = id;
     $("quickScenarioSelect").value = id;
     renderScenarioCards();
-    if (applyDefaults) applyScenarioDefaults(getSelectedScenario());
+    const sc = getSelectedScenario();
+    if (applyDefaults) applyScenarioDefaults(sc);
+    if (sc && sc.model_spec && sc.model_spec.mode !== "checkpoint" && state.warmupMode === "diffusers_zero_build") {
+      setWarmupMode("release_first", true);
+      toast(`已自动切换为「极速预编译（方案 1）」以运行 GGUF 场景 [${sc.title}]。`, "info", 3800);
+    }
     refreshVramAssessment();
   }
 
@@ -893,6 +909,11 @@
 
   async function handleGenerate(overrideMode = null) {
     const mode = overrideMode || state.activeTab;
+    const curSc = getSelectedScenario();
+    const promptVal = $("promptInput").value || "";
+    if (curSc && curSc.prompt_lang === "english_clip" && /[\u4e00-\u9fff]/.test(promptVal)) {
+      toast("提示：当前 SDXL 模型不识别中文，建议改用英文标签或切到「MOSS-Image SFT / Z-Image-Turbo」中文直懂模型。", "warn", 6000);
+    }
     const body = {
       prompt: $("promptInput").value,
       negative_prompt: $("negPromptInput").value,

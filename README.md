@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.1.1-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.4-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -13,20 +13,23 @@
 
 ### 1. 三引擎与 3 种云端环境预热方式（零公网隧道风控）
 在「云端算力与模型」页内置 3 套带大白话利弊说明的预热选项，按需一键切换：
-- **⚡ 极速预编译（推荐 · 方案 1）**：优先 3 秒读 Google Drive 缓存 → 没缓存则直拉 GitHub Release 预编译包并自动 `--help` 烟测 → 仍无匹配时无缝回退源码编译并回传 Drive 缓存。保留 GGUF 低显存优势且免去首次等待。
-- **🔧 最新源码现场编译（含 Drive 缓存）**：拉取 `stable-diffusion.cpp` 最新 `master` 按显卡架构（T4 `sm_75` / L4 `sm_89` / A100 `sm_80`）流式编译（每 2 秒实时汇报 `[xx%]` 与当前 `.cu` 文件进度），支持「强制忽略旧缓存重编」追新上游模型，编完自动回传 Drive 供下次 3~5 秒秒启。
-- **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务（自动开启 VAE 切片与 CPU 卸载防 OOM），真正 0 编译，特别适合二次元 SDXL 生态。
+- **⚡ 极速预编译（推荐 · 方案 1）**：优先 3 秒读 Google Drive 缓存 → 没缓存则直拉 GitHub Release（`prebuilt-sdcpp` 原生 **Ubuntu 24.04 + CUDA 13.0**）预编译包并自动 `--help` 烟测 → 仍无匹配时无缝回退源码编译并回传 Drive 缓存。保留 GGUF 低显存优势且真正 0 编译秒启。
+- **🔧 最新源码现场编译（含 Drive 缓存）**：拉取 `stable-diffusion.cpp` 最新 `master` 按显卡架构（T4 `sm_75` / L4 `sm_89` / A100 `sm_80`）流式编译（已裁剪无关量化模板与测试，每 2 秒实时汇报进度，支持增量续编），编完自动回传 Drive 供下次 3~5 秒秒启。
+- **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务；T4 显存充足时默认全 GPU 常驻提速 2~3 倍，内置真实采样器切换（`Euler a` / `DPM++ 2M Karras` 等）、`clip_skip` 以及**突破 77-token 截断的分块长提示词与 `(词:1.3)` 加权解析**。
 - **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，零公网隧道风控，支持导入标准 `workflow_api.json` 执行复杂工作流。
 
-### 2. 全场景模型生态（Free T4 15.00 GiB 精确核算）
-严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`），内置 4 套傻瓜式最优场景预设与自由自定义权重源（HuggingFace / Civitai / Google Drive）：
+### 2. 全场景模型生态（Free T4 15.00 GiB 显存 / 12.67 GiB 内存精确核算）
+严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`），内置 7 套傻瓜式最优场景预设与自由自定义权重源（HuggingFace / Civitai），并按底座自动展示中英文语言提示：
 
-| 预设场景 | 推荐模型 | 适用场景 | 推荐步数 |
-| :--- | :--- | :--- | :--- |
-| **极速通用 / 中英海报** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 日常通用出图、中英文文字排版海报 | 8 步 |
-| **写实摄影 / 人像写真** | `FLUX.2 Klein 4B / 9B (GGUF)` + LoRA | 真实感摄影、光影人像、商业视觉 | 4–20 步 |
-| **指令修图 / 图生图** | `Qwen-Image-Edit (GGUF)` | 自然语言指令改图、局部重绘（HTML5 画笔/橡皮擦蒙版） | 8–20 步 |
-| **二次元 / 自由创作** | `Illustrious XL` / `NoobAI XL` / `Pony V6 XL` + 多 LoRA | 动漫插画、角色创作（直拉 HF/Civitai 权重，不附加 Safety Checker） | 20–28 步 |
+| 预设场景 | 推荐模型 | 语言能力 | 适用场景 | 推荐步数 |
+| :--- | :--- | :--- | :--- | :--- |
+| **中文长句全能 / 高自由度无审查 ★** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（8.24 GiB） | 原生 4K 中英文 | 中英文超长自然语言直懂、写实与动漫通吃、高自由度无审查 | 20 步 |
+| **MOSS 全能文生图 + 中文一句话改图** | `MOSS-Image SFT` + `Qwen3.5 视觉投影` + `HQ Edit LoRA`（9.56 GiB） | 原生 4K 中英文 | 同模型兼得中文长句文生图与发图一句话指令改图 | 20 步 |
+| **极速通用 / 中英海报** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 原生中英文 | 8 步极速通用出图、中英文文字排版海报 | 8 步 |
+| **写实摄影 / 人像写真** | `FLUX.2 Klein 4B / 9B (GGUF)` + LoRA | 原生中英文 | 真实感摄影、光影人像、商业视觉 | 4–20 步 |
+| **指令修图 / 图生图** | `Qwen-Image-Edit (GGUF)` | 原生中英文 | 自然语言指令改图、局部重绘（HTML5 画笔/橡皮擦蒙版） | 8–20 步 |
+| **真人写实 Cosplay / 成人写真（免编译）** | `CyberRealistic XL Play v10.0 (FP16)` | 英文标签（不限长度） | 真人肤质、Cosplay 摄影、高自由度 NSFW 写真（免编译秒启） | 28 步 |
+| **二次元 / 成人向自由创作** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)` | 英文 / Danbooru 标签 | 精品二次元插画、高自由度 NSFW 角色创作（免编译可用） | 24 步 |
 
 ### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家
 - **严格单活跃 GPU 节点**：多账号池仅用于抢占 **1 张**在线 GPU 卡——支持顺序容灾或 2×2 交错 `1.5s` 并发竞速；一旦抢到首张卡立即唤醒释放信号，对冗余抢到的实例原子调用 `stop_runtime` 归还额度。
@@ -67,7 +70,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.1.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.4.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。
