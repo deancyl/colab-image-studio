@@ -68,6 +68,8 @@ class GenerateBody(BaseModel):
     mask_image_b64: Optional[str] = None
     loras: List[LoraItemIn] = Field(default_factory=list)
     mode: str = Field(default="txt2img")
+    parent_id: str = Field(default="")
+    is_nsfw: Optional[bool] = None
     comfy_workflow: Optional[Dict[str, Any]] = None
 
 
@@ -302,6 +304,7 @@ def build_studio_router(
             "force_rebuild_engine",
             "prebuilt_release_url_template",
             "enable_dit_cache",
+            "offload_policy",
             "active_scenario",
             "acquire_strategy",
             "queue_retry_on_no_gpu",
@@ -359,6 +362,8 @@ def build_studio_router(
                 single_frame=bool(body.get("single_frame", True)),
                 preserve_human_face=bool(body.get("preserve_human_face", True)),
                 explicit_limb_pose=bool(body.get("explicit_limb_pose", True)),
+                safety_mode=str(body.get("safety_mode") or "uncensored"),
+                text_free_poster=bool(body.get("text_free_poster", False)),
                 current_negative=str(body.get("negative_prompt") or ""),
                 llm_cfg=llm_cfg,
             )
@@ -405,6 +410,7 @@ def build_studio_router(
                 "force_rebuild_engine",
                 "prebuilt_release_url_template",
                 "enable_dit_cache",
+                "offload_policy",
                 "scenario_id",
                 "acquire_strategy",
                 "drive_cache_enabled",
@@ -463,7 +469,14 @@ def build_studio_router(
 
         def _on_img(item: Any, _idx: int, _total: int) -> None:
             meta = dict(item.metadata)
-            meta.update({"seed": item.seed, "width": item.width, "height": item.height, "elapsed_sec": item.elapsed_sec})
+            meta.update({
+                "seed": item.seed,
+                "width": item.width,
+                "height": item.height,
+                "elapsed_sec": item.elapsed_sec,
+                "parent_id": body.parent_id or "",
+                "is_nsfw": bool(body.is_nsfw) if body.is_nsfw is not None else bool(get_scenario(str(meta.get("scenario_id") or "")).get("uncensored", False)),
+            })
             saved_records.append(gallery.save_image(item.png_bytes, meta))
 
         try:
@@ -473,8 +486,11 @@ def build_studio_router(
         return {"ok": True, "items": saved_records}
 
     @router.get("/api/gallery")
-    def api_gallery(limit: int = 80) -> Dict[str, Any]:
-        return {"ok": True, "items": gallery.list_items(limit=limit)}
+    def api_gallery(limit: int = 80, hide_nsfw: bool = False) -> Dict[str, Any]:
+        items = gallery.list_items(limit=limit)
+        if hide_nsfw:
+            items = [it for it in items if not bool(it.get("is_nsfw", False))]
+        return {"ok": True, "items": items}
 
     @router.get("/api/gallery/file/{rel_path:path}")
     def api_gallery_file(rel_path: str) -> FileResponse:
@@ -484,7 +500,8 @@ def build_studio_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not p.is_file():
             raise HTTPException(status_code=404, detail="图片不存在")
-        return FileResponse(p, media_type="image/png")
+        mtype = "image/webp" if p.suffix.lower() == ".webp" else "image/png"
+        return FileResponse(p, media_type=mtype)
 
     @router.delete("/api/gallery/{item_id}")
     def api_gallery_delete(item_id: str) -> Dict[str, Any]:

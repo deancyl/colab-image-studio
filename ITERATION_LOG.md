@@ -1,5 +1,16 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.7 (2026-12-20)
+
+- **合并发布 v1.1.6 P0/P1 性能优化与 46 图真机 T4 实测修复**：
+  - 新增 `src/core/remote_drive_helper.py`（10 GiB 上限、512 MiB 配额守卫、异步后台 `drive_uploader.py`）；默认推荐免 Key `moss-image-sft-turbo`；引入 `offload_policy` (`auto`/`gpu`/`cpu_offload`)。
+  - 修复 `sd-server` `<sd_cpp_extra_args>.sample_params.sample_steps` 字段名（真 8 步从 `56.0s` 降至 `21.0–23.0s`，海报 `秋日特调` 4.0→9.5）；补 `HB_WAIT` 心跳与 `actual_steps`/`easycache_skipped` 日志遥测及失配告警。
+  - `engine_sdcpp.py` 公开 HF 大权重优先 `hf_transfer` 多线程并发拉取（6 资产冷启 `222–240s → 128s`），失败回退 Drive REST；`moss-image-edit` 默认关 `easycache`；`diffusers` VAE tiling 阈值下调至 `>=1024px` + `256×256` 预热。
+  - `runtime_manager.py` 修复 `WinError 145`（`ignore_cleanup_errors=True`）、`SessionNotFoundError` 自动重置防假绿灯、`shutdown()` 参数兼容 + `list_runtimes()` 归零二次兜底、以及 `composite_masked_inpaint_png()` 蒙版外原图像素级无损回贴（MAD=0.00）。
+  - `prompt_optimizer.py` 落地 5 条实证规则（`safety_mode`、去磨皮、防乱码/形近字预警/无字底图、精密结构与多人动态拆解、SDXL 道具加权与色彩解耦）。
+  - 前端新增 `src/static/poster_overlay.js`（离线 Canvas/SVG 叠字海报）、`#beforeAfterDialog` 对比滑块、`#buildStaleBanner` 陈旧构建横幅、画廊 WebP 缩略预览 + 谱系 + `隐藏 NSFW` 开关、Turbo `lock_steps_hint` 提示、释放前 `drive_sync` 提醒。
+  - **测试**：全量单测增至 **48/48 PASS**。
+
 ## v1.1.5 (2026-12-20)
 
 - **接入 8 步极速无审查中文模型 `PornMaster Moss MIX Turbo V3`**：

@@ -26,9 +26,9 @@ STYLE_PRESETS: Dict[str, Dict[str, str]] = {
     "photo_real": {
         "label": "真人写真摄影",
         "zh_prefix": "电影级真人写实人像摄影，全画幅单反 85mm 镜头实拍质感",
-        "zh_lighting": "真实柔和的自然肤质纹理、微细汗珠与立体高光，电影胶片氛围光影，景深自然虚化，真实人体解剖比例。",
-        "en_anime": "photorealistic, raw photo, realistic skin texture, cinematic lighting, 8k uhd",
-        "en_photo": "raw photo, photorealistic, 8k uhd, dslr, 85mm f/1.8, realistic skin texture, soft cinematic lighting, sharp focus",
+        "zh_lighting": "自然皮肤毛孔与真实微瑕，克制胶片颗粒感与柔和自然光影，景深自然虚化，真实人体解剖比例。",
+        "en_anime": "photorealistic, raw photo, natural skin pores, subtle film grain, candid unretouched photo",
+        "en_photo": "candid unretouched photo, raw photo, photorealistic, dslr, 85mm f/1.8, natural skin pores, subtle film grain, soft natural lighting, sharp focus",
     },
     "render_3d": {
         "label": "3D 虚幻引擎渲染",
@@ -139,6 +139,43 @@ _HELMET_EXPLICIT_RE = re.compile(r"(戴头盔|金属头套|蒙面|全遮面|面�
 _LIMB_EXPLICIT_RE = re.compile(r"(双手|左手|右手|手臂|五指|双腿|双脚|脚踝|跪在|躺着|站立|hands|legs|feet)", re.IGNORECASE)
 _RESTRAINED_RE = re.compile(r"(凌辱|缠绕|触手|压制|捆绑|怪兽|restrained|tentacle|pinned)", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_POSTER_RE = re.compile(r"(海报|宣传单|封面|排版|poster|typography|写着)", re.IGNORECASE)
+_VAGUE_COUNT_RE = re.compile(r"(几艘|几只|几个|几位|数名|若干|several|a few)", re.IGNORECASE)
+_PRECISION_ITEM_RE = re.compile(r"(腕表|手表|机械表|潜水表|耳机|watch|headphones)", re.IGNORECASE)
+_DYNAMIC_MULTI_RE = re.compile(r"(扣篮|碰杯|多人|三人|两位|三位|打斗|奔跑|篮球|dunk|clink|friends)", re.IGNORECASE)
+_SDXL_AMBIENT_COLOR_RE = re.compile(r"\b(neon|cyan|orange|magenta|purple|red light|blue light)\b", re.IGNORECASE)
+_SDXL_CLOTHING_RE = re.compile(r"\b(coat|jacket|dress|shirt|hoodie|suit|sweater|apron)\b", re.IGNORECASE)
+_SDXL_PROP_PATTERNS = (
+    (re.compile(r"(vintage film camera around neck|film camera|vintage camera|camera)", re.IGNORECASE), "vintage film camera around neck"),
+    (re.compile(r"(rimless glasses|glasses)", re.IGNORECASE), "glasses"),
+    (re.compile(r"(katana|sword)", re.IGNORECASE), "sword"),
+)
+_CONFUSABLE_CJK_PAIRS = (
+    ("已", "己", "已/己"),
+    ("未", "末", "未/末"),
+    ("入", "人", "入/人"),
+    ("日", "曰", "日/曰"),
+    ("土", "士", "土/士"),
+    ("干", "千", "干/千"),
+)
+
+
+def _detect_prompt_warnings(raw: str, scenario: Dict[str, Any], *, is_poster: bool, text_free_poster: bool) -> List[str]:
+    warns: List[str] = []
+    if is_poster and not text_free_poster:
+        quoted = "".join(re.findall(r"[“\"「]([^”\"」]+)[”\"」]", raw))
+        target = quoted or raw
+        hit_pairs = [label for a, b, label in _CONFUSABLE_CJK_PAIRS if a in target or b in target]
+        if hit_pairs:
+            warns.append(
+                f"检测到易错中文形近字（{'、'.join(dict.fromkeys(hit_pairs))}），模型直出文字易写错，建议启用「无字底图 + 本地叠字海报」。"
+            )
+    if _VAGUE_COUNT_RE.search(raw):
+        warns.append("提示词含模糊量词（如“几艘/几位”），建议改为明确数字与位置以防漏数或多画。")
+    sc_id = str(scenario.get("id") or "").lower()
+    if _DYNAMIC_MULTI_RE.search(raw) and "turbo" in sc_id:
+        warns.append("检测到高速动作或多人互动，Turbo 8 步易出现多肢体/道具计数失控，建议拆明每人手部归属或改用 MOSS-Image SFT（20步）。")
+    return warns
 
 _REFUSAL_MARKERS = (
     "i cannot fulfill",
@@ -200,6 +237,8 @@ def optimize_offline(
     single_frame: bool = True,
     preserve_human_face: bool = True,
     explicit_limb_pose: bool = True,
+    safety_mode: str = "uncensored",
+    text_free_poster: bool = False,
     current_negative: str = "",
 ) -> Dict[str, Any]:
     """Zero-dependency, zero-latency uncensored prompt optimizer tailored to the active model family."""
@@ -213,6 +252,9 @@ def optimize_offline(
     st_meta = STYLE_PRESETS.get(eff_style, STYLE_PRESETS["anime_cg"])
     shot_meta = SHOT_PRESETS.get(str(shot or "auto").strip().lower(), SHOT_PRESETS["auto"])
     notes: List[str] = []
+    eff_safety = "sfw" if str(safety_mode or "uncensored").strip().lower() == "sfw" else "uncensored"
+    is_poster = bool(_POSTER_RE.search(raw)) or bool(text_free_poster)
+    warnings = _detect_prompt_warnings(raw, scenario, is_poster=is_poster, text_free_poster=bool(text_free_poster))
 
     if mode == "edit":
         if prompt_lang == "bilingual_llm":
@@ -225,6 +267,7 @@ def optimize_offline(
                 "engine": "offline",
                 "prompt": optimized,
                 "negative_prompt": "",
+                "warnings": warnings,
                 "notes": "已按指令改图模式优化：锁死原图人物五官与背景一致性，并清空负向词。",
             }
 
@@ -236,12 +279,18 @@ def optimize_offline(
             else:
                 parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无对话框与文字")
             notes.append("强制单幅防分镜")
+        if text_free_poster:
+            parts.append("海报背景底图，画面中无任何文字、无英文字母、无水印与标识，顶部和底部预留干净留白区域便于后期叠字")
+            notes.append("无字海报底图模式")
         if st_meta["zh_prefix"]:
             parts.append(st_meta["zh_prefix"])
             notes.append(f"画风: {st_meta['label']}")
         if shot_meta["zh"]:
             parts.append(shot_meta["zh"])
             notes.append(f"景别: {shot_meta['label']}")
+        if eff_safety == "sfw":
+            parts.append("构图平视自然，服饰完整得体，无擦边低机位视角")
+            notes.append("安全构图约束")
 
         if preserve_human_face and _HERO_SUIT_RE.search(raw) and not _HELMET_EXPLICIT_RE.search(raw):
             parts.append(
@@ -251,6 +300,16 @@ def optimize_offline(
             notes.append("保留美少女人类面容防铁头套")
 
         parts.append(f"核心画面：{raw.rstrip('。.')}")
+
+        if _PRECISION_ITEM_RE.search(raw):
+            parts.append("精密工业结构准确：对称转轴与表壳比例规整，如为腕表须呈现清晰刻度外圈与完整时针分针秒针指针结构")
+            notes.append("补全精密工业结构约束")
+        if not is_poster:
+            parts.append("避免出现无意义铭牌、徽章文字或伪篆印章")
+            notes.append("防微缩乱码")
+        elif not text_free_poster:
+            parts.append("仅渲染引号内指定的精确文字，严禁生成多余副标题或装饰性乱码小字")
+            notes.append("海报精确文字锁")
 
         if explicit_limb_pose and not _LIMB_EXPLICIT_RE.search(raw):
             if _RESTRAINED_RE.search(raw):
@@ -270,6 +329,7 @@ def optimize_offline(
             "engine": "offline",
             "prompt": optimized,
             "negative_prompt": "",
+            "warnings": warnings,
             "notes": "离线中文长句扩写完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
         }
 
@@ -288,6 +348,18 @@ def optimize_offline(
     if single_frame:
         tags.append("single illustration, no comic panels")
         notes.append("单幅防分镜")
+    if eff_safety == "sfw":
+        tags.append("modest outfit, eye-level natural framing")
+        notes.append("安全构图约束")
+    if text_free_poster:
+        tags.append("no text, clean negative space at top and bottom for typography")
+        notes.append("无字海报底图模式")
+
+    # Rule 5: SDXL prop emphasis before color-heavy scene tokens
+    for pat, label in _SDXL_PROP_PATTERNS:
+        if pat.search(raw):
+            tags.append(f"({label}:1.2)")
+            notes.append(f"道具加权: {label}")
 
     mapped_tags, leftover = _strip_existing_cn_to_en(raw)
     if preserve_human_face and _HERO_SUIT_RE.search(raw) and not _HELMET_EXPLICIT_RE.search(raw):
@@ -298,6 +370,15 @@ def optimize_offline(
         notes.append(f"命中 {len(mapped_tags)} 组中英标签")
     elif not _CJK_RE.search(raw):
         tags.append(raw)
+
+    if _SDXL_AMBIENT_COLOR_RE.search(raw) and _SDXL_CLOTHING_RE.search(raw):
+        tags.append("rim-lit by ambient colored lights, distinct clothing color separation")
+        notes.append("光影与服装色彩解耦")
+    if _PRECISION_ITEM_RE.search(raw):
+        tags.append("symmetrical hinges, minute bezel, three distinct watch hands")
+        notes.append("补全精密工业结构")
+    if not is_poster:
+        tags.append("no meaningless small text, no garbled badges")
 
     if shot_meta["en"]:
         tags.append(shot_meta["en"])
@@ -323,6 +404,7 @@ def optimize_offline(
         "engine": "offline",
         "prompt": ", ".join(final_tokens),
         "negative_prompt": neg if not current_negative.strip() else current_negative.strip(),
+        "warnings": warnings,
         "notes": f"已按 SDXL 英文加权标签扩写（{' / '.join(notes)}）{warn_unmapped}",
     }
 
@@ -493,15 +575,19 @@ def optimize_prompt(
     single_frame: bool = True,
     preserve_human_face: bool = True,
     explicit_limb_pose: bool = True,
+    safety_mode: str = "uncensored",
+    text_free_poster: bool = False,
     current_negative: str = "",
     llm_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Unified optimizer entrypoint: try Track B (OpenAI-compatible LLM) if enabled, gracefully fall back to Track A."""
     cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
     use_llm = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
+    is_poster = bool(_POSTER_RE.search(str(prompt or ""))) or bool(text_free_poster)
+    warnings = _detect_prompt_warnings(str(prompt or ""), scenario, is_poster=is_poster, text_free_poster=bool(text_free_poster))
     if use_llm:
         try:
-            return optimize_with_llm(
+            llm_res = optimize_with_llm(
                 prompt,
                 scenario=scenario,
                 llm_cfg=cfg,
@@ -512,6 +598,8 @@ def optimize_prompt(
                 preserve_human_face=preserve_human_face,
                 explicit_limb_pose=explicit_limb_pose,
             )
+            llm_res.setdefault("warnings", warnings)
+            return llm_res
         except Exception as exc:
             res = optimize_offline(
                 prompt,
@@ -522,6 +610,8 @@ def optimize_prompt(
                 single_frame=single_frame,
                 preserve_human_face=preserve_human_face,
                 explicit_limb_pose=explicit_limb_pose,
+                safety_mode=safety_mode,
+                text_free_poster=text_free_poster,
                 current_negative=current_negative,
             )
             res["engine"] = "offline_fallback"
@@ -538,6 +628,8 @@ def optimize_prompt(
         single_frame=single_frame,
         preserve_human_face=preserve_human_face,
         explicit_limb_pose=explicit_limb_pose,
+        safety_mode=safety_mode,
+        text_free_poster=text_free_poster,
         current_negative=current_negative,
     )
 

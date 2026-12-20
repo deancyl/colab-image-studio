@@ -45,6 +45,7 @@ class GalleryStore:
 
         # Embed metadata safely using BytesIO so no file handle leaks on Windows
         final_bytes = png_bytes
+        preview_bytes: Optional[bytes] = None
         width = int(metadata.get("width") or 0)
         height = int(metadata.get("height") or 0)
         try:
@@ -57,15 +58,29 @@ class GalleryStore:
                 buf = io.BytesIO()
                 img.save(buf, format="PNG", pnginfo=pnginfo)
                 final_bytes = buf.getvalue()
+                # Also write lightweight WebP preview for snappy gallery browsing
+                wbuf = io.BytesIO()
+                rgb = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img
+                rgb.save(wbuf, format="WEBP", quality=86, method=4)
+                preview_bytes = wbuf.getvalue()
         except Exception:
             pass
 
         atomic_write_bytes(dst, final_bytes)
+        preview_rel = ""
+        if preview_bytes:
+            preview_rel = f"{day_dir}/{item_id}_preview.webp"
+            try:
+                atomic_write_bytes(safe_resolve_under(self.outputs_dir, preview_rel), preview_bytes)
+            except Exception:
+                preview_rel = ""
         record = {
             "id": item_id,
             "rel_path": rel_path,
             "abs_path": str(dst),
             "url": f"/api/gallery/file/{rel_path}",
+            "preview_url": f"/api/gallery/file/{preview_rel}" if preview_rel else f"/api/gallery/file/{rel_path}",
+            "preview_rel_path": preview_rel,
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "width": width,
             "height": height,
@@ -75,8 +90,13 @@ class GalleryStore:
             "prompt": str(metadata.get("prompt") or ""),
             "negative_prompt": str(metadata.get("negative_prompt") or ""),
             "steps": metadata.get("steps", 12),
+            "actual_steps": metadata.get("actual_steps"),
+            "easycache_skipped": metadata.get("easycache_skipped"),
             "cfg_scale": metadata.get("cfg_scale", 1.0),
             "sampler": str(metadata.get("sampler") or "euler"),
+            "mode": str(metadata.get("mode") or "txt2img"),
+            "parent_id": str(metadata.get("parent_id") or ""),
+            "is_nsfw": bool(metadata.get("is_nsfw", False)),
             "scenario_id": str(metadata.get("scenario_id") or ""),
             "engine": str(metadata.get("engine") or "sd-cpp"),
             "gpu": str(metadata.get("gpu") or ""),
@@ -112,6 +132,11 @@ class GalleryStore:
             p = safe_resolve_under(self.outputs_dir, str(removed.get("rel_path") or ""))
             if p.is_file():
                 p.unlink()
+            prev_rel = str(removed.get("preview_rel_path") or "")
+            if prev_rel:
+                pp = safe_resolve_under(self.outputs_dir, prev_rel)
+                if pp.is_file():
+                    pp.unlink()
         except Exception:
             pass
         return True

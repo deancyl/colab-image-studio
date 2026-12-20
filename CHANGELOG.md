@@ -4,6 +4,40 @@
 
 ---
 
+## v1.1.7 (2026-12-20)
+
+> 本版合并并正式发布了 `v1.1.6` 全套 P0/P1 性能优化与 **46 张真机 T4 文生图 + 4 组改图 + Phase 0 A/B 排查** 实证修复。
+
+### 1. 真 8 步 Turbo 推理提速 2.54 倍 + 海报文字暴涨（`sample_steps` 关键修复）
+- **大白话**：
+  - 真机排查远端日志发现：以前虽然请求 8 步，但 `sd-server` 静默忽略了旧字段名 `steps`，把所有 Turbo 图像全跑成了 **20 步**（56 秒/张）！
+  - 修复为上游标准字段 **`sample_steps`** 后，免费 T4 实测热态推理降至 **`21.0–23.0 秒/张`（快 2.54 倍）**；极简中文海报 `秋日特调` 也从 20 步三行全乱码（4.0/10）逆转至 **`9.5/10` 三行 100% 精准**！
+  - 界面同步新增 `actual_steps`（服务端实跑步数）与 `easycache_skipped` 实时自检，若再次出现参数失配立即黄字告警。
+- **技术细节**：
+  - `src/core/engine_sdcpp.py`：`<sd_cpp_extra_args>.sample_params.sample_steps` 替代 `steps`；出图脚本新增 15s `HB_WAIT` 心跳防超时线程，并零额外 RPC 解析 `sd_server.log` 回传 `actual_steps` / `easycache_skipped`。
+  - `src/core/model_catalog.py`：新增默认免 Key 首选 **`moss-image-sft-turbo`**（`molbal/MOSS-Image-GGUF` `3.353 GiB`），校准 `moss-image-sft-turbo`（`实测 ~21–23s/张 · 常驻 8.0 GiB`）与 `cyberrealistic-xl-nsfw`（`实测 ~26–28s/张 · 峰值 12.35 GiB`）。
+
+### 2. 无字底图 + 本地高清叠字海报（0 错字 · 可导出 SVG）& 改图对比工作流
+- **大白话**：
+  - 针对 AI 直出容易写错形近字（如 `未来已来` 错成 `未来己来`）的问题，上线纯本地离线 **「🅰 叠字海报」** 工具：配合优化器的「无字海报底图」模式，一键在任意底图上叠加高清中文/英文标题并导出无损 PNG 或**可编辑 SVG**。
+  - 上线 **「◫ 对比原图」Before/After 拖动滑块**、**画廊 WebP 缩略预览 + 谱系标签 + 「隐藏 NSFW」隐私开关**，以及 **局部重绘蒙版外原图像素级无损回贴（MAD = 0.00）**。
+- **技术细节**：
+  - `src/static/poster_overlay.js`（新增）、`src/static/index.html`、`src/static/app.js`、`src/static/styles.css`：离线 Canvas/SVG 合成、`#buildStaleBanner` 陈旧构建横幅、`#beforeAfterDialog` 对比滑块、释放前 `drive_sync` 同步提醒、Turbo `lock_steps_hint` 提示。
+  - `src/core/gallery_store.py` & `src/routers/studio_router.py`：落盘同步生成 `_preview.webp`，支持 `hide_nsfw=true`、记录 `actual_steps` / `easycache_skipped` / `parent_id` / `is_nsfw`。
+  - `src/core/runtime_manager.py`：新增 `composite_masked_inpaint_png()` 在 `inpaint` 模式本地像素级回贴未遮罩区域；`TemporaryDirectory(ignore_cleanup_errors=True)` 根治 Windows `[WinError 145]` 丢图。
+
+### 3. 提示词优化器 5 条实证规则 + 冷启/显存/防假在线全面加固
+- **大白话**：
+  - 提示词优化器新增 **「无审查直通 / 安全构图（SFW）」切换**、**去 AI 磨皮默认词**、**非海报场景防徽章/印章乱码 + 形近字（`已/己`）预警 + 无字海报底图**、**精密结构（腕表/耳机）/ 多人动态提示**、**SDXL 道具加权防漏与霓虹光影防串色**。
+  - 公开 HuggingFace 大权重改为优先使用 Rust 多线程 **`hf_transfer`**（实测 6 资产冷启从 222–240s 压至 **`128.0s`**，失败自动回退 Google Drive REST 缓存）；Drive 单文件上传上限提至 **10 GiB** 并后台异步上传不阻塞启动；`diffusers` 引擎 `>=1024px` 自动开 VAE tiling 并加 `256×256` 预热。
+  - **彻底告别假绿灯与退出漏停**：轮询或出图遇 `SessionNotFoundError` 自动重置为待机；`shutdown()` 兼容旧参数并在退出前二次调用 `list_runtimes()` 归零兜底回收。
+- **技术细节**：
+  - `src/core/remote_drive_helper.py`（新增）、`src/core/prompt_optimizer.py`、`src/core/engine_comfy_diffusers.py`、`src/core/engine_sdcpp.py`、`src/core/runtime_manager.py`、`src/core/model_catalog.py`。
+  - **Phase 0 改图排查实证结论**：`moss-image-edit` 已默认关闭 `easycache`；量化对比确认 `EasyCache` 与 `armV5-moss-edit-lora` 均非晶格噪点主因（去 LoRA 仅降 10–14% 高频梯度，主因在于共享重绘管线与未硬回贴），本版已通过本地像素级硬回贴锁定蒙版外 `MAD=0.00`。
+  - **验证**：全量自动化测试增至 **48/48 PASS**。
+
+---
+
 ## v1.1.5 (2026-12-20)
 
 ### 1. 新增 8 步极速无审查中文场景 `PornMaster Moss MIX Turbo V3`（提速约 5 倍）

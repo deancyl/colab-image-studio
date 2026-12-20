@@ -25,6 +25,7 @@ try:
         SINGLE_SHAPE_GPUS,
         get_scenario,
         mib_to_gib,
+        resolve_auto_offload,
         validate_custom_model_source,
     )
     from .storage_utils import append_bounded_log, atomic_write_json, safe_read_json
@@ -38,6 +39,7 @@ except (ImportError, ValueError):
         SINGLE_SHAPE_GPUS,
         get_scenario,
         mib_to_gib,
+        resolve_auto_offload,
         validate_custom_model_source,
     )
     from core.storage_utils import append_bounded_log, atomic_write_json, safe_read_json  # type: ignore
@@ -89,6 +91,37 @@ _PRO_REJECT_CLEAN_TOKENS = (
 def is_412_conflict_error(err_text: str) -> bool:
     low = str(err_text or "").lower()
     return "412" in low or "too many assignments" in low or "already has an active" in low
+
+
+def is_session_gone_error(err_text: str) -> bool:
+    """Detect when a remote Colab runtime/session was reclaimed, stopped externally, or pruned."""
+    low = str(err_text or "").lower()
+    return (
+        "sessionnotfounderror" in low
+        or "no matching active session" in low
+        or ("session '" in low and "not found" in low)
+    )
+
+
+def composite_masked_inpaint_png(orig_b64: str, mask_b64: str, gen_png_bytes: bytes) -> bytes:
+    """Pixel-exact alpha-blend composite so outside-mask UI/text stays 100% lossless (MAD = 0.00)."""
+    import base64
+    import io
+    from PIL import Image
+
+    raw_orig = base64.b64decode(orig_b64)
+    raw_mask = base64.b64decode(mask_b64)
+    with Image.open(io.BytesIO(gen_png_bytes)) as gen_im, \
+         Image.open(io.BytesIO(raw_orig)) as orig_im, \
+         Image.open(io.BytesIO(raw_mask)) as mask_im:
+        gen_rgb = gen_im.convert("RGB")
+        target_size = gen_rgb.size
+        orig_rgb = orig_im.convert("RGB").resize(target_size, Image.Resampling.LANCZOS) if orig_im.size != target_size else orig_im.convert("RGB")
+        mask_l = mask_im.convert("L").resize(target_size, Image.Resampling.BILINEAR) if mask_im.size != target_size else mask_im.convert("L")
+        comp = Image.composite(gen_rgb, orig_rgb, mask_l)
+        out = io.BytesIO()
+        comp.save(out, format="PNG")
+        return out.getvalue()
 
 
 def is_pro_rejection_cleanable(err_text: str) -> bool:
@@ -420,6 +453,13 @@ class RuntimeManager:
         enable_dit_cache = bool(payload.get("enable_dit_cache", self.cfg.get("enable_dit_cache", True)))
         cache_mode = str(scenario.get("cache_mode") or "").strip() if enable_dit_cache else ""
         cache_option = str(scenario.get("cache_option") or "").strip() if cache_mode else ""
+        offload_policy = str(payload.get("offload_policy") or self.cfg.get("offload_policy") or "auto").strip().lower()
+        if offload_policy not in {"auto", "gpu", "cpu_offload"}:
+            offload_policy = "auto"
+        if "offload_to_cpu" in payload and payload.get("offload_to_cpu") is not None:
+            resolved_offload = bool(payload.get("offload_to_cpu"))
+        else:
+            resolved_offload = resolve_auto_offload(scenario, gpu, offload_policy)
 
         return {
             "mode": mode,
@@ -434,7 +474,8 @@ class RuntimeManager:
             "scenario": scenario,
             "model_spec": model_spec,
             "diffusion_fa": bool(payload.get("diffusion_fa", scenario.get("diffusion_fa", True))),
-            "offload_to_cpu": bool(payload.get("offload_to_cpu", scenario.get("offload_to_cpu", False))),
+            "offload_policy": offload_policy,
+            "offload_to_cpu": resolved_offload,
             "scheduler": str(payload.get("scheduler") or scenario.get("default_scheduler") or "").strip(),
             "flow_shift": payload.get("flow_shift", scenario.get("default_flow_shift")),
             "enable_dit_cache": enable_dit_cache,
@@ -759,7 +800,7 @@ class RuntimeManager:
         """Mint short-lived Drive OAuth token + quota project and upload ephemeral .drive_auth.json."""
         if not plan.get("drive_cache_enabled") or not hasattr(self.adapter, "prepare_drive_cache"):
             return
-        if str(plan.get("engine") or "sd-cpp").strip().lower() != "sd-cpp":
+        if str(plan.get("engine") or "sd-cpp").strip().lower() not in {"sd-cpp", "diffusers"}:
             return
         target_acc = str(plan.get("drive_cache_account") or "auto").strip()
         try:
@@ -932,14 +973,26 @@ class RuntimeManager:
                 if gpu_raw.get("vram_total_mib"):
                     gpu_raw["vram_total_gib"] = mib_to_gib(gpu_raw["vram_total_mib"])
                     gpu_raw["vram_used_gib"] = mib_to_gib(gpu_raw.get("vram_used_mib") or 0)
+                drive_sync = parsed.get("drive_sync") if isinstance(parsed.get("drive_sync"), dict) else {}
                 with self._lock:
                     self._state["telemetry"] = {
                         "gpu": gpu_raw,
                         "ram": parsed.get("ram") if isinstance(parsed.get("ram"), dict) else {},
                         "disk": parsed.get("disk") if isinstance(parsed.get("disk"), dict) else {},
                     }
-        except Exception:
-            pass
+                    if drive_sync:
+                        self._state["drive_sync"] = drive_sync
+        except Exception as exc:
+            if is_session_gone_error(str(exc)):
+                self.append_log("检测到云端运行时已离线或被外部回收，状态已自动重置为待机。", str(exc), level="warn")
+                self._update_state(
+                    stage="idle",
+                    progress=0,
+                    ready=False,
+                    account="",
+                    message="云端运行时已离线或被外部回收，请重新点击「启动算力」",
+                    telemetry={"gpu": {}, "ram": {}, "disk": {}},
+                )
 
     def _monitor_loop(self) -> None:
         tick = 0
@@ -979,24 +1032,38 @@ class RuntimeManager:
                     remote_path = f"/content/colab_image_studio/out_{int(time.time())}_{idx}_{secrets.token_hex(3)}.png"
                     code = engine.build_generate_code(cur_req, self._active_plan, remote_path)
                     self.append_log(f"正在生成第 {idx + 1}/{count} 张 ({cur_req.width}×{cur_req.height}, {cur_req.steps}步)...")
-                    res = self._run_with_transient_retry(
-                        lambda: self.adapter.exec_code(
-                            code=code,
-                            account=st["account"],
-                            session_name=st["session_name"],
-                            timeout_sec=420.0,
-                            auto_create=False,
-                        ),
-                        max_retries=3,
-                        label=f"生图 #{idx + 1}",
-                    )
+                    try:
+                        res = self._run_with_transient_retry(
+                            lambda: self.adapter.exec_code(
+                                code=code,
+                                account=st["account"],
+                                session_name=st["session_name"],
+                                timeout_sec=420.0,
+                                auto_create=False,
+                            ),
+                            max_retries=3,
+                            label=f"生图 #{idx + 1}",
+                        )
+                    except Exception as exc:
+                        if is_session_gone_error(str(exc)):
+                            self.append_log("生图时发现云端运行时已离线或被外部回收，状态已自动重置为待机。", str(exc), level="warn")
+                            self._update_state(
+                                stage="idle",
+                                progress=0,
+                                ready=False,
+                                account="",
+                                message="云端运行时已离线或被外部回收，请重新点击「启动算力」",
+                                telemetry={"gpu": {}, "ram": {}, "disk": {}},
+                            )
+                            raise RuntimeError("云端运行时已离线或被外部回收（SessionNotFound），状态已自动重置为待机，请点击「启动算力」重新部署。") from exc
+                        raise
                     stdout = str(res.get("stdout") or "") if isinstance(res, dict) else ""
                     info = _extract_marked_json(stdout, "IMAGE_GEN_RESULT:")
                     if not info or not info.get("ok"):
                         err = (res.get("error") or res.get("stderr") or stdout[-400:]) if isinstance(res, dict) else "未知错误"
                         raise RuntimeError(f"远端出图失败: {err}")
 
-                    with tempfile.TemporaryDirectory() as tmpd:
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpd:
                         local_png = Path(tmpd) / "out.png"
                         self.adapter.download_file(
                             remote_path=remote_path,
@@ -1006,6 +1073,19 @@ class RuntimeManager:
                         )
                         png_bytes = local_png.read_bytes()
 
+                    if cur_req.mode == "inpaint" and cur_req.init_image_b64 and cur_req.mask_image_b64:
+                        with contextlib.suppress(Exception):
+                            png_bytes = composite_masked_inpaint_png(cur_req.init_image_b64, cur_req.mask_image_b64, png_bytes)
+
+                    actual_steps = info.get("actual_steps")
+                    ec_skipped = info.get("easycache_skipped")
+                    if isinstance(actual_steps, int) and cur_req.mode == "txt2img" and actual_steps != int(cur_req.steps):
+                        warn_msg = f"检测到服务端实际步数({actual_steps})与请求步数({cur_req.steps})不一致，请检查引擎参数映射！"
+                        self.append_log(warn_msg, level="warn")
+                        with self._lock:
+                            tel = dict(self._state.get("telemetry") or {})
+                            tel["last_warning"] = warn_msg
+                            self._state["telemetry"] = tel
                     item = GeneratedImage(
                         png_bytes=png_bytes,
                         seed=int(info.get("seed", cur_req.seed)),
@@ -1016,6 +1096,8 @@ class RuntimeManager:
                             "prompt": cur_req.prompt,
                             "negative_prompt": cur_req.negative_prompt,
                             "steps": cur_req.steps,
+                            "actual_steps": actual_steps,
+                            "easycache_skipped": ec_skipped,
                             "cfg_scale": cur_req.cfg_scale,
                             "sampler": cur_req.sampler,
                             "mode": cur_req.mode,
@@ -1034,13 +1116,16 @@ class RuntimeManager:
                 self._generating = False
         return results
 
-    def stop_active_runtime(self, *, release_colab: bool = True) -> Dict[str, Any]:
+    def stop_active_runtime(self, *, release_colab: bool = True, force: bool = False) -> Dict[str, Any]:
         with self._lock:
             self._deploy_cancel_event.set()
             self._deploy_gen += 1
             acc = str(self._state.get("account") or "")
             sess = str(self._state.get("session_name") or "")
             pending_pro = list(self._touched_pro_sessions)
+            ds = self._state.get("drive_sync") if isinstance(self._state.get("drive_sync"), dict) else {}
+        if release_colab and not force and str(ds.get("state") or "") == "syncing":
+            self.append_log(f"提醒：后台网盘缓存仍在同步（{ds.get('message') or ''}），本次释放将中断未完成备份。", level="warn")
         released_pairs: set[tuple[str, str]] = set()
         if release_colab and acc:
             self._safe_stop_runtime(acc, sess, reason="用户主动/空闲释放")
@@ -1068,14 +1153,25 @@ class RuntimeManager:
         )
         return self.get_public_status()
 
-    def shutdown(self, *, release_free: bool = True) -> None:
-        """Graceful shutdown: always release Pro sessions (anti-burn) and close worker pool; Free optional."""
+    def shutdown(self, *, release_free: bool = True, **extra_kwargs: Any) -> None:
+        """Graceful shutdown: always release Pro sessions (anti-burn), verify zero lingering runtimes, close worker pool."""
+        if extra_kwargs:
+            if "release_colab" in extra_kwargs and release_free:
+                release_free = bool(extra_kwargs["release_colab"])
+            self.append_log(f"shutdown() 收到非标准参数 {sorted(extra_kwargs.keys())}，已兼容忽略", level="warn")
         self._stop_event.set()
         self._deploy_cancel_event.set()
         st = self.get_public_status()
         should_release = bool(release_free) or (str(st.get("mode") or "").lower() == "pro")
         if should_release:
-            self.stop_active_runtime(release_colab=True)
+            self.stop_active_runtime(release_colab=True, force=True)
+            if hasattr(self.adapter, "list_runtimes"):
+                with contextlib.suppress(Exception):
+                    rt = self.adapter.list_runtimes()
+                    items = rt.get("runtimes") if isinstance(rt, dict) else []
+                    for r in (items or []):
+                        if isinstance(r, dict) and r.get("session_name") == st.get("session_name") and r.get("account"):
+                            self._safe_stop_runtime(str(r["account"]), str(r["session_name"]), reason="退出归零二次兜底回收")
         else:
             # Even when keeping Free warm runtime, sweep any touched Pro sessions
             with self._lock:

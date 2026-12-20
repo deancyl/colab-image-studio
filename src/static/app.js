@@ -262,6 +262,9 @@
         promptEl.placeholder = "直接写中文想法即可；短句建议点右上角「🪄 一键优化提示词」自动补全单幅构图、画风与手脚姿势...";
       }
     }
+    if (sc.lock_steps_hint) {
+      toast(`💡 ${sc.lock_steps_hint}`, "info", 4500);
+    }
     updateCivitaiGuideBanner();
   }
 
@@ -363,7 +366,11 @@
     try {
       const res = await api(`/api/vram-assess?estimated_gib=${encodeURIComponent(sc.estimated_vram_gib)}&gpu=${encodeURIComponent(gpu)}`);
       const a = res.assessment;
-      $("vramHint").textContent = `硬件预算核算：${gpu} 净可用 ${a.usable_gib} GiB · 当前模型预计 ${a.estimated_gib} GiB · ${a.label}`;
+      const policy = ($("offloadPolicySelect") && $("offloadPolicySelect").value) || "auto";
+      let modeText = a.offload_label || (a.recommended_offload ? "CPU 卸载（省显存）" : "全显存驻留（高速）");
+      if (policy === "gpu") modeText = "强制全显存驻留（高速）";
+      else if (policy === "cpu_offload") modeText = "强制 CPU 卸载（省显存）";
+      $("vramHint").textContent = `硬件预算核算：${gpu} 净可用 ${a.usable_gib} GiB · 当前模型预计 ${a.estimated_gib} GiB · ${a.label} · ${modeText}`;
     } catch (_e) {
       $("vramHint").textContent = `预计占用 ${sc.estimated_vram_gib} GiB`;
     }
@@ -386,6 +393,7 @@
   // ==================== 底图加载与一键流转 ====================
   async function loadInitImageFromDataUrl(dataUrl) {
     state.initImageDataUrl = dataUrl;
+    state.lastUploadDataUrl = dataUrl;
     state.initImageB64 = dataUrl.split(",")[1] || null;
     $("initImgPreview").src = dataUrl;
     $("dropPlaceholder").classList.add("hidden");
@@ -409,7 +417,8 @@
     });
   }
 
-  async function sendImageToTab(url, targetTab) {
+  async function sendImageToTab(url, targetTab, parentId = "") {
+    state.parentItemId = parentId || (state.currentStageItem && state.currentStageItem.url === url ? state.currentStageItem.id : "");
     await loadInitImageFromUrl(url);
     switchTab(targetTab);
   }
@@ -428,14 +437,28 @@
     $("btnSendImg2Img").disabled = false;
     $("btnSendInpaint").disabled = false;
     $("btnSendEdit").disabled = false;
+    if ($("btnPosterOverlay")) $("btnPosterOverlay").disabled = false;
     $("btnCopyMeta").disabled = false;
     const dl = $("btnDownloadImg");
     dl.href = item.url;
     dl.download = `${item.id}.png`;
     dl.classList.remove("hidden");
 
+    const actualTxt = item.actual_steps != null ? ` (实跑${item.actual_steps})` : "";
+    const ecTxt = item.easycache_skipped ? ` | EC跳过:${item.easycache_skipped}` : "";
+    const mismatchWarn = (item.actual_steps != null && item.mode === "txt2img" && Number(item.actual_steps) !== Number(item.steps))
+      ? ` ⚠️ 步数失配！` : "";
     $("stageMeta").textContent =
-      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps} | CFG: ${item.cfg_scale} | 提示词: ${item.prompt || "(空)"}`;
+      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps}${actualTxt}${ecTxt}${mismatchWarn} | CFG: ${item.cfg_scale} | 提示词: ${item.prompt || "(空)"}`;
+    const cmpBtn = $("btnCompareBeforeAfter");
+    if (cmpBtn) {
+      if (item.parent_id || (["img2img", "inpaint", "edit"].includes(item.mode) && state.lastUploadDataUrl)) {
+        if (state.lastUploadDataUrl) cmpBtn.classList.remove("hidden");
+        else cmpBtn.classList.add("hidden");
+      } else {
+        cmpBtn.classList.add("hidden");
+      }
+    }
 
     document.querySelectorAll("#batchStrip .batch-thumb").forEach((el) => {
       el.classList.toggle("active", el.dataset.id === item.id);
@@ -716,6 +739,16 @@
     } else {
       $("telIdle").textContent = "--";
     }
+
+    const ds = st.drive_sync;
+    const dsTxt = $("driveStatusText");
+    if (ds && ds.message && dsTxt && st.ready) {
+      if (ds.state === "syncing") {
+        dsTxt.textContent = `☁️ 引擎已可出图；${ds.message}（完成前暂缓释放 GPU，下次换号可秒开）`;
+      } else if (ds.state === "done" || ds.state === "skipped" || ds.state === "error") {
+        dsTxt.textContent = `☁️ ${ds.message}`;
+      }
+    }
   }
 
   // ==================== 防打断增量日志 ====================
@@ -778,7 +811,8 @@
       card.className = "gal-card";
 
       const img = document.createElement("img");
-      img.src = it.url;
+      img.src = it.preview_url || it.url;
+      img.loading = "lazy";
       img.alt = it.prompt || it.id;
       img.onclick = () => {
         $("lightboxImg").src = it.url;
@@ -794,7 +828,9 @@
 
       const sub = document.createElement("div");
       sub.className = "gal-sub";
-      sub.textContent = `${it.width}×${it.height} · ${it.elapsed_sec}s · Seed ${it.seed}`;
+      const lineage = it.parent_id ? " · 改图衍生" : "";
+      const stepTag = it.actual_steps != null ? ` · ${it.actual_steps}步` : "";
+      sub.textContent = `${it.width}×${it.height} · ${it.elapsed_sec}s · Seed ${it.seed}${stepTag}${lineage}`;
 
       const acts = document.createElement("div");
       acts.className = "gal-actions";
@@ -816,7 +852,7 @@
       const btnI2I = document.createElement("button");
       btnI2I.className = "btn xs ghost";
       btnI2I.textContent = "送图生图";
-      btnI2I.onclick = () => sendImageToTab(it.url, "img2img");
+      btnI2I.onclick = () => sendImageToTab(it.url, "img2img", it.id);
 
       const btnDel = document.createElement("button");
       btnDel.className = "btn xs ghost";
@@ -907,6 +943,7 @@
       warmup_mode: state.warmupMode || "release_first",
       force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
       enable_dit_cache: Boolean(!$("enableDitCacheCheck") || $("enableDitCacheCheck").checked),
+      offload_policy: ($("offloadPolicySelect") && $("offloadPolicySelect").value) || "auto",
       prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
       scenario_id: state.selectedScenarioId,
       accounts,
@@ -979,6 +1016,7 @@
         return;
       }
       body.init_image_b64 = state.initImageB64;
+      if (state.parentItemId) body.parent_id = state.parentItemId;
       if (mode === "inpaint" && state.maskPainter) {
         body.mask_image_b64 = state.maskPainter.exportMaskBase64();
       }
@@ -1146,6 +1184,8 @@
           single_frame: Boolean(!$("optSingleFrameCheck") || $("optSingleFrameCheck").checked),
           preserve_human_face: Boolean(!$("optHumanFaceCheck") || $("optHumanFaceCheck").checked),
           explicit_limb_pose: Boolean(!$("optLimbPoseCheck") || $("optLimbPoseCheck").checked),
+          safety_mode: ($("optSafetySelect") && $("optSafetySelect").value) || "uncensored",
+          text_free_poster: Boolean($("optTextFreePosterCheck") && $("optTextFreePosterCheck").checked),
         }),
       });
       state.lastPromptBeforeOptimize = { prompt: promptEl.value, negative: negEl ? negEl.value : "" };
@@ -1157,7 +1197,8 @@
       const noteBar = $("optNoteBar");
       if (noteBar) {
         const engineTag = res.engine === "llm" ? `🤖 LLM (${res.model || "外部"})` : (res.engine === "offline_fallback" ? "⚡ 离线兜底扩写" : "⚡ 离线结构化扩写");
-        noteBar.textContent = `${engineTag}：${res.notes || "优化完成"}`;
+        const warns = Array.isArray(res.warnings) && res.warnings.length ? `\n⚠️ ${res.warnings.join(" / ")}` : "";
+        noteBar.textContent = `${engineTag}：${res.notes || "优化完成"}${warns}`;
         noteBar.classList.remove("hidden");
       }
       toast(res.engine === "llm" ? "已通过无审查 LLM 深度润色提示词！" : "已按当前模型完成提示词扩写（不满意可点「↩ 还原原句」）。", "ok", 4000);
@@ -1191,6 +1232,10 @@
     syncSecretPlaceholders();
     if ($("forceRebuildCheck")) $("forceRebuildCheck").checked = Boolean(state.config.force_rebuild_engine);
     if ($("enableDitCacheCheck")) $("enableDitCacheCheck").checked = state.config.enable_dit_cache !== false;
+    if ($("offloadPolicySelect")) {
+      $("offloadPolicySelect").value = state.config.offload_policy || "auto";
+      $("offloadPolicySelect").onchange = () => refreshVramAssessment();
+    }
     if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = Boolean(state.config.prompt_llm_enabled);
     if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = state.config.prompt_llm_base_url || "";
     if ($("promptLlmModel")) $("promptLlmModel").value = state.config.prompt_llm_model || "";
@@ -1204,7 +1249,9 @@
 
     api("/api/health").then((h) => {
       if (h && h.build_stale) {
-        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式，否则新版预热模式不会生效。", "error", 15000);
+        const bn = $("buildStaleBanner");
+        if (bn) bn.classList.remove("hidden");
+        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式。", "error", 15000);
       }
     }).catch(() => {});
 
@@ -1497,10 +1544,46 @@
     $("btnAddLora").onclick = () => addLoraRow();
     $("btnRefreshAccounts").onclick = () => refreshAccounts(true);
     $("btnRefreshGallery").onclick = async () => {
-      const r = await api("/api/gallery");
+      const hideNsfw = Boolean($("hideNsfwGalleryCheck") && $("hideNsfwGalleryCheck").checked);
+      const r = await api(`/api/gallery${hideNsfw ? "?hide_nsfw=true" : ""}`);
       state.gallery = r.items || [];
       renderGallery();
     };
+    if ($("hideNsfwGalleryCheck")) {
+      $("hideNsfwGalleryCheck").onchange = () => $("btnRefreshGallery").click();
+    }
+    if ($("btnRestartFromStale")) {
+      $("btnRestartFromStale").onclick = () => $("btnShutdown").click();
+    }
+    if ($("btnPosterOverlay")) {
+      $("btnPosterOverlay").onclick = () => {
+        const imgEl = $("stageMainImg");
+        if (!imgEl || !imgEl.src || imgEl.classList.contains("hidden")) {
+          toast("请先生成或选中一张底图。", "warn");
+          return;
+        }
+        if (window.PosterOverlayStudio && typeof window.PosterOverlayStudio.open === "function") {
+          window.PosterOverlayStudio.open(imgEl.src);
+        }
+      };
+    }
+    if ($("btnCompareBeforeAfter")) {
+      $("btnCompareBeforeAfter").onclick = () => {
+        const afterSrc = $("stageMainImg") && $("stageMainImg").src;
+        const beforeSrc = state.lastUploadDataUrl;
+        const dlg = $("beforeAfterDialog");
+        if (!afterSrc || !beforeSrc || !dlg) return;
+        $("baBefore").src = beforeSrc;
+        $("baAfter").src = afterSrc;
+        $("baSlider").value = "50";
+        $("baAfter").style.clipPath = "inset(0 50% 0 0)";
+        $("baClose").onclick = () => dlg.close();
+        $("baSlider").oninput = (ev) => {
+          $("baAfter").style.clipPath = `inset(0 ${100 - Number(ev.target.value)}% 0 0)`;
+        };
+        dlg.showModal();
+      };
+    }
     $("rawLogCheck").onchange = rerenderAllLogs;
     $("btnCopyLogs").onclick = () => {
       const rawMode = $("rawLogCheck").checked;
@@ -1513,7 +1596,9 @@
       toast(`已复制 OpenAI 兼容生图 API 地址：${apiUrl}`, "ok");
     };
     $("btnReleaseGpu").onclick = async () => {
-      const ok = await confirmModal("释放云端 GPU", "确定要立即停止并释放当前云端 Colab 运行时吗？");
+      const ds = (state.lastStatus && state.lastStatus.drive_sync) || {};
+      const syncingWarn = ds.state === "syncing" ? `\n\n⚠️ 后台网盘缓存仍在同步（${ds.message || "上传中"}），立即释放将中断本次备份！` : "";
+      const ok = await confirmModal("释放云端 GPU", `确定要立即停止并释放当前云端 Colab 运行时吗？${syncingWarn}`);
       if (!ok) return;
       const res = await api("/api/runtime/stop?release_colab=true", { method: "POST" });
       renderTelemetry(res.status);
@@ -1533,6 +1618,7 @@
         warmup_mode: state.warmupMode || "release_first",
         force_rebuild_engine: Boolean($("forceRebuildCheck") && $("forceRebuildCheck").checked),
         enable_dit_cache: Boolean(!$("enableDitCacheCheck") || $("enableDitCacheCheck").checked),
+        offload_policy: ($("offloadPolicySelect") && $("offloadPolicySelect").value) || "auto",
         prebuilt_release_url_template: ($("prebuiltUrlInput") && $("prebuiltUrlInput").value.trim()) || "",
         active_scenario: state.selectedScenarioId,
         acquire_strategy: $("strategySelect").value,

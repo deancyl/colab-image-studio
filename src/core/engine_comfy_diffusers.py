@@ -8,8 +8,10 @@ from typing import Any, Dict
 
 try:
     from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code
+    from .remote_drive_helper import get_drive_rest_client_code
 except (ImportError, ValueError):
     from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code  # type: ignore
+    from core.remote_drive_helper import get_drive_rest_client_code  # type: ignore
 
 
 def validate_comfy_workflow_json(workflow: Any) -> Dict[str, Any]:
@@ -215,8 +217,16 @@ def load_pipe():
         pipe.safety_checker = None
     if hasattr(pipe, "enable_vae_slicing"):
         pipe.enable_vae_slicing()
-    if hasattr(pipe, "enable_vae_tiling"):
-        pipe.enable_vae_tiling()
+    # Dynamic VAE tiling: disabled below 1024px for crisp speed; enabled at >=1024px to cap T4 peak VRAM.
+    if hasattr(pipe, "disable_vae_tiling"):
+        pipe.disable_vae_tiling()
+    if torch.cuda.is_available():
+        try:
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        except Exception:
+            pass
     use_offload = bool(PIPE_META["offload_to_cpu"])
     if not use_offload and torch.cuda.is_available():
         try:
@@ -229,7 +239,18 @@ def load_pipe():
         pipe.enable_model_cpu_offload()
     else:
         pipe = pipe.to("cuda")
+    if hasattr(pipe, "unet") and pipe.unet is not None:
+        try:
+            pipe.unet.to(memory_format=torch.channels_last)
+        except Exception:
+            pass
     PIPE = pipe
+    if os.environ.get("CIS_WARMUP_PASS", "0") == "1" and torch.cuda.is_available():
+        try:
+            with torch.inference_mode():
+                pipe(prompt="warmup", width=256, height=256, num_inference_steps=1, guidance_scale=1.0)
+        except Exception:
+            pass
     return PIPE
 
 def _get_i2i_pipe():
@@ -384,42 +405,48 @@ def generate(req: GenPayload):
         **({"clip_skip": cskip} if cskip else {}),
     }
 
-    if req.mode == "inpaint" and req.init_image_b64 and req.mask_image_b64:
-        init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
-        mask_img = Image.open(io.BytesIO(base64.b64decode(req.mask_image_b64))).convert("L").resize((req.width, req.height))
-        res = p(
-            image=init_img,
-            mask_image=mask_img,
-            width=req.width,
-            height=req.height,
-            strength=req.strength,
-            num_inference_steps=req.steps,
-            guidance_scale=req.cfg_scale,
-            generator=gen,
-            **prompt_kw,
-        )
-    elif req.mode == "img2img" and req.init_image_b64:
-        init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
-        res = p(
-            image=init_img,
-            strength=req.strength,
-            num_inference_steps=req.steps,
-            guidance_scale=req.cfg_scale,
-            generator=gen,
-            **prompt_kw,
-        )
-    else:
-        res = p(
-            width=req.width,
-            height=req.height,
-            num_inference_steps=req.steps,
-            guidance_scale=req.cfg_scale,
-            generator=gen,
-            **prompt_kw,
-        )
+    if max(int(req.width), int(req.height)) >= 1024 and hasattr(p, "enable_vae_tiling"):
+        p.enable_vae_tiling()
+    elif hasattr(p, "disable_vae_tiling"):
+        p.disable_vae_tiling()
+
+    with torch.inference_mode():
+        if req.mode == "inpaint" and req.init_image_b64 and req.mask_image_b64:
+            init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
+            mask_img = Image.open(io.BytesIO(base64.b64decode(req.mask_image_b64))).convert("L").resize((req.width, req.height))
+            res = p(
+                image=init_img,
+                mask_image=mask_img,
+                width=req.width,
+                height=req.height,
+                strength=req.strength,
+                num_inference_steps=req.steps,
+                guidance_scale=req.cfg_scale,
+                generator=gen,
+                **prompt_kw,
+            )
+        elif req.mode == "img2img" and req.init_image_b64:
+            init_img = Image.open(io.BytesIO(base64.b64decode(req.init_image_b64))).convert("RGB").resize((req.width, req.height))
+            res = p(
+                image=init_img,
+                strength=req.strength,
+                num_inference_steps=req.steps,
+                guidance_scale=req.cfg_scale,
+                generator=gen,
+                **prompt_kw,
+            )
+        else:
+            res = p(
+                width=req.width,
+                height=req.height,
+                num_inference_steps=req.steps,
+                guidance_scale=req.cfg_scale,
+                generator=gen,
+                **prompt_kw,
+            )
     img = res.images[0]
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.save(buf, format="PNG", compress_level=1)
     return {"b64_png": base64.b64encode(buf.getvalue()).decode("ascii"), "seed": seed}
 
 load_pipe()
@@ -434,8 +461,8 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
     def build_deploy_script(self, plan: Dict[str, Any]) -> str:
         port = int(plan.get("diffusers_port") or 8090)
         cfg_json = json.dumps(plan, ensure_ascii=False)
-        return textwrap.dedent(f"""\
-            import contextlib, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request
+        body = textwrap.dedent(f"""\
+            import contextlib, importlib.util, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -446,6 +473,7 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             MODEL_DIR.mkdir(exist_ok=True)
             SERVER_SCRIPT = WORK_DIR / "diffusers_server.py"
             LOG_FILE = WORK_DIR / "diffusers_server.log"
+            DRIVE_AUTH_FILE = WORK_DIR / ".drive_auth.json"
 
             def write_status(stage, msg, progress=0, extra=None):
                 data = {{
@@ -462,13 +490,35 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                 tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, STATUS_FILE)
 
-            try:
-                write_status("downloading_engine", "免编译模式：正在安装轻量 diffusers / accelerate 依赖（复用 Colab 原生 PyTorch+CUDA，约 20~40 秒）...", 20)
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.31.0", "transformers", "accelerate", "safetensors", "pillow", "fastapi", "uvicorn", "huggingface_hub"],
-                    check=True,
-                )
+            def init_drive_client():
+                if not CFG.get("drive_cache_enabled") or not DRIVE_AUTH_FILE.is_file():
+                    return None
+                try:
+                    auth = json.loads(DRIVE_AUTH_FILE.read_text(encoding="utf-8"))
+                    tok = str(auth.get("access_token") or "").strip()
+                    qp = str(auth.get("quota_project_id") or "").strip()
+                    if not tok:
+                        return None
+                    cli = DriveRestClient(tok, qp)
+                    cli.init_layout()
+                    return cli
+                except Exception:
+                    return None
 
+            try:
+                req_mods = ("diffusers", "transformers", "accelerate", "safetensors", "PIL", "fastapi", "uvicorn", "huggingface_hub")
+                missing = [m for m in req_mods if importlib.util.find_spec(m) is None]
+                if missing:
+                    write_status("downloading_engine", f"免编译模式：正在安装缺失依赖 ({{', '.join(missing)}}，约 20~40 秒)...", 20)
+                    subprocess.run(
+                        [sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.31.0", "transformers", "accelerate", "safetensors", "pillow", "fastapi", "uvicorn", "huggingface_hub"],
+                        check=True,
+                    )
+                else:
+                    write_status("downloading_engine", "命中已装依赖，跳过 pip install（秒速准备）...", 25)
+
+                drive_cli = init_drive_client()
+                pending_uploads = []
                 spec = CFG.get("model_spec") or {{}}
                 hf_token = str(CFG.get("hf_token") or "").strip()
                 civitai_key = str(CFG.get("civitai_api_key") or "").strip()
@@ -478,7 +528,7 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                 model_path = ""
                 model_repo = ""
                 if spec.get("mode") == "checkpoint":
-                    write_status("downloading_model", "正在下载单文件 Checkpoint 权重（免编译直接加载）...", 45)
+                    write_status("downloading_model", "正在校验/拉取单文件 Checkpoint 权重（命中 Drive 缓存免重下）...", 45)
                     url = str(spec.get("checkpoint_url") or "").strip()
                     repo = str(spec.get("checkpoint_repo") or "").strip()
                     fname = str(spec.get("checkpoint_file") or "").strip()
@@ -488,22 +538,49 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                             out_name += ".safetensors"
                         dst = MODEL_DIR / out_name
                         if not dst.is_file() or dst.stat().st_size < 1024 * 1024:
-                            dl_url = url
-                            if "civitai.com" in dl_url and civitai_key and "token=" not in dl_url:
-                                dl_url += ("&" if "?" in dl_url else "?") + "token=" + urllib.parse.quote(civitai_key)
-                            req = urllib.request.Request(dl_url, headers={{"User-Agent": "ColabImageStudio/1.0"}})
-                            tmp = dst.with_suffix(".part")
-                            with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as fh:
-                                shutil.copyfileobj(resp, fh, 1024 * 1024)
-                            os.replace(tmp, dst)
+                            got_from_drive = False
+                            if drive_cli:
+                                with contextlib.suppress(Exception):
+                                    got_from_drive = bool(drive_cli.download_file("models", out_name, dst))
+                            if not got_from_drive:
+                                dl_url = url
+                                if "civitai.com" in dl_url and civitai_key and "token=" not in dl_url:
+                                    dl_url += ("&" if "?" in dl_url else "?") + "token=" + urllib.parse.quote(civitai_key)
+                                req = urllib.request.Request(dl_url, headers={{"User-Agent": "ColabImageStudio/1.0"}})
+                                tmp = dst.with_suffix(".part")
+                                with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as fh:
+                                    shutil.copyfileobj(resp, fh, 1024 * 1024)
+                                os.replace(tmp, dst)
+                                if drive_cli and dst.stat().st_size <= DRIVE_MAX_UPLOAD_BYTES:
+                                    pending_uploads.append({{"folder_key": "models", "filename": out_name, "src_path": str(dst)}})
                         model_path = str(dst)
                     elif repo and fname:
-                        from huggingface_hub import hf_hub_download
-                        model_path = str(hf_hub_download(repo_id=repo, filename=fname, local_dir=str(MODEL_DIR), token=hf_token or None))
+                        safe_name = fname.replace("/", "_")
+                        dst = MODEL_DIR / safe_name
+                        if not dst.is_file() or dst.stat().st_size < 1024 * 1024:
+                            got_from_drive = False
+                            if drive_cli:
+                                with contextlib.suppress(Exception):
+                                    got_from_drive = bool(drive_cli.download_file("models", safe_name, dst))
+                            if not got_from_drive:
+                                if importlib.util.find_spec("hf_transfer") is not None:
+                                    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+                                from huggingface_hub import hf_hub_download
+                                hf_cache = MODEL_DIR / "_hf_cache_df"
+                                local_f = hf_hub_download(repo_id=repo, filename=fname, local_dir=str(hf_cache), token=hf_token or None)
+                                shutil.move(str(local_f), str(dst))
+                                shutil.rmtree(hf_cache, ignore_errors=True)
+                                if drive_cli and dst.stat().st_size <= DRIVE_MAX_UPLOAD_BYTES:
+                                    pending_uploads.append({{"folder_key": "models", "filename": safe_name, "src_path": str(dst)}})
+                        model_path = str(dst)
                 else:
                     model_repo = str(spec.get("diffusers_repo") or spec.get("diffusion_repo") or "").strip()
                     if not model_repo:
                         raise RuntimeError("当前场景使用 GGUF 专用权重，建议切换「极速预编译」或「最新源码编译」以获得最佳 T4 显存体验")
+
+                if pending_uploads and drive_cli and DRIVE_AUTH_FILE.is_file():
+                    with contextlib.suppress(Exception):
+                        spawn_async_drive_uploader(WORK_DIR, pending_uploads, DRIVE_AUTH_FILE, DRIVE_MAX_UPLOAD_BYTES)
 
                 write_status("starting_server", "正在生成本地无头 Diffusers 推理服务（127.0.0.1:{port}，零公网隧道）...", 72)
                 SERVER_SCRIPT.write_text({_DIFFUSERS_SERVER_SOURCE!r}, encoding="utf-8")
@@ -515,6 +592,7 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                 env["CIS_MODEL_REPO"] = model_repo
                 env["CIS_OFFLOAD_TO_CPU"] = "1" if CFG.get("offload_to_cpu") else "0"
                 env["CIS_CLIP_SKIP"] = str(int(CFG.get("clip_skip") or 1))
+                env["CIS_WARMUP_PASS"] = "1"
                 log_fh = open(LOG_FILE, "w", encoding="utf-8")
                 subprocess.Popen(
                     [sys.executable, "-m", "uvicorn", "diffusers_server:app", "--host", "127.0.0.1", "--port", "{port}"],
@@ -542,13 +620,11 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
                 write_status("failed", f"Diffusers 部署失败: {{exc}}", 0, {{"error": str(exc)}})
                 raise
             finally:
-                auth_f = WORK_DIR / ".drive_auth.json"
-                if auth_f.is_file():
-                    try:
-                        auth_f.unlink()
-                    except OSError:
-                        pass
+                with contextlib.suppress(OSError):
+                    if DRIVE_AUTH_FILE.is_file():
+                        DRIVE_AUTH_FILE.unlink()
         """)
+        return get_drive_rest_client_code() + "\n" + body
 
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
         port = int(plan.get("diffusers_port") or 8090)
@@ -583,6 +659,13 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             raw = base64.b64decode(data["b64_png"])
             dst = Path({remote_out_path!r})
             dst.parent.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            for old_p in dst.parent.glob("out_*.png"):
+                try:
+                    if old_p != dst and (now_ts - old_p.stat().st_mtime) > 180:
+                        old_p.unlink()
+                except OSError:
+                    pass
             dst.write_bytes(raw)
             print("IMAGE_GEN_RESULT:" + json.dumps({{
                 "ok": True,

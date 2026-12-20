@@ -80,6 +80,61 @@ class TestCatalogAndEngines(unittest.TestCase):
         ids = {s["id"] for s in list_scenarios()}
         self.assertTrue({"z-image-turbo", "flux2-klein-photo", "qwen-image-edit", "illustrious-xl-uncensored"}.issubset(ids))
 
+    def test_v116_moss_sft_turbo_and_auto_offload_policy(self) -> None:
+        from core.model_catalog import get_scenario, resolve_auto_offload
+
+        ids = [s["id"] for s in list_scenarios()]
+        self.assertIn("moss-image-sft-turbo", ids)
+        self.assertEqual(ids[0], "moss-image-sft-turbo")
+        turbo = get_scenario("moss-image-sft-turbo")
+        self.assertFalse(turbo.get("requires_civitai_key"))
+        self.assertEqual(turbo["default_steps"], 8)
+        self.assertEqual(turbo["default_cfg"], 1.0)
+        self.assertEqual(turbo["default_sampler"], "euler")
+        self.assertEqual(turbo["default_scheduler"], "simple")
+        self.assertEqual(turbo["default_flow_shift"], 5.0)
+        self.assertFalse(turbo["offload_to_cpu"])
+        self.assertEqual(turbo["model_spec"]["diffusion_repo"], "molbal/MOSS-Image-GGUF")
+        self.assertEqual(turbo["model_spec"]["diffusion_file"], "moss_image_sft_turbo-Q4_K_M.gguf")
+
+        # T4 comfortable scenarios MUST default to GPU-resident (offload_to_cpu=False)
+        for sid in ("moss-image-sft-turbo", "pornmaster-moss-turbo-v3", "moss-image-sft", "flux2-klein-photo", "z-image-turbo"):
+            sc = get_scenario(sid)
+            self.assertFalse(sc["offload_to_cpu"], f"{sid} should default offload_to_cpu=False")
+            self.assertFalse(resolve_auto_offload(sc, "T4", "auto"), f"{sid} should stay GPU-resident on T4")
+
+        # Tight edit scenarios offload on T4, auto-upgrade to GPU-resident on L4
+        for sid in ("moss-image-edit", "qwen-image-edit"):
+            sc = get_scenario(sid)
+            self.assertTrue(sc["offload_to_cpu"], f"{sid} should keep offload_to_cpu=True fallback")
+            self.assertTrue(resolve_auto_offload(sc, "T4", "auto"), f"{sid} should offload on T4")
+            self.assertFalse(resolve_auto_offload(sc, "L4", "auto"), f"{sid} should stay GPU-resident on L4")
+
+        # Explicit overrides win
+        self.assertTrue(resolve_auto_offload(turbo, "L4", "cpu_offload"))
+        self.assertFalse(resolve_auto_offload(get_scenario("qwen-image-edit"), "T4", "gpu"))
+
+    def test_v116_sdcpp_extra_args_uses_sample_steps_and_tempdir_cleanup_safe(self) -> None:
+        import json
+        import re
+        from pathlib import Path
+
+        eng = StableDiffusionCppEngine()
+        req = GenerateRequest(prompt="test turbo", width=768, height=1024, steps=8, cfg_scale=1.0, sampler="euler")
+        code = eng.build_generate_code(req, {"sd_server_port": 8088, "model_spec": {}}, "/tmp/out.png")
+        m = re.search(r"payload = json\.loads\((.*?)\)\n", code)
+        self.assertIsNotNone(m)
+        import ast
+        payload = json.loads(ast.literal_eval(m.group(1)))
+        pm = re.search(r"<sd_cpp_extra_args>(.*?)</sd_cpp_extra_args>", payload["prompt"])
+        self.assertIsNotNone(pm)
+        extra = json.loads(pm.group(1))
+        self.assertEqual(extra["sample_params"]["sample_steps"], 8)
+        self.assertEqual(extra["sample_params"]["guidance"]["txt_cfg"], 1.0)
+
+        rm_src = (Path(__file__).resolve().parent.parent / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
+        self.assertIn("tempfile.TemporaryDirectory(ignore_cleanup_errors=True)", rm_src)
+
 
 if __name__ == "__main__":
     unittest.main()

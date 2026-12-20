@@ -113,11 +113,19 @@ def build_common_health_probe_code(health_url: str) -> str:
             "disk_total_gib": round(du.total / (1024 ** 3), 2),
             "disk_used_gib": round(du.used / (1024 ** 3), 2),
         }}
+        drive_sync = {{}}
+        sync_path = Path("/content/colab_image_studio/drive_sync_status.json")
+        if sync_path.is_file():
+            try:
+                drive_sync = json.loads(sync_path.read_text(encoding="utf-8"))
+            except Exception:
+                drive_sync = {{}}
         print("TELEMETRY_JSON:" + json.dumps({{
             "status": status,
             "server_ok": server_ok,
             "gpu": gpu_info,
             "ram": ram_info,
             "disk": disk_info,
+            "drive_sync": drive_sync,
         }}, ensure_ascii=False))
     """)

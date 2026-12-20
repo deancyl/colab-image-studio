@@ -34,6 +34,45 @@ def get_gpu_budget(gpu: str) -> Dict[str, float]:
 
 SCENARIO_PRESETS: List[Dict[str, Any]] = [
     {
+        "id": "moss-image-sft-turbo",
+        "title": "极速中文通用 · MOSS-Image Turbo（免 Key）",
+        "subtitle": "MOSS-Image-SFT-Turbo 5B (Q4_K_M · 3.35 GiB · 8步 · 免 Key 直连)",
+        "family": "moss",
+        "engine": "sd-cpp",
+        "prompt_lang": "bilingual_llm",
+        "requires_civitai_key": False,
+        "recommended": True,
+        "uncensored": True,
+        "badges": ["8步极速", "原生中文长句", "免 Key 直连", "全显存高速"],
+        "estimated_vram_gib": 9.5,
+        "t4_eta_text": "实测 ~21–23s / 张 (768×1024 · 真8步 · 常驻显存 8.0 GiB)",
+        "default_width": 768,
+        "default_height": 1024,
+        "default_steps": 8,
+        "default_cfg": 1.0,
+        "default_sampler": "euler",
+        "default_scheduler": "simple",
+        "default_flow_shift": 5.0,
+        "offload_to_cpu": False,
+        "diffusion_fa": True,
+        "lock_steps_hint": "官方最优 8 步，盲目加步不仅慢 2.5× 还易导致海报文字错乱",
+        "recommended_max_steps": 12,
+        "best_for": "动物/风光/美食/极简中文海报/多约束长句",
+        "model_spec": {
+            "mode": "diffusion_model",
+            "diffusion_repo": "molbal/MOSS-Image-GGUF",
+            "diffusion_file": "moss_image_sft_turbo-Q4_K_M.gguf",
+            "vae_repo": "Comfy-Org/MOSS-Image",
+            "vae_file": "vae/flux2-vae.safetensors",
+            "llm_repo": "unsloth/Qwen3.5-9B-GGUF",
+            "llm_file": "Qwen3.5-9B-IQ4_XS.gguf",
+            "tokenizer_repo": "OpenMOSS-Team/MOSS-Image-Base",
+            "tokenizer_file": "tokenizer/tokenizer.json",
+        },
+        "default_negative": "",
+        "capabilities": {"txt2img": True, "img2img": True, "inpaint": True, "edit": False, "lora": True},
+    },
+    {
         "id": "pornmaster-moss-turbo-v3",
         "title": "极速中文 NSFW · PornMaster Moss Turbo V3",
         "subtitle": "PornMaster MIX Turbo V3 (8步 · CFG 1.0 · 专修解剖 · 需免费 Civitai Key)",
@@ -53,7 +92,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "default_sampler": "euler",
         "default_scheduler": "simple",
         "default_flow_shift": 5.0,
-        "offload_to_cpu": True,
+        "offload_to_cpu": False,
         "diffusion_fa": True,
         "model_spec": {
             "mode": "diffusion_model",
@@ -90,7 +129,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "default_flow_shift": 5.0,
         "cache_mode": "easycache",
         "cache_option": "threshold=0.2",
-        "offload_to_cpu": True,
+        "offload_to_cpu": False,
         "diffusion_fa": True,
         "model_spec": {
             "mode": "diffusion_model",
@@ -125,10 +164,11 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "default_sampler": "euler",
         "default_scheduler": "discrete",
         "default_flow_shift": 5.0,
-        "cache_mode": "easycache",
-        "cache_option": "threshold=0.2",
+        "cache_mode": "",
+        "cache_option": "",
         "offload_to_cpu": True,
         "diffusion_fa": True,
+        "best_for": "中文一句话改图/局部重绘（已默认禁用 EasyCache 防噪点）",
         "model_spec": {
             "mode": "diffusion_model",
             "diffusion_repo": "leejet/MOSS-Image-SFT-GGUF",
@@ -196,7 +236,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "default_steps": 12,
         "default_cfg": 1.0,
         "default_sampler": "euler",
-        "offload_to_cpu": True,
+        "offload_to_cpu": False,
         "diffusion_fa": True,
         "model_spec": {
             "mode": "diffusion_model",
@@ -252,7 +292,9 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "uncensored": True,
         "badges": ["真人写实", "无审查 NSFW", "免编译秒启", "Cosplay/人像"],
         "estimated_vram_gib": 7.2,
-        "t4_eta_text": "预计 ~12–18s / 张 (896×1152)",
+        "peak_vram_gib": 12.35,
+        "t4_eta_text": "实测 ~26–28s / 张 (896×1152 · 28步 · 峰值 12.35 GiB)",
+        "best_for": "单人近景写实人像/自然肤质（>=1024px 自动开 VAE 分块防爆显存）",
         "default_width": 896,
         "default_height": 1152,
         "default_steps": 28,
@@ -314,6 +356,22 @@ def get_scenario(scenario_id: str) -> Dict[str, Any]:
     return dict(SCENARIO_PRESETS[0])
 
 
+def resolve_auto_offload(scenario: Dict[str, Any], gpu: str, requested_mode: str = "auto") -> bool:
+    """Resolve whether to pass `--offload-to-cpu` based on user policy and binary GiB VRAM headroom."""
+    policy = str(requested_mode or "auto").strip().lower()
+    if policy == "gpu":
+        return False
+    if policy == "cpu_offload":
+        return True
+    est = float(scenario.get("estimated_vram_gib") or 9.0)
+    fit = assess_vram_fit(est, gpu)
+    if fit["headroom_gib"] < 2.0:
+        return True
+    if bool(scenario.get("offload_to_cpu", False)) and fit["headroom_gib"] < 4.0:
+        return True
+    return False
+
+
 def assess_vram_fit(estimated_gib: float, gpu: str) -> Dict[str, Any]:
     budget = get_gpu_budget(gpu)
     usable = budget["usable_gib"]
@@ -321,12 +379,18 @@ def assess_vram_fit(estimated_gib: float, gpu: str) -> Dict[str, Any]:
     if headroom >= 2.0:
         level = "comfortable"
         label = f"充裕（剩余 ~{headroom:.2f} GiB）"
+        recommended_offload = False
+        offload_label = "全显存驻留（高速）"
     elif headroom >= 0.0:
         level = "tight"
         label = f"压线可用（剩余 ~{headroom:.2f} GiB，建议开启 CPU 卸载）"
+        recommended_offload = True
+        offload_label = "CPU 卸载（省显存）"
     else:
         level = "overflow"
         label = f"超出净显存 {abs(headroom):.2f} GiB（需开启 CPU 卸载或切换 Pro 显卡）"
+        recommended_offload = True
+        offload_label = "CPU 卸载（防爆显存）"
     return {
         "gpu": str(gpu or "T4").upper(),
         "total_gib": budget["total_gib"],
@@ -335,6 +399,8 @@ def assess_vram_fit(estimated_gib: float, gpu: str) -> Dict[str, Any]:
         "headroom_gib": headroom,
         "level": level,
         "label": label,
+        "recommended_offload": recommended_offload,
+        "offload_label": offload_label,
     }
 
 

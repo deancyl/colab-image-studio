@@ -1128,6 +1128,301 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         for dom_id in ("btnOptimizePrompt", "btnUndoOptimize", "civitaiGuideBanner", "enableDitCacheCheck", "promptLlmDrawer"):
             self.assertIn(dom_id, html)
 
+    def test_v116_parallel_dl_async_drive_diffusers_perf_and_cleanup(self) -> None:
+        import ast
+        from core.engine_base import GenerateRequest, build_common_health_probe_code
+        from core.engine_comfy_diffusers import DiffusersZeroBuildEngine
+        from core.engine_sdcpp import StableDiffusionCppEngine
+        from core.remote_drive_helper import DRIVE_MAX_UPLOAD_BYTES, get_drive_rest_client_code
+        from core.runtime_manager import RuntimeManager
+
+        # 1) Shared headless Drive helper with raised 10 GiB cap + quota check + detached uploader
+        self.assertEqual(DRIVE_MAX_UPLOAD_BYTES, 10 * 1024 * 1024 * 1024)
+        drv_src = get_drive_rest_client_code()
+        ast.parse(drv_src)
+        self.assertIn("storageQuota", drv_src)
+        self.assertIn("spawn_async_drive_uploader", drv_src)
+        self.assertIn("drive_sync_status.json", drv_src)
+        self.assertIn(".drive_upload_auth.json", drv_src)
+        self.assertNotIn("google.colab", drv_src)
+        self.assertNotIn("drive.mount", drv_src)
+
+        # 2) sd-cpp deploy script: parallel download, move (no copy2 double disk), async Drive, thread-safe status
+        sd_plan = {
+            "mode": "free",
+            "gpu": "T4",
+            "engine": "sd-cpp",
+            "drive_cache_enabled": True,
+            "sd_server_port": 8088,
+            "model_spec": {
+                "mode": "diffusion_model",
+                "diffusion_repo": "molbal/MOSS-Image-GGUF",
+                "diffusion_file": "moss_image_sft_turbo-Q4_K_M.gguf",
+                "vae_repo": "Comfy-Org/MOSS-Image",
+                "vae_file": "vae/flux2-vae.safetensors",
+                "llm_repo": "unsloth/Qwen3.5-9B-GGUF",
+                "llm_file": "Qwen3.5-9B-IQ4_XS.gguf",
+                "tokenizer_repo": "OpenMOSS-Team/MOSS-Image-Base",
+                "tokenizer_file": "tokenizer/tokenizer.json",
+            },
+        }
+        sd_script = StableDiffusionCppEngine().build_deploy_script(sd_plan)
+        ast.parse(sd_script)
+        self.assertIn("ThreadPoolExecutor", sd_script)
+        self.assertIn("spawn_async_drive_uploader", sd_script)
+        self.assertIn("HF_HUB_ENABLE_HF_TRANSFER", sd_script)
+        self.assertIn("DRIVE_AUTH_FILE.unlink()", sd_script)
+        self.assertIn("threading.Lock", sd_script)
+        self.assertIn("shutil.move", sd_script)
+        self.assertNotIn("google.colab", sd_script)
+        self.assertNotIn("drive.mount", sd_script)
+
+        # 3) diffusers deploy script: skip pip if installed, channels_last, inference_mode, dynamic tiling, Drive cache, compress_level=1
+        df_plan = {
+            "mode": "free",
+            "gpu": "T4",
+            "engine": "diffusers",
+            "drive_cache_enabled": True,
+            "diffusers_port": 8090,
+            "model_spec": {
+                "mode": "checkpoint",
+                "checkpoint_repo": "IbarakiDouji/WAI-NSFW-illustrious-SDXL",
+                "checkpoint_file": "waiIllustriousSDXL_v160.safetensors",
+            },
+        }
+        df_script = DiffusersZeroBuildEngine().build_deploy_script(df_plan)
+        ast.parse(df_script)
+        self.assertIn("find_spec", df_script)
+        self.assertIn("channels_last", df_script)
+        self.assertIn("inference_mode", df_script)
+        self.assertIn("1024", df_script)
+        self.assertIn("compress_level=1", df_script)
+        self.assertIn("DriveRestClient", df_script)
+        self.assertIn("spawn_async_drive_uploader", df_script)
+        self.assertIn("DRIVE_AUTH_FILE.unlink()", df_script)
+        self.assertNotIn("google.colab", df_script)
+        self.assertNotIn("drive.mount", df_script)
+
+        # 4) Zero-extra-RPC temp output cleanup in both generate scripts + drive_sync in health probe
+        req = GenerateRequest(prompt="test prompt", width=768, height=1024, steps=8)
+        sd_gen = StableDiffusionCppEngine().build_generate_code(req, {"sd_server_port": 8088}, "/content/colab_image_studio/out_new.png")
+        df_gen = DiffusersZeroBuildEngine().build_generate_code(req, {"diffusers_port": 8090}, "/content/colab_image_studio/out_new.png")
+        ast.parse(sd_gen)
+        ast.parse(df_gen)
+        self.assertIn("out_*.png", sd_gen)
+        self.assertIn("out_*.png", df_gen)
+
+        probe_src = build_common_health_probe_code("http://127.0.0.1:8088/v1/models")
+        ast.parse(probe_src)
+        self.assertIn("drive_sync_status.json", probe_src)
+        self.assertIn('"drive_sync"', probe_src)
+
+        # 5) RuntimeManager injects Drive auth for diffusers too + respects offload_policy
+        class _DriveStub:
+            def __init__(self) -> None:
+                self.uploaded: list[str] = []
+
+            def prepare_drive_cache(self, **_kw):
+                return {"ok": True, "enabled": True, "access_token": "tok_x", "quota_project_id": "p1", "account": "drv_a"}
+
+            def upload_file(self, *, remote_path: str, **_kw):
+                self.uploaded.append(remote_path)
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _DriveStub()
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmp), cfg={})
+            rm._prepare_and_upload_drive_auth({"drive_cache_enabled": True, "engine": "diffusers", "drive_cache_account": "drv_a"}, "acc1", "sess1")
+            self.assertIn("/content/colab_image_studio/.drive_auth.json", stub.uploaded)
+
+            plan_auto_t4 = rm.build_deploy_plan({"mode": "free", "gpu": "T4", "scenario_id": "moss-image-sft-turbo", "accounts": ["a1"], "offload_policy": "auto"})
+            self.assertFalse(plan_auto_t4["offload_to_cpu"])
+            self.assertEqual(plan_auto_t4["offload_policy"], "auto")
+
+            plan_force_cpu = rm.build_deploy_plan({"mode": "free", "gpu": "T4", "scenario_id": "moss-image-sft-turbo", "accounts": ["a1"], "offload_policy": "cpu_offload"})
+            self.assertTrue(plan_force_cpu["offload_to_cpu"])
+
+            plan_edit_l4 = rm.build_deploy_plan({"mode": "pro", "gpu": "L4", "scenario_id": "moss-image-edit", "accounts": ["a1"], "offload_policy": "auto"})
+            self.assertFalse(plan_edit_l4["offload_to_cpu"])
+
+        # 6) API /api/vram-assess + /api/config + UI control ID
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _rm, _cfg = create_app(app_root=Path(tmp), adapter_override=RichStubAdapter())
+            client = TestClient(app)
+            r_va = client.get("/api/vram-assess?estimated_gib=9.5&gpu=T4")
+            self.assertEqual(r_va.status_code, 200)
+            self.assertIn("recommended_offload", r_va.json()["assessment"])
+            self.assertIn("offload_label", r_va.json()["assessment"])
+
+            r_cfg = client.post("/api/config", json={"offload_policy": "cpu_offload"})
+            self.assertEqual(r_cfg.status_code, 200)
+            self.assertEqual(r_cfg.json()["config"]["offload_policy"], "cpu_offload")
+
+        html = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("offloadPolicySelect", html)
+
+    def test_v117_prompt_optimizer_five_empirical_rules(self) -> None:
+        from core.model_catalog import get_scenario
+        from core.prompt_optimizer import STYLE_PRESETS, optimize_prompt
+
+        # Rule 1: SFW vs uncensored explicit mode
+        turbo = get_scenario("moss-image-sft-turbo")
+        res_sfw = optimize_prompt("活力机械少女", scenario=turbo, style="anime_cel", safety_mode="sfw")
+        self.assertIn("服饰完整得体", res_sfw["prompt"])
+        res_nsfw = optimize_prompt("活力机械少女", scenario=turbo, style="anime_cel", safety_mode="uncensored")
+        self.assertNotIn("服饰完整得体", res_nsfw["prompt"])
+
+        # Rule 2: De-AI-smoothing photo_real defaults
+        self.assertNotIn("8k uhd", STYLE_PRESETS["photo_real"]["en_photo"].lower())
+        self.assertIn("natural skin pores", STYLE_PRESETS["photo_real"]["en_photo"].lower())
+
+        # Rule 3: Typography guard + confusable CJK warnings + text-free poster mode
+        res_poster = optimize_prompt("科技海报，顶部写着“未来已来”", scenario=turbo)
+        joined_warn = " ".join(res_poster.get("warnings") or [])
+        self.assertIn("已/己", joined_warn)
+        res_bg = optimize_prompt("科技感蓝色玻璃芯片海报", scenario=turbo, text_free_poster=True)
+        self.assertIn("无任何文字", res_bg["prompt"])
+        res_non_poster = optimize_prompt("60岁老渔民黑白肖像", scenario=turbo, style="photo_real")
+        self.assertIn("避免出现无意义铭牌", res_non_poster["prompt"])
+
+        # Rule 4: Precision structure & dynamic multi-subject warnings
+        res_watch = optimize_prompt("银色机械潜水表微距摄影", scenario=turbo, style="photo_real")
+        self.assertIn("指针", res_watch["prompt"])
+        res_dyn = optimize_prompt("三位朋友举杯碰杯庆祝", scenario=turbo, style="photo_real")
+        self.assertTrue(any("8 步" in w or "多人" in w for w in (res_dyn.get("warnings") or [])))
+
+        # Rule 5: SDXL (english_clip) prop emphasis & neon color-bleed isolation
+        cyber = get_scenario("cyberrealistic-xl-nsfw")
+        res_sdxl = optimize_prompt(
+            "young man holding a vintage film camera around neck, dark grey trench coat, cyan and orange neon night street",
+            scenario=cyber,
+            style="photo_real",
+        )
+        self.assertIn("rim-lit", res_sdxl["prompt"].lower())
+        self.assertIn(":1.2)", res_sdxl["prompt"])
+
+    def test_v117_backend_guardrails_and_gallery(self) -> None:
+        import ast
+        import io
+        from PIL import Image
+        from fastapi.testclient import TestClient
+        from core.engine_base import GenerateRequest
+        from core.engine_sdcpp import StableDiffusionCppEngine
+        from core.model_catalog import get_scenario
+        from core.runtime_manager import RuntimeManager
+        from main import create_app
+
+        # 1) moss-image-edit disables easycache by default; cyberrealistic tracks peak VRAM
+        edit_sc = get_scenario("moss-image-edit")
+        self.assertEqual(edit_sc.get("cache_mode"), "")
+        cyber = get_scenario("cyberrealistic-xl-nsfw")
+        self.assertEqual(cyber.get("peak_vram_gib"), 12.35)
+
+        # 2) sd-cpp generated scripts carry hf_transfer, heartbeat & actual_steps parsing and remain valid AST
+        eng = StableDiffusionCppEngine()
+        dep_src = eng.build_deploy_script({"model_spec": edit_sc["model_spec"], "sd_server_port": 8088})
+        ast.parse(dep_src)
+        self.assertIn("hf_transfer", dep_src)
+        for mode in ("txt2img", "inpaint"):
+            req = GenerateRequest(prompt="test", width=640, height=1152, steps=8, mode=mode, init_image_b64="AAAA" if mode == "inpaint" else None)
+            gen_src = eng.build_generate_code(req, {"sd_server_port": 8088, "model_spec": {}}, "/content/out.png")
+            ast.parse(gen_src)
+            self.assertIn("HB_WAIT", gen_src)
+            self.assertIn("actual_steps", gen_src)
+            self.assertIn("easycache_skipped", gen_src)
+
+        # 3) shutdown accepts legacy release_colab kwarg and sweeps lingering runtimes
+        class _SweepStub:
+            def __init__(self):
+                self.stopped = []
+                self.listed = 0
+
+            def list_runtimes(self):
+                self.listed += 1
+                return {"ok": True, "runtimes": [{"account": "free_a", "session_name": "image-studio"}]}
+
+            def stop_runtime(self, *, account, session_name, **_kw):
+                self.stopped.append((account, session_name))
+                return {"ok": True}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _SweepStub()
+            rm = RuntimeManager(adapter=stub, data_dir=Path(tmp), cfg={})
+            rm.shutdown(release_colab=True)
+            self.assertGreaterEqual(stub.listed, 1)
+            self.assertIn(("free_a", "image-studio"), stub.stopped)
+
+        # 4) gallery WebP preview, MIME type, parent_id lineage, and hide_nsfw filter
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _rm, _cfg = create_app(app_root=Path(tmp), adapter_override=RichStubAdapter())
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (120, 40, 200)).save(buf, format="PNG")
+            raw_png = buf.getvalue()
+            g = app.state.gallery
+            rec_sfw = g.save_image(raw_png, {"prompt": "sfw", "width": 64, "height": 64, "is_nsfw": False, "parent_id": "src_1"})
+            rec_nsfw = g.save_image(raw_png, {"prompt": "nsfw", "width": 64, "height": 64, "is_nsfw": True})
+            self.assertTrue(rec_sfw["preview_url"].endswith(".webp"))
+            self.assertEqual(rec_sfw["parent_id"], "src_1")
+            client = TestClient(app)
+            r_webp = client.get(rec_sfw["preview_url"])
+            self.assertEqual(r_webp.status_code, 200)
+            self.assertEqual(r_webp.headers["content-type"], "image/webp")
+            r_all = client.get("/api/gallery").json()["items"]
+            r_sfw = client.get("/api/gallery?hide_nsfw=true").json()["items"]
+            self.assertEqual(len(r_all), 2)
+            self.assertEqual(len(r_sfw), 1)
+            self.assertEqual(r_sfw[0]["id"], rec_sfw["id"])
+            self.assertTrue(g.delete_item(rec_nsfw["id"]))
+
+        # 5) SessionNotFoundError resets stale ready=True green dot on both telemetry poll & generate
+        class _GoneStub:
+            def exec_code(self, **_kw):
+                raise RuntimeError("SessionNotFoundError: No matching active session on account 'priscsavalia' and auto_create=False.")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rm_g = RuntimeManager(adapter=_GoneStub(), data_dir=Path(tmp), cfg={})
+            rm_g._update_state(ready=True, stage="ready", account="priscsavalia", session_name="image-studio", engine="sd-cpp")
+            rm_g._poll_telemetry_once()
+            st_after_poll = rm_g.get_public_status()
+            self.assertFalse(st_after_poll["ready"])
+            self.assertEqual(st_after_poll["stage"], "idle")
+            self.assertEqual(st_after_poll["account"], "")
+
+            rm_g._update_state(ready=True, stage="ready", account="priscsavalia", session_name="image-studio", engine="sd-cpp")
+            with self.assertRaises(RuntimeError) as ctx:
+                rm_g.generate_images(GenerateRequest(prompt="test", width=768, height=1024, steps=8))
+            self.assertIn("已离线或被外部回收", str(ctx.exception))
+            self.assertFalse(rm_g.get_public_status()["ready"])
+
+        # 6) Lossless pixel-exact alpha-blend compositing preserves outside-mask pixels (MAD = 0.00)
+        import base64
+        from core.runtime_manager import composite_masked_inpaint_png
+
+        orig_img = Image.new("RGB", (64, 64), (10, 20, 30))
+        gen_img = Image.new("RGB", (64, 64), (240, 100, 50))
+        mask_img = Image.new("L", (64, 64), 0)
+        for y in range(20, 44):
+            for x in range(20, 44):
+                mask_img.putpixel((x, y), 255)
+        ob, gb, mb = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        orig_img.save(ob, format="PNG")
+        gen_img.save(gb, format="PNG")
+        mask_img.save(mb, format="PNG")
+        comp_bytes = composite_masked_inpaint_png(
+            base64.b64encode(ob.getvalue()).decode("ascii"),
+            base64.b64encode(mb.getvalue()).decode("ascii"),
+            gb.getvalue(),
+        )
+        with Image.open(io.BytesIO(comp_bytes)) as ci:
+            self.assertEqual(ci.getpixel((5, 5)), (10, 20, 30))   # 100% original pixel outside mask
+            self.assertEqual(ci.getpixel((32, 32)), (240, 100, 50))  # 100% generated pixel inside mask
+
 
 if __name__ == "__main__":
     unittest.main()

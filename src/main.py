@@ -32,7 +32,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "force_rebuild_engine": False,
     "prebuilt_release_url_template": "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz",
     "enable_dit_cache": True,
-    "active_scenario": "z-image-turbo",
+    "offload_policy": "auto",
+    "active_scenario": "moss-image-sft-turbo",
     "acquire_strategy": "sequential",
     "queue_retry_on_no_gpu": True,
     "queue_retry_interval_sec": 25,
@@ -81,7 +82,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.5")
+    app = FastAPI(title="Colab Image Studio", version="1.1.7")
 
     @app.middleware("http")
     async def _no_cache_local_assets(request, call_next):

@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.1.5-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.7-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -23,13 +23,14 @@
 
 | 预设场景 | 推荐模型 | 语言能力 | 适用场景 | 推荐步数 |
 | :--- | :--- | :--- | :--- | :--- |
+| **极速中文通用 · MOSS-Image Turbo（免 Key）★** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | 原生 4K 中英文 | **实测 ~21–23s/张（真 8 步，常驻 8.0 GiB）**；动物/风光/美食/极简海报/多约束中文 | 8 步（锁优） |
 | **极速中文 NSFW · PornMaster Moss Turbo V3 ★** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 原生 4K 中英文 | 8 步极速出图（CFG 1.0 · Shift 5 · 预计 ~25–35s）、专修 NSFW 解剖与原版画风 | 8 步 |
 | **中文长句全能 / 高自由度无审查 ★** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（8.24 GiB · 免 Key） | 原生 4K 中英文 | 中英文超长自然语言直懂、支持 EasyCache 提速、写实与动漫通吃 | 20 步 |
-| **MOSS 全能文生图 + 中文一句话改图** | `MOSS-Image SFT` + `Qwen3.5 视觉投影` + `HQ Edit LoRA`（9.56 GiB） | 原生 4K 中英文 | 同模型兼得中文长句文生图与发图一句话指令改图 | 20 步 |
+| **MOSS 全能文生图 + 中文一句话改图** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 原生 4K 中英文 | 局部重绘蒙版外像素级无损回贴（MAD=0.00） | 20 步 |
 | **极速通用 / 中英海报** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 原生中英文 | 8 步极速通用出图、中英文文字排版海报 | 8 步 |
 | **写实摄影 / 人像写真** | `FLUX.2 Klein 4B / 9B (GGUF)` + LoRA | 原生中英文 | 真实感摄影、光影人像、商业视觉 | 4–20 步 |
 | **指令修图 / 图生图** | `Qwen-Image-Edit (GGUF)` | 原生中英文 | 自然语言指令改图、局部重绘（HTML5 画笔/橡皮擦蒙版） | 8–20 步 |
-| **真人写实 Cosplay / 成人写真（免编译）** | `CyberRealistic XL Play v10.0 (FP16)` | 英文标签（不限长度） | 真人肤质、Cosplay 摄影、高自由度 NSFW 写真（免编译秒启） | 28 步 |
+| **真人写实 Cosplay / 成人写真（免编译）** | `CyberRealistic XL Play v10.0 (FP16)` | 英文标签（不限长度） | **实测 ~26–28s/张（896×1152，28步，峰值 12.35 GiB）**；≥1024px 自动开 VAE 分块 | 28 步 |
 | **二次元 / 成人向自由创作** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)` | 英文 / Danbooru 标签 | 精品二次元插画、高自由度 NSFW 角色创作（免编译可用） | 24 步 |
 
 ### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家

@@ -8,8 +8,10 @@ from typing import Any, Dict, List
 
 try:
     from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code
+    from .remote_drive_helper import get_drive_rest_client_code
 except (ImportError, ValueError):
     from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code  # type: ignore
+    from core.remote_drive_helper import get_drive_rest_client_code  # type: ignore
 
 ALLOWED_SAMPLERS = frozenset({
     "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "lcm", "ddim_trailing", "tcd"
@@ -86,8 +88,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         plan_with_cli = dict(plan)
         plan_with_cli["_sd_server_cli_template"] = cli_template
         cfg_json = json.dumps(plan_with_cli, ensure_ascii=False)
-        return textwrap.dedent(f"""\
-            import contextlib, glob, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+        body = textwrap.dedent(f"""\
+            import concurrent.futures, contextlib, glob, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -96,6 +98,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             STATUS_FILE = WORK_DIR / "deploy_status.json"
             LOG_FILE = WORK_DIR / "sd_server.log"
             DRIVE_AUTH_FILE = WORK_DIR / ".drive_auth.json"
+            _STATUS_LOCK = threading.Lock()
 
             def write_status(stage, msg, progress=0, extra=None):
                 data = {{
@@ -108,9 +111,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 }}
                 if extra:
                     data.update(extra)
-                tmp = STATUS_FILE.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp, STATUS_FILE)
+                with _STATUS_LOCK:
+                    tmp = STATUS_FILE.with_suffix(f".{{threading.get_ident()}}.tmp")
+                    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, STATUS_FILE)
 
             def run_cmd(cmd, cwd=None, check=True):
                 proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -127,126 +131,6 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 cc = parts[1].replace(".", "") if len(parts) > 1 else "75"
                 mem = int(parts[2].split()[0]) if len(parts) > 2 and parts[2].split()[0].isdigit() else 15360
                 return (name, cc, mem)
-
-            class DriveRestClient:
-                \"\"\"Headless Google Drive REST API v3 client using short-lived OAuth token + X-Goog-User-Project.\"\"\"
-
-                def __init__(self, access_token, quota_project=""):
-                    self.token = str(access_token or "").strip()
-                    self.qp = str(quota_project or "").strip()
-                    self.folder_ids = {{}}
-
-                def _headers(self, extra=None):
-                    h = {{"Authorization": f"Bearer {{self.token}}"}}
-                    if self.qp:
-                        h["X-Goog-User-Project"] = self.qp
-                    if extra:
-                        h.update(extra)
-                    return h
-
-                def _json_req(self, url, method="GET", body=None, timeout=30):
-                    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-                    extra = {{"Content-Type": "application/json; charset=UTF-8"}} if data is not None else None
-                    req = urllib.request.Request(url, data=data, headers=self._headers(extra), method=method)
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        raw = resp.read().decode("utf-8", errors="replace")
-                        return json.loads(raw) if raw else {{}}
-
-                def ensure_folder(self, name, parent_id=None):
-                    q_parts = [f"name='{{name}}'", "mimeType='application/vnd.google-apps.folder'", "trashed=false"]
-                    if parent_id:
-                        q_parts.append(f"'{{parent_id}}' in parents")
-                    q = urllib.parse.quote(" and ".join(q_parts))
-                    res = self._json_req(f"https://www.googleapis.com/drive/v3/files?q={{q}}&fields=files(id,name)&pageSize=1")
-                    files = res.get("files") or []
-                    if files:
-                        return files[0]["id"]
-                    meta = {{"name": name, "mimeType": "application/vnd.google-apps.folder"}}
-                    if parent_id:
-                        meta["parents"] = [parent_id]
-                    created = self._json_req("https://www.googleapis.com/drive/v3/files?fields=id", method="POST", body=meta)
-                    return created["id"]
-
-                def init_layout(self):
-                    root_id = self.ensure_folder("ColabImageStudio")
-                    self.folder_ids["root"] = root_id
-                    for sub in ("bin", "models", "loras"):
-                        self.folder_ids[sub] = self.ensure_folder(sub, parent_id=root_id)
-
-                def find_file(self, folder_key, filename):
-                    pid = self.folder_ids.get(folder_key)
-                    if not pid:
-                        return None
-                    safe_fn = filename.replace("'", "\\\\'")
-                    q = urllib.parse.quote(f"name='{{safe_fn}}' and '{{pid}}' in parents and trashed=false")
-                    res = self._json_req(f"https://www.googleapis.com/drive/v3/files?q={{q}}&fields=files(id,name,size)&pageSize=1")
-                    files = res.get("files") or []
-                    return files[0] if files else None
-
-                def download_file(self, folder_key, filename, dst_path):
-                    info = self.find_file(folder_key, filename)
-                    if not info or not info.get("id"):
-                        return False
-                    url = f"https://www.googleapis.com/drive/v3/files/{{info['id']}}?alt=media"
-                    req = urllib.request.Request(url, headers=self._headers())
-                    tmp = Path(dst_path).with_suffix(Path(dst_path).suffix + ".drvpart")
-                    with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as out:
-                        shutil.copyfileobj(resp, out, 1024 * 1024)
-                    os.replace(tmp, dst_path)
-                    return True
-
-                def upload_file(self, folder_key, filename, src_path):
-                    pid = self.folder_ids.get(folder_key)
-                    if not pid or not Path(src_path).is_file():
-                        return False
-                    existing = self.find_file(folder_key, filename)
-                    file_size = Path(src_path).stat().st_size
-                    init_url = (
-                        f"https://www.googleapis.com/upload/drive/v3/files/{{existing['id']}}?uploadType=resumable"
-                        if existing else
-                        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
-                    )
-                    method = "PATCH" if existing else "POST"
-                    meta = {{"name": filename}} if existing else {{"name": filename, "parents": [pid]}}
-                    init_req = urllib.request.Request(
-                        init_url,
-                        data=json.dumps(meta).encode("utf-8"),
-                        headers=self._headers({{"Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Length": str(file_size)}}),
-                        method=method,
-                    )
-                    with urllib.request.urlopen(init_req, timeout=30) as resp:
-                        upload_uri = resp.headers.get("Location")
-                    if not upload_uri or file_size <= 0:
-                        return False
-                    chunk_size = 8 * 1024 * 1024
-                    offset = 0
-                    with open(src_path, "rb") as fh:
-                        while offset < file_size:
-                            chunk = fh.read(chunk_size)
-                            if not chunk:
-                                break
-                            end = offset + len(chunk) - 1
-                            put_req = urllib.request.Request(
-                                upload_uri,
-                                data=chunk,
-                                headers={{
-                                    "Content-Length": str(len(chunk)),
-                                    "Content-Range": f"bytes {{offset}}-{{end}}/{{file_size}}",
-                                    "Content-Type": "application/octet-stream",
-                                }},
-                                method="PUT",
-                            )
-                            try:
-                                with urllib.request.urlopen(put_req, timeout=300) as put_resp:
-                                    if put_resp.status in (200, 201):
-                                        return True
-                            except urllib.error.HTTPError as he:
-                                if he.code == 308:
-                                    offset += len(chunk)
-                                    continue
-                                raise
-                            offset += len(chunk)
-                    return True
 
             def init_drive_client():
                 if not CFG.get("drive_cache_enabled") or not DRIVE_AUTH_FILE.is_file():
@@ -454,11 +338,11 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         fname += ".safetensors"
                     dst = target_dir / fname
                     if dst.is_file() and dst.stat().st_size >= min_bytes:
-                        return dst
+                        return dst, None
                     if drive_cli:
                         with contextlib.suppress(Exception):
                             if drive_cli.download_file("models", fname, dst):
-                                return dst
+                                return dst, None
                     headers = {{"User-Agent": "ColabImageStudio/1.0"}}
                     civitai_key = str(CFG.get("civitai_api_key") or "").strip()
                     url = direct_url
@@ -466,7 +350,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         sep = "&" if "?" in url else "?"
                         url = f"{{url}}{{sep}}token={{civitai_key}}"
                     req = urllib.request.Request(url, headers=headers)
-                    tmp = dst.with_suffix(dst.suffix + ".part")
+                    tmp = dst.with_suffix(dst.suffix + f".{{threading.get_ident()}}.part")
                     with urllib.request.urlopen(req, timeout=600) as resp:
                         ctype = str(resp.headers.get("Content-Type") or "").lower()
                         if "text/html" in ctype or "application/xhtml" in ctype:
@@ -482,38 +366,55 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                             tmp.unlink()
                         raise RuntimeError(f"下载的模型文件过小（{{sz}} 字节），疑似下载被拦截或链接失效")
                     os.replace(tmp, dst)
-                    if drive_cli and dst.stat().st_size < 4 * 1024 * 1024 * 1024:
-                        with contextlib.suppress(Exception):
-                            drive_cli.upload_file("models", fname, dst)
-                    return dst
+                    upload_item = None
+                    if drive_cli and dst.stat().st_size <= DRIVE_MAX_UPLOAD_BYTES:
+                        upload_item = {{"folder_key": "models", "filename": fname, "src_path": str(dst)}}
+                    return dst, upload_item
 
                 if not repo or not filename:
-                    return None
+                    return None, None
                 safe_name = Path(filename).name if keep_basename else filename.replace("/", "_")
                 dst = target_dir / safe_name
                 if dst.is_file() and dst.stat().st_size >= min_bytes:
-                    return dst
-                if drive_cli:
+                    return dst, None
+                # Public HuggingFace repos download dramatically faster via multi-threaded hf_transfer than single-stream Drive REST.
+                hf_failed = False
+                if min_bytes >= 1024 * 1024 and importlib.util.find_spec("hf_transfer") is None:
+                    with contextlib.suppress(Exception):
+                        run_cmd([sys.executable, "-m", "pip", "install", "-q", "hf_transfer"], check=False)
+                if importlib.util.find_spec("hf_transfer") is not None:
+                    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+                try:
+                    try:
+                        import huggingface_hub
+                    except ImportError:
+                        run_cmd([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"])
+                        import huggingface_hub
+                    token = str(CFG.get("hf_token") or "").strip() or None
+                    hf_cache = target_dir / f"_hf_cache_{{threading.get_ident()}}"
+                    local_file = huggingface_hub.hf_hub_download(
+                        repo_id=repo,
+                        filename=filename,
+                        local_dir=str(hf_cache),
+                        token=token,
+                    )
+                    tmp_dst = dst.with_suffix(dst.suffix + f".{{threading.get_ident()}}.mv")
+                    shutil.move(str(local_file), str(tmp_dst))
+                    os.replace(tmp_dst, dst)
+                    with contextlib.suppress(Exception):
+                        shutil.rmtree(hf_cache, ignore_errors=True)
+                except Exception:
+                    hf_failed = True
+                if hf_failed and drive_cli:
                     with contextlib.suppress(Exception):
                         if drive_cli.download_file("models", safe_name, dst):
-                            return dst
-                try:
-                    import huggingface_hub
-                except ImportError:
-                    run_cmd([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"])
-                    import huggingface_hub
-                token = str(CFG.get("hf_token") or "").strip() or None
-                local_file = huggingface_hub.hf_hub_download(
-                    repo_id=repo,
-                    filename=filename,
-                    local_dir=str(target_dir / "_hf_cache"),
-                    token=token,
-                )
-                shutil.copy2(local_file, dst)
-                if drive_cli and dst.stat().st_size < 4 * 1024 * 1024 * 1024:
-                    with contextlib.suppress(Exception):
-                        drive_cli.upload_file("models", safe_name, dst)
-                return dst
+                            return dst, None
+                if hf_failed and (not dst.is_file() or dst.stat().st_size < min_bytes):
+                    raise RuntimeError(f"无法从 HuggingFace 或 Drive 缓存获取资产: {{repo}}/{{filename}}")
+                upload_item = None
+                if drive_cli and dst.stat().st_size <= DRIVE_MAX_UPLOAD_BYTES:
+                    upload_item = {{"folder_key": "models", "filename": safe_name, "src_path": str(dst)}}
+                return dst, upload_item
 
             def main():
                 try:
@@ -532,38 +433,51 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     loras_dir.mkdir(parents=True, exist_ok=True)
 
                     spec = CFG.get("model_spec") or {{}}
-                    write_status("downloading_model", "正在拉取/校验模型权重（命中 Drive 缓存将免重下）...", 40)
                     mode = spec.get("mode", "diffusion_model")
-                    tokenizer_path = None
-                    llm_vision_path = None
+                    tasks = []
                     if mode == "checkpoint":
-                        model_path = download_asset(
-                            spec.get("checkpoint_repo"),
-                            spec.get("checkpoint_file"),
-                            spec.get("checkpoint_url", ""),
-                            models_dir,
-                            drive_cli,
-                            preferred_name=spec.get("checkpoint_filename", ""),
-                        )
-                        vae_path = None
-                        llm_path = None
+                        tasks.append(("main", "主权重", spec.get("checkpoint_repo"), spec.get("checkpoint_file"), spec.get("checkpoint_url", ""), models_dir, 1024 * 1024, False, spec.get("checkpoint_filename", "")))
                     else:
-                        model_path = download_asset(
-                            spec.get("diffusion_repo"),
-                            spec.get("diffusion_file"),
-                            spec.get("diffusion_url", ""),
-                            models_dir,
-                            drive_cli,
-                            preferred_name=spec.get("diffusion_filename", ""),
-                        )
-                        write_status("downloading_model", "主权重就绪，正在拉取 VAE / 文本编码器与词表...", 58)
-                        vae_path = download_asset(spec.get("vae_repo"), spec.get("vae_file"), spec.get("vae_url", ""), models_dir, drive_cli)
-                        llm_path = download_asset(spec.get("llm_repo"), spec.get("llm_file"), spec.get("llm_url", ""), models_dir, drive_cli)
-                        tokenizer_path = download_asset(spec.get("tokenizer_repo"), spec.get("tokenizer_file"), spec.get("tokenizer_url", ""), models_dir, drive_cli, min_bytes=1024)
-                        llm_vision_path = download_asset(spec.get("llm_vision_repo"), spec.get("llm_vision_file"), spec.get("llm_vision_url", ""), models_dir, drive_cli)
+                        tasks.append(("main", "主权重", spec.get("diffusion_repo"), spec.get("diffusion_file"), spec.get("diffusion_url", ""), models_dir, 1024 * 1024, False, spec.get("diffusion_filename", "")))
+                        if spec.get("vae_repo") or spec.get("vae_url"):
+                            tasks.append(("vae", "VAE", spec.get("vae_repo"), spec.get("vae_file"), spec.get("vae_url", ""), models_dir, 1024 * 1024, False, ""))
+                        if spec.get("llm_repo") or spec.get("llm_url"):
+                            tasks.append(("llm", "文本编码器", spec.get("llm_repo"), spec.get("llm_file"), spec.get("llm_url", ""), models_dir, 1024 * 1024, False, ""))
+                        if spec.get("tokenizer_repo") or spec.get("tokenizer_url"):
+                            tasks.append(("tokenizer", "词表", spec.get("tokenizer_repo"), spec.get("tokenizer_file"), spec.get("tokenizer_url", ""), models_dir, 1024, False, ""))
+                        if spec.get("llm_vision_repo") or spec.get("llm_vision_url"):
+                            tasks.append(("llm_vision", "视觉投影", spec.get("llm_vision_repo"), spec.get("llm_vision_file"), spec.get("llm_vision_url", ""), models_dir, 1024 * 1024, False, ""))
                         if spec.get("edit_lora_repo") and spec.get("edit_lora_file"):
-                            write_status("downloading_model", "正在拉取内置改图 HQ LoRA...", 70)
-                            download_asset(spec.get("edit_lora_repo"), spec.get("edit_lora_file"), spec.get("edit_lora_url", ""), loras_dir, drive_cli, keep_basename=True)
+                            tasks.append(("edit_lora", "改图 LoRA", spec.get("edit_lora_repo"), spec.get("edit_lora_file"), spec.get("edit_lora_url", ""), loras_dir, 1024 * 1024, True, ""))
+
+                    write_status("downloading_model", f"正在并行拉取/校验 {{len(tasks)}} 个模型资产（命中 Drive 缓存免重下）...", 40)
+                    resolved = {{}}
+                    pending_uploads = []
+                    done_labels = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, max(1, len(tasks)))) as pool:
+                        fut_map = {{
+                            pool.submit(download_asset, t[2], t[3], t[4], t[5], drive_cli, t[6], t[7], t[8]): (t[0], t[1])
+                            for t in tasks
+                        }}
+                        for fut in concurrent.futures.as_completed(fut_map):
+                            key, label = fut_map[fut]
+                            path_obj, up_item = fut.result()
+                            resolved[key] = path_obj
+                            if up_item:
+                                pending_uploads.append(up_item)
+                            done_labels.append(label)
+                            pct = 40 + int(32 * len(done_labels) / max(1, len(tasks)))
+                            write_status("downloading_model", f"并行下载模型资产中（{{len(done_labels)}}/{{len(tasks)}} 已就绪：{{'、'.join(done_labels)}}）...", pct)
+
+                    model_path = resolved.get("main")
+                    vae_path = resolved.get("vae")
+                    llm_path = resolved.get("llm")
+                    tokenizer_path = resolved.get("tokenizer")
+                    llm_vision_path = resolved.get("llm_vision")
+
+                    if pending_uploads and drive_cli and DRIVE_AUTH_FILE.is_file():
+                        with contextlib.suppress(Exception):
+                            spawn_async_drive_uploader(WORK_DIR, pending_uploads, DRIVE_AUTH_FILE, DRIVE_MAX_UPLOAD_BYTES)
 
                     if not model_path or not Path(model_path).is_file():
                         raise RuntimeError("未找到可用的主模型权重文件")
@@ -661,6 +575,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
             main()
         """)
+        return get_drive_rest_client_code() + "\n" + body
 
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
         port = int(plan.get("sd_server_port") or 8088)
@@ -679,7 +594,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "negative_prompt": req.negative_prompt or "",
             "seed": int(req.seed),
             "sample_params": {
-                "steps": int(req.steps),
+                "sample_steps": int(req.steps),
                 "sample_method": sampler,
                 "guidance": {"txt_cfg": float(req.cfg_scale)},
             },
@@ -738,14 +653,44 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     headers={{"Content-Type": f"multipart/form-data; boundary={{boundary}}"}},
                     method="POST",
                 )
-                with urllib.request.urlopen(http_req, timeout=600) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                import re, threading
+                log_file = Path("/content/colab_image_studio/sd_server.log")
+                log_start = log_file.stat().st_size if log_file.is_file() else 0
+                hb_stop = threading.Event()
+                def _hb():
+                    while not hb_stop.wait(15.0):
+                        print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
+                threading.Thread(target=_hb, daemon=True).start()
+                try:
+                    with urllib.request.urlopen(http_req, timeout=600) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                finally:
+                    hb_stop.set()
+                actual_steps = None
+                ec_skipped = None
+                if log_file.is_file():
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                        lf.seek(log_start)
+                        delta = lf.read()
+                    ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-", delta)
+                    if ms:
+                        actual_steps = int(ms[-1][1])
+                    me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)
+                    if me:
+                        ec_skipped = int(me.group(1))
                 items = data.get("data") or []
                 if not items or not items[0].get("b64_json"):
                     raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
                 img_bytes = base64.b64decode(items[0]["b64_json"])
                 out_path = Path({remote_out_path!r})
                 out_path.parent.mkdir(parents=True, exist_ok=True)
+                now_ts = time.time()
+                for old_p in out_path.parent.glob("out_*.png"):
+                    try:
+                        if old_p != out_path and (now_ts - old_p.stat().st_mtime) > 180:
+                            old_p.unlink()
+                    except OSError:
+                        pass
                 out_path.write_bytes(img_bytes)
                 print("IMAGE_GEN_RESULT:" + json.dumps({{
                     "ok": True,
@@ -753,6 +698,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     "bytes": len(img_bytes),
                     "elapsed_sec": round(time.time() - t0, 2),
                     "seed": items[0].get("seed", spec.get("seed", -1)),
+                    "actual_steps": actual_steps,
+                    "easycache_skipped": ec_skipped,
                 }}, ensure_ascii=False))
             """)
 
@@ -769,7 +716,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         }
         req_json = json.dumps(payload, ensure_ascii=False)
         return textwrap.dedent(f"""\
-            import base64, json, time, urllib.request
+            import base64, json, re, threading, time, urllib.request
             from pathlib import Path
 
             t0 = time.time()
@@ -777,14 +724,43 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             url = "http://127.0.0.1:{port}/v1/images/generations"
             body = json.dumps(payload).encode("utf-8")
             http_req = urllib.request.Request(url, data=body, headers={{"Content-Type": "application/json"}}, method="POST")
-            with urllib.request.urlopen(http_req, timeout=600) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            log_file = Path("/content/colab_image_studio/sd_server.log")
+            log_start = log_file.stat().st_size if log_file.is_file() else 0
+            hb_stop = threading.Event()
+            def _hb():
+                while not hb_stop.wait(15.0):
+                    print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
+            threading.Thread(target=_hb, daemon=True).start()
+            try:
+                with urllib.request.urlopen(http_req, timeout=600) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            finally:
+                hb_stop.set()
+            actual_steps = None
+            ec_skipped = None
+            if log_file.is_file():
+                with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                    lf.seek(log_start)
+                    delta = lf.read()
+                ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-", delta)
+                if ms:
+                    actual_steps = int(ms[-1][1])
+                me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)
+                if me:
+                    ec_skipped = int(me.group(1))
             items = data.get("data") or []
             if not items or not items[0].get("b64_json"):
                 raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
             img_bytes = base64.b64decode(items[0]["b64_json"])
             out_path = Path({remote_out_path!r})
             out_path.parent.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            for old_p in out_path.parent.glob("out_*.png"):
+                try:
+                    if old_p != out_path and (now_ts - old_p.stat().st_mtime) > 180:
+                        old_p.unlink()
+                except OSError:
+                    pass
             out_path.write_bytes(img_bytes)
             print("IMAGE_GEN_RESULT:" + json.dumps({{
                 "ok": True,
@@ -792,6 +768,8 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 "bytes": len(img_bytes),
                 "elapsed_sec": round(time.time() - t0, 2),
                 "seed": items[0].get("seed", payload.get("seed", -1)),
+                "actual_steps": actual_steps,
+                "easycache_skipped": ec_skipped,
             }}, ensure_ascii=False))
         """)
 
