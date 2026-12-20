@@ -1,0 +1,294 @@
+"""Prompt active guard & risk inspection helpers (single source of truth for backend)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+STANDARD_RATIO_SIZES: Dict[str, Tuple[int, int]] = {
+    "1:1": (1024, 1024),
+    "3:4": (896, 1152),
+    "4:3": (1152, 896),
+    "16:9": (1280, 768),
+    "9:16": (768, 1280),
+}
+
+_INLINE_NEG_HEADER_RE = re.compile(
+    r"(?im)^[ \t#*>\-\[\]【】]*(?:NEGATIVE[ \t]*PROMPT|NEGATIVE|负向提示词|负面提示词|反向提示词)[ \t]*[:：][ \t]*\r?\n?"
+)
+_LEADING_PROMPT_HEADER_RE = re.compile(
+    r"(?i)^[ \t\r\n#*>\-\[\]【】]*(?:POSITIVE[ \t]*PROMPT|PROMPT|正向提示词|正面提示词)[ \t]*[:：][ \t]*\r?\n?"
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_INLINE_NEGATED_ANATOMY_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:no|without|avoid|free[ \t]+of|never)[ \t]+(?:(?:any|more)[ \t]+)?(?:extra|duplicated|malformed|deformed|missing|cropped|fused|mutated|bad|broken)[ \t]+(?:legs?|thighs?|arms?|limbs?|hands?|fingers?|digits?|feet|foot|toes?|anatomy)\b"
+    r"|(?:不要|避免|禁止|不能有|切忌|去除|无)\s*(?:多余|重复|三条|多出|畸形|残缺|错误|融合)(?:的)?(?:腿|大腿|手臂|胳膊|手|手指|脚|脚趾|肢体)"
+    r")"
+)
+
+_RATIO_CTX = (
+    r"(?:vertical|horizontal|portrait|landscape|aspect[ \t]*ratio|ratio|composition|framing|wallpaper|"
+    r"竖图|竖版|竖屏|横图|横屏|横版|宽屏|方图|壁纸|画幅|比例)"
+)
+_RATIO_TOKEN = r"(9[ \t]*[:：][ \t]*16|16[ \t]*[:：][ \t]*9|3[ \t]*[:：][ \t]*4|4[ \t]*[:：][ \t]*3|1[ \t]*[:：][ \t]*1)"
+_ASPECT_CTX_BEFORE_RE = re.compile(rf"(?i){_RATIO_CTX}[^\n.;；。]{{0,24}}(?<![\d:]){_RATIO_TOKEN}(?![\d:])")
+_ASPECT_CTX_AFTER_RE = re.compile(rf"(?i)(?<![\d:]){_RATIO_TOKEN}(?![\d:])[^\n.;；。]{{0,24}}{_RATIO_CTX}")
+
+_COMPLEX_POSE_RE = re.compile(
+    r"(?i)(?:one[ \t]+leg[\s\S]{0,120}(?:other|second)|crossed[ \t]+legs?|legs?[ \t]+crossed|"
+    r"thigh[ \t]+slit|high[ \t]+slit|asymmetric[ \t]+slit|高开衩|开衩|交叉腿|翘二郎腿|叠腿|双腿交叉|两腿交叠)"
+)
+_LIMB_ANCHOR_RE = re.compile(
+    r"(?i)(?:strictly[ \t]+two[ \t]+legs|two[ \t]+legs[ \t]+(?:total|only|visible)|only[ \t]+two[ \t]+legs|"
+    r"严格保持两条腿|两条腿清晰分离|仅两条腿|恰好两条腿)"
+)
+
+
+def strip_leading_prompt_label(prompt: str) -> Tuple[str, bool]:
+    """Strip a standalone leading `PROMPT:` / `正向提示词：` header from the very start."""
+    raw = str(prompt or "")
+    m = _LEADING_PROMPT_HEADER_RE.match(raw)
+    if not m:
+        return raw, False
+    return raw[m.end() :].lstrip("\r\n"), True
+
+
+def strip_inline_sections(prompt: str) -> Dict[str, Any]:
+    """Detect and split inline `NEGATIVE PROMPT:` block and leading `PROMPT:` header."""
+    raw = str(prompt or "")
+    neg_match = _INLINE_NEG_HEADER_RE.search(raw)
+    has_inline_neg = neg_match is not None
+    inline_neg_text = ""
+    positive_part = raw
+    if neg_match is not None:
+        positive_part = raw[: neg_match.start()].rstrip()
+        inline_neg_text = raw[neg_match.end() :].strip()
+    cleaned_pos, has_leading_label = strip_leading_prompt_label(positive_part)
+    return {
+        "positive_raw": positive_part,
+        "cleaned_prompt": cleaned_pos,
+        "has_inline_negative": has_inline_neg,
+        "inline_negative_text": inline_neg_text,
+        "has_leading_prompt_label": has_leading_label,
+    }
+
+
+def remove_negated_anatomy_phrases(prompt: str) -> Tuple[str, List[str]]:
+    """Remove matched negated-anatomy phrases from positive prompt text."""
+    raw = str(prompt or "")
+    matched = [m.group(0).strip() for m in _INLINE_NEGATED_ANATOMY_RE.finditer(raw) if m.group(0).strip()]
+    if not matched:
+        return raw, []
+    cleaned = _INLINE_NEGATED_ANATOMY_RE.sub("", raw)
+    cleaned = re.sub(r"[ \t]*[,，、][ \t]*(?=[,，、.。;；\r\n]|$)", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, list(dict.fromkeys(matched))
+
+
+def detect_declared_aspect_ratio(prompt: str) -> Optional[str]:
+    """Extract an aspect ratio explicitly paired with composition/framing keywords."""
+    text = str(prompt or "")
+    m = _ASPECT_CTX_BEFORE_RE.search(text)
+    if m:
+        raw_ratio = m.group(1)
+    else:
+        m2 = _ASPECT_CTX_AFTER_RE.search(text)
+        if not m2:
+            return None
+        raw_ratio = m2.group(1)
+    norm = re.sub(r"[ \t]*[:：][ \t]*", ":", raw_ratio)
+    return norm if norm in STANDARD_RATIO_SIZES else None
+
+
+def get_negative_risk(
+    *,
+    scenario: Optional[Dict[str, Any]],
+    negative_prompt: str,
+    cfg_scale: float,
+    mode: str,
+    cache_mode: str = "",
+) -> Optional[Dict[str, str]]:
+    """Classify negative prompt risk using the exact same thresholds across frontend & backend."""
+    neg_clean = str(negative_prompt or "").strip()
+    if not neg_clean:
+        return None
+    sc = scenario or {}
+    sc_title = str(sc.get("title") or sc.get("id") or "当前模型")
+    cjk_cnt = len(_CJK_RE.findall(neg_clean))
+    neg_parts = [p.strip() for p in re.split(r"[,，、;；\n]+", neg_clean) if p.strip()]
+
+    if mode == "edit":
+        return {
+            "severity": "warn",
+            "title": "指令改图模式建议清空负向词",
+            "message": f"指令改图模式下携带了非空负向词（{len(neg_clean)}字符），可能压制改图执行度，建议清空留白。",
+            "action": "clear_negative",
+        }
+    if str(sc.get("family") or "").lower() == "moss" and float(cfg_scale) > 1.2:
+        cjk_long = (cjk_cnt >= 6 and len(neg_parts) >= 3) or cjk_cnt >= 10
+        en_long = len(neg_clean) > 60 or len(neg_parts) >= 6
+        if cjk_long or en_long:
+            cache_note = "叠加 EasyCache " if str(cache_mode or "").lower() == "easycache" else ""
+            kind_label = f"较长中文负向词（{len(neg_clean)}字）" if cjk_long else f"较长负向词（{len(neg_clean)}字符）"
+            return {
+                "severity": "high",
+                "title": "MOSS 长负向词易导致画质崩坏",
+                "message": f"[{sc_title}] 当前携带{kind_label}（CFG {cfg_scale}），{cache_note}易出现灰白粉状噪点崩坏，强烈建议清空留白！",
+                "action": "clear_negative",
+            }
+    if str(sc.get("prompt_lang") or "") == "english_clip" and cjk_cnt > 0:
+        return {
+            "severity": "warn",
+            "title": "SDXL 不识别中文负向词",
+            "message": f"当前 SDXL 模型 [{sc_title}] 不识别中文负向词，建议改为英文标签或清空后使用预设。",
+            "action": "replace_sdxl_negative",
+        }
+    return None
+
+
+def analyze_prompt_risks(
+    prompt: str,
+    *,
+    negative_prompt: str = "",
+    scenario: Optional[Dict[str, Any]] = None,
+    width: int = 1024,
+    height: int = 1024,
+    cfg_scale: float = 1.0,
+    mode: str = "txt2img",
+    cache_mode: Optional[str] = None,
+    has_init_image: bool = False,
+) -> Dict[str, Any]:
+    """Run all active prompt safety checks without mutating user input."""
+    sc = scenario or {}
+    eff_cache = str(sc.get("cache_mode") or "") if cache_mode is None else str(cache_mode or "")
+    sections = strip_inline_sections(prompt)
+    pos_body = str(sections["cleaned_prompt"] or "")
+    issues: List[Dict[str, Any]] = []
+
+    if sections["has_inline_negative"]:
+        inline_neg = str(sections["inline_negative_text"] or "")
+        preview = (inline_neg[:72] + "…") if len(inline_neg) > 72 else inline_neg
+        issues.append({
+            "code": "inline_negative_block",
+            "severity": "high",
+            "title": "正向框混入了 NEGATIVE PROMPT 段落",
+            "message": (
+                f"检测到正向提示词内联了 NEGATIVE PROMPT 负向段（{preview or '空段落'}）。"
+                "自然语言模型会把其中的畸变词当作正向语义激活，易引发多腿/多指/畸形！"
+            ),
+            "action": "strip_inline_negative",
+            "payload": {"inline_negative_text": inline_neg},
+        })
+
+    if sections["has_leading_prompt_label"]:
+        issues.append({
+            "code": "leading_prompt_label",
+            "severity": "info",
+            "title": "开头含多余的 PROMPT: 标题前缀",
+            "message": "检测到首行包含 `PROMPT:` / `正向提示词：` 标题，建议剥离以减少无关词干扰。",
+            "action": "strip_leading_prompt",
+            "payload": {},
+        })
+
+    negated_hits = [m.group(0).strip() for m in _INLINE_NEGATED_ANATOMY_RE.finditer(pos_body) if m.group(0).strip()]
+    if negated_hits:
+        uniq = list(dict.fromkeys(negated_hits))
+        issues.append({
+            "code": "inline_negated_anatomy",
+            "severity": "warn",
+            "title": "正向词含否定式畸变短语",
+            "message": f"检测到「{'、'.join(uniq[:3])}」，扩散模型对否定式解剖词容易产生反向激活，建议移除。",
+            "action": "remove_negated_anatomy",
+            "payload": {"matches": uniq},
+        })
+
+    suggested_size: Optional[Dict[str, Any]] = None
+    if mode == "txt2img" or (mode in {"img2img", "inpaint", "edit"} and not has_init_image):
+        declared = detect_declared_aspect_ratio(pos_body)
+        if declared and width > 0 and height > 0:
+            tw, th = STANDARD_RATIO_SIZES[declared]
+            target_ar = tw / th
+            cur_ar = width / height
+            if abs(cur_ar - target_ar) / target_ar > 0.12:
+                suggested_size = {"ratio": declared, "width": tw, "height": th}
+                issues.append({
+                    "code": "aspect_ratio_mismatch",
+                    "severity": "info",
+                    "title": f"提示词画幅 ({declared}) 与当前分辨率不符",
+                    "message": f"提示词写了 {declared} 构图，但当前画幅是 {width}×{height}，空间压缩易影响全身/手脚比例。",
+                    "action": "apply_aspect_ratio",
+                    "payload": suggested_size,
+                })
+
+    if str(sc.get("prompt_lang") or "") == "english_clip" and _CJK_RE.search(pos_body):
+        issues.append({
+            "code": "sdxl_cjk_prompt",
+            "severity": "warn",
+            "title": "SDXL 模型不识别中文提示词",
+            "message": f"当前模型 [{sc.get('title') or sc.get('id') or 'SDXL'}] 仅识别英文标签，建议点击「一键优化提示词」转英文。",
+            "action": "optimize_to_english",
+            "payload": {},
+        })
+
+    neg_risk = get_negative_risk(
+        scenario=sc,
+        negative_prompt=negative_prompt,
+        cfg_scale=cfg_scale,
+        mode=mode,
+        cache_mode=eff_cache,
+    )
+    if neg_risk:
+        issues.append({
+            "code": "negative_prompt_risk",
+            "severity": neg_risk["severity"],
+            "title": neg_risk["title"],
+            "message": neg_risk["message"],
+            "action": neg_risk["action"],
+            "payload": {},
+        })
+
+    if (
+        mode == "txt2img"
+        and eff_cache.lower() == "easycache"
+        and _COMPLEX_POSE_RE.search(pos_body)
+        and not _LIMB_ANCHOR_RE.search(pos_body)
+    ):
+        is_cjk = len(_CJK_RE.findall(pos_body)) >= max(6, len(pos_body) // 12)
+        anchor_text = (
+            "严格保持两条腿与两条手臂，肢体自然清晰分离无多余融合畸变。"
+            if is_cjk
+            else "Strictly two legs and two arms visible, anatomically accurate limbs, clearly separated."
+        )
+        issues.append({
+            "code": "easycache_complex_pose",
+            "severity": "info",
+            "title": "EasyCache 下高遮挡姿势易出多肢",
+            "message": "当前开启了 EasyCache 跳步缓存，且提示词含高开衩/双腿交叠等强遮挡姿势，建议补充肢体数量锚定句。",
+            "action": "append_limb_anchor",
+            "payload": {"anchor_text": anchor_text},
+        })
+
+    code_rank = {
+        "inline_negative_block": 0,
+        "negative_prompt_risk": 1,
+        "sdxl_cjk_prompt": 20,
+        "inline_negated_anatomy": 21,
+        "aspect_ratio_mismatch": 30,
+        "easycache_complex_pose": 31,
+        "leading_prompt_label": 40,
+    }
+    sev_rank = {"high": 0, "warn": 1, "info": 2}
+    issues.sort(key=lambda it: (sev_rank.get(it["severity"], 9), code_rank.get(it["code"], 99)))
+    has_high = any(it["severity"] == "high" for it in issues)
+    return {
+        "issues": issues,
+        "has_high_risk": has_high,
+        "has_inline_negative": sections["has_inline_negative"],
+        "inline_negative_text": sections["inline_negative_text"],
+        "stripped_prompt": sections["cleaned_prompt"],
+        "has_leading_prompt_label": sections["has_leading_prompt_label"],
+        "suggested_size": suggested_size,
+    }

@@ -30,6 +30,7 @@ try:
         get_scenario,
         list_scenarios,
     )
+    from ..core.prompt_guard import analyze_prompt_risks
     from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
@@ -45,6 +46,7 @@ except (ImportError, ValueError):
         get_scenario,
         list_scenarios,
     )
+    from core.prompt_guard import analyze_prompt_risks  # type: ignore
     from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection  # type: ignore
     from core.storage_utils import atomic_write_json  # type: ignore
 
@@ -467,12 +469,33 @@ def build_studio_router(
         triggered = bool(runtime_mgr.trigger_retry_now()) if hasattr(runtime_mgr, "trigger_retry_now") else False
         return {"ok": True, "triggered": triggered, "status": runtime_mgr.get_public_status()}
 
+    @router.post("/api/prompt/inspect")
+    def api_prompt_inspect(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        st_cur = runtime_mgr.get_public_status()
+        sid = str(body.get("scenario_id") or (st_cur.get("scenario_id") if st_cur.get("ready") else "") or cfg.get("active_scenario") or get_default_scenario_id())
+        sc = get_scenario(sid)
+        eff_cache = str(st_cur.get("cache_mode") if (st_cur.get("ready") and st_cur.get("scenario_id") == sid and "cache_mode" in st_cur) else (sc.get("cache_mode") or ""))
+        result = analyze_prompt_risks(
+            str(body.get("prompt") or ""),
+            negative_prompt=str(body.get("negative_prompt") or ""),
+            scenario=sc,
+            width=int(body.get("width") or 1024),
+            height=int(body.get("height") or 1024),
+            cfg_scale=float(body.get("cfg_scale") if body.get("cfg_scale") is not None else (sc.get("default_cfg") if sc.get("default_cfg") is not None else 1.0)),
+            mode=str(body.get("mode") or "txt2img"),
+            cache_mode=eff_cache,
+            has_init_image=bool(body.get("has_init_image")),
+        )
+        return {"ok": True, **result}
+
     @router.post("/api/generate")
     def api_generate(body: GenerateBody) -> Dict[str, Any]:
         if body.mode != "comfy_workflow" and not body.prompt.strip():
             raise HTTPException(status_code=400, detail="请输入正向提示词（Prompt）")
         if body.mode in {"img2img", "inpaint", "edit"} and not (body.init_image_b64 or "").strip():
             raise HTTPException(status_code=400, detail=f"模式 [{body.mode}] 必须提供参考底图（init_image_b64）")
+        gen_warnings: List[str] = []
         if body.mode in {"txt2img", "img2img", "inpaint", "edit"}:
             st_cur = runtime_mgr.get_public_status()
             active_sid = str((st_cur.get("scenario_id") if st_cur.get("ready") else "") or cfg.get("active_scenario") or get_default_scenario_id())
@@ -484,26 +507,23 @@ def build_studio_router(
                     status_code=400,
                     detail=f"当前模型 [{active_sc.get('title') or active_sid}] 不支持 [{body.mode}] 模式。{hint}",
                 )
-            neg_clean = (body.negative_prompt or "").strip()
-            if neg_clean:
-                if body.mode == "edit":
-                    runtime_mgr.append_log(
-                        f"⚠️ 风险提醒：指令改图模式下携带了非空负向词（{len(neg_clean)}字符），可能压制改图执行度，建议清空留白。",
-                        level="warn",
-                    )
-                elif str(active_sc.get("family") or "").lower() == "moss" and float(body.cfg_scale) > 1.2:
-                    cjk_cnt = sum(1 for ch in neg_clean if "\u4e00" <= ch <= "\u9fff")
-                    neg_parts = [p.strip() for p in neg_clean.replace("，", ",").replace("、", ",").replace("；", ",").replace(";", ",").replace("\n", ",").split(",") if p.strip()]
-                    cjk_long = (cjk_cnt >= 6 and len(neg_parts) >= 3) or cjk_cnt >= 10
-                    en_long = len(neg_clean) > 60 or len(neg_parts) >= 6
-                    if cjk_long or en_long:
-                        eff_cache_mode = str(st_cur.get("cache_mode") if (st_cur.get("ready") and "cache_mode" in st_cur) else (active_sc.get("cache_mode") or "")).lower()
-                        cache_note = "叠加 EasyCache " if eff_cache_mode == "easycache" else ""
-                        kind_label = f"较长中文负向词（{len(neg_clean)}字）" if cjk_long else f"较长负向词（{len(neg_clean)}字符）"
-                        runtime_mgr.append_log(
-                            f"⚠️ 风险提醒：[{active_sc.get('title') or active_sid}] 当前携带{kind_label}（CFG {body.cfg_scale}），{cache_note}易出现灰白粉状噪点崩坏，建议留空。",
-                            level="warn",
-                        )
+            eff_cache_mode = str(st_cur.get("cache_mode") if (st_cur.get("ready") and "cache_mode" in st_cur) else (active_sc.get("cache_mode") or ""))
+            risk_report = analyze_prompt_risks(
+                body.prompt,
+                negative_prompt=body.negative_prompt,
+                scenario=active_sc,
+                width=body.width,
+                height=body.height,
+                cfg_scale=float(body.cfg_scale),
+                mode=body.mode,
+                cache_mode=eff_cache_mode,
+                has_init_image=bool((body.init_image_b64 or "").strip()),
+            )
+            for issue in risk_report["issues"]:
+                if issue["severity"] in {"high", "warn"}:
+                    msg = f"⚠️ 风险提醒：{issue['message']}"
+                    gen_warnings.append(issue["message"])
+                    runtime_mgr.append_log(msg, level="warn")
         req = GenerateRequest(
             prompt=body.prompt,
             negative_prompt=body.negative_prompt,
@@ -539,7 +559,7 @@ def build_studio_router(
             runtime_mgr.generate_images(req, on_image=_on_img)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return {"ok": True, "items": saved_records}
+        return {"ok": True, "items": saved_records, "warnings": gen_warnings}
 
     @router.get("/api/gallery")
     def api_gallery(

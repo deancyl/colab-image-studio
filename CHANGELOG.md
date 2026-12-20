@@ -4,6 +4,46 @@
 
 ---
 
+## v1.2.1 (2026-12-21)
+
+> 本版聚焦 **「提示词输入后主动防护」**：针对实测中把带 `NEGATIVE PROMPT:` 的长英文模板粘进正向框并搭配 `3:4` 画幅 + `EasyCache` 导致“3 条大腿收束成 2 只脚”的典型翻车链路，构建 **输入即检 → 实时提示条 → 一键修复（可撤销） → 仅高危项生成前弹窗拦截 → 后端日志/`warnings` 安全网** 五层防护，绝不静默篡改用户输入。
+
+### 1. 实时主动防护条 `#promptGuardBar`（零打扰 + 一键修复可撤销）
+- **大白话**：
+  - 现在粘贴或输入提示词后不用等出废图才知道有问题，输入框下方会立刻给出最多 2 条最关键的风险卡片（其余自动折叠成 `+N 条次要建议`）：
+    - **混入 `NEGATIVE PROMPT:` 段落（高危）**：比如从 ChatGPT / Claude / Civitai 整段复制时把 `duplicated limbs / malformed feet` 塞进了正向框，会立刻醒目提示并提供 **「一键剥离（推荐）」**（SDXL 模型额外提供 **「移入负向框」**）。
+    - **画幅与提示词不符**：提示词写了 `Vertical 9:16 composition` 但滑块停在 `3:4 (768×1024)` 时，提示 **「切至 9:16」** 一键同步尺寸（`768×1280`）。
+    - **SDXL 写中文**：不再等到点「生成」才弹窗提醒，输入时就提示并支持 **「一键转英文」**。
+    - **否定式畸变散词 / `EasyCache` 高遮挡姿势 / 首行 `PROMPT:` 前缀**：分别支持一键移除、一键补充「严格保持两条腿」数量锚定句、以及剥离多余标题前缀。
+  - 所有一键修复都带 **「↩ 撤销修复」** 快照，点一下无损还原；不想要某条提醒也可点 **「忽略」**。
+- **技术细节**：
+  - `src/static/index.html`、`src/static/styles.css`、`src/static/app.js`：新增 `#promptGuardBar`（纯 `createElement` + `textContent` 防 XSS，静态资源破缓存升至 `?v=1.2.1`）、`paste` 事件零延迟触发与 `oninput` `120ms` 防抖、`state.lastPromptBeforeGuardFix` 撤销快照与 `state.dismissedGuardKeys` 指纹忽略集合。
+  - 前端纯函数 `inspectPromptRisks()` 与后端 `src/core/prompt_guard.py` 规则 100% 同源，并使用统一细分优先级 `code_rank`（保证 `aspect_ratio_mismatch` 优先于轻微的 `leading_prompt_label` 展示，防止关键画幅建议被折叠）。
+  - `btnUndoOptimize` 与 `btnFillNegPreset` 同步补调 `renderPromptGuard()`，保证护盾条与负向词状态三态一致。
+
+### 2. 高危项生成前拦截弹窗 `#promptGuardModal`
+- **大白话**：
+  - 只有真正容易导致炸图或严重畸变的 **高危项**（正向框内联 `NEGATIVE PROMPT:`、MOSS 高 CFG 下带长负向词）才会在点「开始生成图像」时弹出三选一确认框：**「一键修复并继续生成」**（默认焦点）、**「仍然原样生成」**、**「取消返回修改」**。
+  - 普通提示（画幅建议、姿势提示、前缀等）**绝不弹窗**，不影响日常连抽体验。
+- **技术细节**：
+  - `#promptGuardModal` 基于原生 `<dialog>` 封装 `promptGuardConfirmHighRisk()` Promise 交互，兼容 ESC 取消与无 `showModal()` 轻量测试环境平滑回退；普通 `warn`/`info` 仍走非阻塞 `toast`。
+
+### 3. 后端同源检测引擎、优化器清洗与 API 安全网
+- **大白话**：
+  - 如果把带 `NEGATIVE PROMPT:` 的长文直接点「🪄 一键优化提示词」，后台会自动把负向段剥离干净再送去扩写，并在说明里明确提醒，不会再把畸变词当成画面内容越扩越多。
+  - 直接通过接口调用 `/api/generate` 或 OpenAI 兼容 `/v1/images/*` 时，后台同样会记风险告警日志并返回 `warnings` 数组，**但绝不偷偷改写你的原始 `prompt`**。
+- **技术细节**：
+  - 新增零外部依赖纯函数模块 `src/core/prompt_guard.py`：提供 `strip_inline_sections()`、`remove_negated_anatomy_phrases()`、`detect_declared_aspect_ratio()`、`get_negative_risk()`、`analyze_prompt_risks()`；正则严格限定边界（`negative space`、`negative film`、`clock showing 9:16`、`no makeup`、`sign reads: PROMPT:` 均零误伤）。
+  - `src/core/prompt_optimizer.py`：`optimize_prompt()` 入口复用 `strip_inline_sections()`，清洗后注入 `warnings` 与 `notes`。
+  - `src/routers/studio_router.py` & `src/routers/openai_images_router.py`：收口原有负向检查为 `analyze_prompt_risks()`；`/api/generate` 响应新增可选字段 `warnings: List[str]`；新增只读接口 `POST /api/prompt/inspect`；`/v1/images/generations` 与 `/v1/images/edits` 写入 `warn` 日志并保持 OpenAI 协议 100% 兼容。
+  - `src/main.py`：`APP_VERSION` 升至 **`1.2.1`**。
+
+### 4. 自动化验证（含真实事故样本与 Node.js VM 前端测试）
+- **大白话**：新增专门的「三条腿事故样本」回归测试、5 组正常句子零误伤测试和前端真实按钮交互测试，确认所有保护逻辑真有效且不乱报警。
+- **技术细节**：新增 [tests/test_v121_prompt_active_guard.py](tests/test_v121_prompt_active_guard.py)，全量单元测试 **`70/70 PASS`（5.216s）**、`python -W error -m py_compile` **0 警告**、`node --check src/static/app.js` **PASS**。
+
+---
+
 ## v1.2.0 (2026-12-20)
 
 > 本版为全面架构治理与 UX 收敛大版本：彻底解决「指令改图错用模型」「MOSS 长中文负向词崩图」「改界面误劝杀 GPU」等系统性断层，接入 **OpenRouter / Venice.ai** 云端无审查 LLM 优化器预设（保留本地离线回退），并补齐 **13 项行为级与 Node.js VM 前端回归测试**（全量 **`64/64 PASS`**）。

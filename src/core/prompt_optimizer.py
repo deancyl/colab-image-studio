@@ -8,6 +8,11 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from .prompt_guard import strip_inline_sections
+except (ImportError, ValueError):
+    from core.prompt_guard import strip_inline_sections  # type: ignore
+
 STYLE_PRESETS: Dict[str, Dict[str, str]] = {
     "auto": {
         "label": "自动跟随模型",
@@ -709,19 +714,29 @@ def optimize_prompt(
     """Unified optimizer entrypoint: try Track B (OpenAI-compatible LLM) if enabled, gracefully fall back to Track A."""
     cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
     use_llm = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
-    is_poster = bool(_POSTER_RE.search(str(prompt or ""))) or bool(text_free_poster)
-    warnings = _detect_prompt_warnings(
-        str(prompt or ""),
+    sections = strip_inline_sections(str(prompt or ""))
+    clean_prompt = str(sections["cleaned_prompt"] or "").strip() if (sections["has_inline_negative"] or sections["has_leading_prompt_label"]) else str(prompt or "")
+    sanitized_notes: List[str] = []
+    extra_warnings: List[str] = []
+    if sections["has_inline_negative"]:
+        extra_warnings.append("检测到正向词内联 NEGATIVE PROMPT 段落，优化时已自动剥离以防反向激活畸变词。")
+        sanitized_notes.append("已剥离内联 NEGATIVE PROMPT 段落")
+    if sections["has_leading_prompt_label"]:
+        sanitized_notes.append("已剥离首行 PROMPT: 标题")
+    is_poster = bool(_POSTER_RE.search(clean_prompt)) or bool(text_free_poster)
+    warnings = list(dict.fromkeys(extra_warnings + _detect_prompt_warnings(
+        clean_prompt,
         scenario,
         is_poster=is_poster,
         text_free_poster=bool(text_free_poster),
         mode=mode,
         current_negative=current_negative,
-    )
+    )))
+    sanitized_prefix = f"（{'，'.join(sanitized_notes)}）" if sanitized_notes else ""
     if use_llm:
         try:
             llm_res = optimize_with_llm(
-                prompt,
+                clean_prompt,
                 scenario=scenario,
                 llm_cfg=cfg,
                 mode=mode,
@@ -733,11 +748,13 @@ def optimize_prompt(
                 safety_mode=safety_mode,
                 text_free_poster=text_free_poster,
             )
-            llm_res.setdefault("warnings", warnings)
+            llm_res["warnings"] = warnings
+            if sanitized_prefix:
+                llm_res["notes"] = f"{sanitized_prefix}{llm_res.get('notes') or ''}"
             return llm_res
         except Exception as exc:
             res = optimize_offline(
-                prompt,
+                clean_prompt,
                 scenario=scenario,
                 mode=mode,
                 style=style,
@@ -751,11 +768,12 @@ def optimize_prompt(
             )
             res["engine"] = "offline_fallback"
             res["fallback_reason"] = str(exc)
-            res["notes"] = f"外部 LLM 暂不可用（{exc}），已无缝切换离线扩写。" + res["notes"]
+            res["warnings"] = warnings
+            res["notes"] = f"外部 LLM 暂不可用（{exc}），已无缝切换离线扩写。{sanitized_prefix}" + res["notes"]
             return res
 
-    return optimize_offline(
-        prompt,
+    res = optimize_offline(
+        clean_prompt,
         scenario=scenario,
         mode=mode,
         style=style,
@@ -767,6 +785,10 @@ def optimize_prompt(
         text_free_poster=text_free_poster,
         current_negative=current_negative,
     )
+    res["warnings"] = warnings
+    if sanitized_prefix:
+        res["notes"] = f"{sanitized_prefix}{res.get('notes') or ''}"
+    return res
 
 
 def test_llm_connection(base_url: str, api_key: str = "", timeout_sec: float = 10.0) -> Dict[str, Any]:

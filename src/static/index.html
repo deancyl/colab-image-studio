@@ -130,6 +130,8 @@
           <div id="optNoteBar" class="opt-note hidden"></div>
 
           <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
+          <!-- 主动防护提示条：输入/粘贴后即时预警，支持一键修复与撤销 -->
+          <div id="promptGuardBar" class="guard-bar hidden" role="status" aria-live="polite"></div>
 
           <!-- 小白快捷标签抽屉（点击即追加） -->
           <div id="magicTagsPanel" class="magic-tags hidden">
@@ -762,10 +764,21 @@
     </div>
   </dialog>
 
+  <dialog id="promptGuardModal" class="modal prompt-guard-dialog">
+    <h3>⚠️ 生成前高危风险拦截</h3>
+    <p class="muted-text">检测到以下高风险提示词问题，继续原样生成很可能导致多肢畸变或画质粉状崩坏：</p>
+    <ul id="promptGuardModalList" class="guard-modal-list"></ul>
+    <div class="modal-actions">
+      <button class="btn ghost" id="btnGuardCancel" type="button">取消返回修改</button>
+      <button class="btn warn" id="btnGuardProceed" type="button">仍然原样生成</button>
+      <button class="btn primary" id="btnGuardFixAndRun" type="button" autofocus>一键修复并继续生成</button>
+    </div>
+  </dialog>
+
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.0"></script>
-  <script src="/static/poster_overlay.js?v=1.2.0"></script>
-  <script src="/static/app.js?v=1.2.0"></script>
+  <script src="/static/canvas_mask.js?v=1.2.1"></script>
+  <script src="/static/poster_overlay.js?v=1.2.1"></script>
+  <script src="/static/app.js?v=1.2.1"></script>
 </body>
 </html>

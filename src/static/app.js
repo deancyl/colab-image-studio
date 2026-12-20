@@ -77,6 +77,10 @@
     loginAuthUrl: "",
     driveAction: null,
     lastPromptBeforeOptimize: null,
+    lastPromptBeforeGuardFix: null,
+    dismissedGuardKeys: new Set(),
+    guardShowAll: false,
+    guardTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -134,6 +138,495 @@
 
   function alignDim32(val) {
     return Math.max(256, Math.min(2048, Math.round(val / 32) * 32));
+  }
+
+  // ==================== 提示词输入后主动防护（与 backend/prompt_guard.py 同源） ====================
+  const STANDARD_RATIO_SIZES = {
+    "1:1": [1024, 1024],
+    "3:4": [896, 1152],
+    "4:3": [1152, 896],
+    "16:9": [1280, 768],
+    "9:16": [768, 1280],
+  };
+  const INLINE_NEG_HEADER_RE = /^[ \t#*>\-\[\]【】]*(?:NEGATIVE[ \t]*PROMPT|NEGATIVE|负向提示词|负面提示词|反向提示词)[ \t]*[:：][ \t]*\r?\n?/im;
+  const LEADING_PROMPT_HEADER_RE = /^[ \t\r\n#*>\-\[\]【】]*(?:POSITIVE[ \t]*PROMPT|PROMPT|正向提示词|正面提示词)[ \t]*[:：][ \t]*\r?\n?/i;
+  const INLINE_NEGATED_ANATOMY_RE = /\b(?:no|without|avoid|free[ \t]+of|never)[ \t]+(?:(?:any|more)[ \t]+)?(?:extra|duplicated|malformed|deformed|missing|cropped|fused|mutated|bad|broken)[ \t]+(?:legs?|thighs?|arms?|limbs?|hands?|fingers?|digits?|feet|foot|toes?|anatomy)\b|(?:不要|避免|禁止|不能有|切忌|去除|无)\s*(?:多余|重复|三条|多出|畸形|残缺|错误|融合)(?:的)?(?:腿|大腿|手臂|胳膊|手|手指|脚|脚趾|肢体)/gi;
+  const RATIO_CTX_SRC = "(?:vertical|horizontal|portrait|landscape|aspect[ \\t]*ratio|ratio|composition|framing|wallpaper|竖图|竖版|竖屏|横图|横屏|横版|宽屏|方图|壁纸|画幅|比例)";
+  const RATIO_TOKEN_SRC = "(9[ \\t]*[:：][ \\t]*16|16[ \\t]*[:：][ \\t]*9|3[ \\t]*[:：][ \\t]*4|4[ \\t]*[:：][ \\t]*3|1[ \\t]*[:：][ \\t]*1)";
+  const ASPECT_CTX_BEFORE_RE = new RegExp(`${RATIO_CTX_SRC}[^\\n.;；。]{0,24}(?<![\\d:])${RATIO_TOKEN_SRC}(?![\\d:])`, "i");
+  const ASPECT_CTX_AFTER_RE = new RegExp(`(?<![\\d:])${RATIO_TOKEN_SRC}(?![\\d:])[^\\n.;；。]{0,24}${RATIO_CTX_SRC}`, "i");
+  const COMPLEX_POSE_RE = /one[ \t]+leg[\s\S]{0,120}(?:other|second)|crossed[ \t]+legs?|legs?[ \t]+crossed|thigh[ \t]+slit|high[ \t]+slit|asymmetric[ \t]+slit|高开衩|开衩|交叉腿|翘二郎腿|叠腿|双腿交叉|两腿交叠/i;
+  const LIMB_ANCHOR_RE = /strictly[ \t]+two[ \t]+legs|two[ \t]+legs[ \t]+(?:total|only|visible)|only[ \t]+two[ \t]+legs|严格保持两条腿|两条腿清晰分离|仅两条腿|恰好两条腿/i;
+
+  function stripInlinePromptSections(rawPrompt) {
+    const raw = String(rawPrompt || "");
+    const negMatch = INLINE_NEG_HEADER_RE.exec(raw);
+    let positiveRaw = raw;
+    let inlineNegText = "";
+    const hasInlineNeg = Boolean(negMatch);
+    if (negMatch) {
+      positiveRaw = raw.slice(0, negMatch.index).replace(/\s+$/, "");
+      inlineNegText = raw.slice(negMatch.index + negMatch[0].length).trim();
+    }
+    const leadMatch = LEADING_PROMPT_HEADER_RE.exec(positiveRaw);
+    let cleanedPrompt = positiveRaw;
+    let hasLeadingLabel = false;
+    if (leadMatch) {
+      hasLeadingLabel = true;
+      cleanedPrompt = positiveRaw.slice(leadMatch[0].length).replace(/^[\r\n]+/, "");
+    }
+    return { positiveRaw, cleanedPrompt, hasInlineNeg, inlineNegText, hasLeadingLabel };
+  }
+
+  function removeNegatedAnatomyPhrases(rawPrompt) {
+    const raw = String(rawPrompt || "");
+    const matches = raw.match(INLINE_NEGATED_ANATOMY_RE) || [];
+    if (!matches.length) return { cleaned: raw, matches: [] };
+    const uniq = Array.from(new Set(matches.map((m) => m.trim()).filter(Boolean)));
+    const cleaned = raw
+      .replace(INLINE_NEGATED_ANATOMY_RE, "")
+      .replace(/[ \t]*[,，、][ \t]*(?=[,，、.。;；\r\n]|$)/g, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    return { cleaned, matches: uniq };
+  }
+
+  function detectDeclaredAspectRatio(text) {
+    const s = String(text || "");
+    const m1 = ASPECT_CTX_BEFORE_RE.exec(s);
+    const rawRatio = m1 ? m1[1] : ((ASPECT_CTX_AFTER_RE.exec(s) || [])[1] || "");
+    if (!rawRatio) return null;
+    const norm = rawRatio.replace(/[ \t]*[:：][ \t]*/g, ":");
+    return STANDARD_RATIO_SIZES[norm] ? norm : null;
+  }
+
+  function getEffectiveCacheMode(sc) {
+    const rt = state.runtimeStatus || {};
+    if (!sc) return "";
+    return String(
+      rt.ready && rt.scenario_id === sc.id && rt.cache_mode !== undefined
+        ? rt.cache_mode
+        : (sc.cache_mode || "")
+    ).toLowerCase();
+  }
+
+  function inspectPromptRisks(ctx) {
+    const prompt = String((ctx && ctx.prompt) || "");
+    const negVal = String((ctx && ctx.negativePrompt) || "");
+    const sc = (ctx && ctx.scenario) || null;
+    const width = Number((ctx && ctx.width) || 1024);
+    const height = Number((ctx && ctx.height) || 1024);
+    const cfgVal = Number(ctx && ctx.cfgScale != null ? ctx.cfgScale : 1.0);
+    const mode = String((ctx && ctx.mode) || "txt2img");
+    const hasInitImage = Boolean(ctx && ctx.hasInitImage);
+    const effCache = ctx && ctx.cacheMode !== undefined ? String(ctx.cacheMode || "").toLowerCase() : getEffectiveCacheMode(sc);
+
+    const sections = stripInlinePromptSections(prompt);
+    const posBody = sections.cleanedPrompt;
+    const issues = [];
+
+    if (sections.hasInlineNeg) {
+      const preview = sections.inlineNegText.length > 68
+        ? `${sections.inlineNegText.slice(0, 68)}…`
+        : sections.inlineNegText;
+      issues.push({
+        code: "inline_negative_block",
+        severity: "high",
+        title: "正向框混入了 NEGATIVE PROMPT 段落",
+        message: `检测到正向提示词内联了 NEGATIVE PROMPT 负向段（${preview || "空段落"}）。自然语言模型会把畸变词当作正向语义激活，易引发多腿/多指/畸形！`,
+        action: "strip_inline_negative",
+        payload: { inlineNegText: sections.inlineNegText },
+      });
+    }
+
+    if (sections.hasLeadingLabel) {
+      issues.push({
+        code: "leading_prompt_label",
+        severity: "info",
+        title: "开头含多余的 PROMPT: 标题前缀",
+        message: "检测到首行包含 `PROMPT:` / `正向提示词：` 标题，建议剥离以减少无关词干扰。",
+        action: "strip_leading_prompt",
+        payload: {},
+      });
+    }
+
+    const anatMatches = posBody.match(INLINE_NEGATED_ANATOMY_RE) || [];
+    if (anatMatches.length) {
+      const uniq = Array.from(new Set(anatMatches.map((m) => m.trim()).filter(Boolean)));
+      issues.push({
+        code: "inline_negated_anatomy",
+        severity: "warn",
+        title: "正向词含否定式畸变短语",
+        message: `检测到「${uniq.slice(0, 3).join("、")}」，扩散模型对否定式解剖词容易产生反向激活，建议移除。`,
+        action: "remove_negated_anatomy",
+        payload: { matches: uniq },
+      });
+    }
+
+    let suggestedSize = null;
+    if (mode === "txt2img" || (["img2img", "inpaint", "edit"].includes(mode) && !hasInitImage)) {
+      const declared = detectDeclaredAspectRatio(posBody);
+      if (declared && width > 0 && height > 0) {
+        const [tw, th] = STANDARD_RATIO_SIZES[declared];
+        const targetAr = tw / th;
+        const curAr = width / height;
+        if (Math.abs(curAr - targetAr) / targetAr > 0.12) {
+          suggestedSize = { ratio: declared, width: tw, height: th };
+          issues.push({
+            code: "aspect_ratio_mismatch",
+            severity: "info",
+            title: `提示词画幅 (${declared}) 与当前分辨率不符`,
+            message: `提示词写了 ${declared} 构图，但当前画幅是 ${width}×${height}，纵向/横向空间压缩易影响全身与手脚比例。`,
+            action: "apply_aspect_ratio",
+            payload: suggestedSize,
+          });
+        }
+      }
+    }
+
+    if (sc && sc.prompt_lang === "english_clip" && /[\u4e00-\u9fff]/.test(posBody)) {
+      issues.push({
+        code: "sdxl_cjk_prompt",
+        severity: "warn",
+        title: "SDXL 模型不识别中文提示词",
+        message: `当前模型 [${sc.title || sc.id}] 仅识别英文标签，建议点击「一键优化提示词」转英文。`,
+        action: "optimize_to_english",
+        payload: {},
+      });
+    }
+
+    const negMsg = getNegativeRiskMessage(sc, negVal, cfgVal, mode);
+    if (negMsg) {
+      const isMossHigh = Boolean(sc && sc.family === "moss" && cfgVal > 1.2 && mode !== "edit");
+      const isSdxlCjkNeg = Boolean(sc && sc.prompt_lang === "english_clip" && /[\u4e00-\u9fff]/.test(negVal));
+      issues.push({
+        code: "negative_prompt_risk",
+        severity: isMossHigh ? "high" : "warn",
+        title: isMossHigh ? "MOSS 长负向词易导致画质崩坏" : (mode === "edit" ? "指令改图模式建议清空负向词" : "SDXL 不识别中文负向词"),
+        message: negMsg,
+        action: isSdxlCjkNeg ? "replace_sdxl_negative" : "clear_negative",
+        payload: {},
+      });
+    }
+
+    if (mode === "txt2img" && effCache === "easycache" && COMPLEX_POSE_RE.test(posBody) && !LIMB_ANCHOR_RE.test(posBody)) {
+      const cjkCnt = (posBody.match(/[\u4e00-\u9fff]/g) || []).length;
+      const isCjk = cjkCnt >= Math.max(6, Math.floor(posBody.length / 12));
+      const anchorText = isCjk
+        ? "严格保持两条腿与两条手臂，肢体自然清晰分离无多余融合畸变。"
+        : "Strictly two legs and two arms visible, anatomically accurate limbs, clearly separated.";
+      issues.push({
+        code: "easycache_complex_pose",
+        severity: "info",
+        title: "EasyCache 下高遮挡姿势易出多肢",
+        message: "当前开启了 EasyCache 跳步缓存，且提示词含高开衩/双腿交叠等强遮挡姿势，建议补充肢体数量锚定句。",
+        action: "append_limb_anchor",
+        payload: { anchorText },
+      });
+    }
+
+    const sevRank = { high: 0, warn: 1, info: 2 };
+    const codeRank = {
+      inline_negative_block: 0,
+      negative_prompt_risk: 1,
+      sdxl_cjk_prompt: 20,
+      inline_negated_anatomy: 21,
+      aspect_ratio_mismatch: 30,
+      easycache_complex_pose: 31,
+      leading_prompt_label: 40,
+    };
+    issues.sort((a, b) => ((sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9)) || ((codeRank[a.code] ?? 99) - (codeRank[b.code] ?? 99)));
+    return {
+      issues,
+      hasHighRisk: issues.some((it) => it.severity === "high"),
+      hasInlineNeg: sections.hasInlineNeg,
+      inlineNegText: sections.inlineNegText,
+      strippedPrompt: sections.cleanedPrompt,
+      hasLeadingLabel: sections.hasLeadingLabel,
+      suggestedSize,
+    };
+  }
+
+  function makeGuardDismissKey(issue, promptVal, negVal) {
+    const src = issue.code === "negative_prompt_risk" ? String(negVal || "") : String(promptVal || "");
+    const sig = `${src.length}:${src.slice(0, 24)}:${src.slice(-24)}`;
+    return `${issue.code}:${sig}`;
+  }
+
+  function currentGuardContext() {
+    const sc = getActiveRuntimeScenario();
+    const promptEl = $("promptInput");
+    const negEl = $("negPromptInput");
+    return {
+      prompt: promptEl ? promptEl.value : "",
+      negativePrompt: negEl ? negEl.value : "",
+      scenario: sc,
+      width: parseInt(($("widthSlider") && $("widthSlider").value) || "1024", 10),
+      height: parseInt(($("heightSlider") && $("heightSlider").value) || "1024", 10),
+      cfgScale: parseFloat(($("cfgSlider") && $("cfgSlider").value) || (sc && sc.default_cfg != null ? sc.default_cfg : "1.0")),
+      mode: state.activeTab || "txt2img",
+      hasInitImage: Boolean(state.initImageB64),
+    };
+  }
+
+  function captureGuardUndoSnapshot(label) {
+    state.lastPromptBeforeGuardFix = {
+      label: label || "已执行快捷修复",
+      prompt: $("promptInput") ? $("promptInput").value : "",
+      negative: $("negPromptInput") ? $("negPromptInput").value : "",
+      width: parseInt(($("widthSlider") && $("widthSlider").value) || "1024", 10),
+      height: parseInt(($("heightSlider") && $("heightSlider").value) || "1024", 10),
+    };
+  }
+
+  function applyGuardAction(action, payload, { moveNeg = false, quiet = false } = {}) {
+    const promptEl = $("promptInput");
+    const negEl = $("negPromptInput");
+    const sc = getActiveRuntimeScenario();
+    if (!promptEl) return false;
+    if (action === "optimize_to_english") {
+      handleOptimizePrompt();
+      return true;
+    }
+    if (action === "strip_inline_negative") {
+      const sec = stripInlinePromptSections(promptEl.value);
+      if (!sec.hasInlineNeg) return false;
+      captureGuardUndoSnapshot(moveNeg ? "已将内联 NEGATIVE PROMPT 移入负向框" : "已剥离内联 NEGATIVE PROMPT 段落");
+      promptEl.value = sec.cleanedPrompt;
+      if (moveNeg && negEl && sec.inlineNegText) {
+        negEl.value = sec.inlineNegText;
+      }
+      updateNegPromptLabel();
+      renderPromptGuard();
+      if (!quiet) toast(moveNeg ? "已拆出并移入负向提示词框（可撤销）。" : "已剥离内联 NEGATIVE PROMPT 段落（可撤销）。", "ok", 3200);
+      return true;
+    }
+    if (action === "strip_leading_prompt") {
+      const sec = stripInlinePromptSections(promptEl.value);
+      if (!sec.hasLeadingLabel) return false;
+      captureGuardUndoSnapshot("已剥离首行 PROMPT: 标题");
+      promptEl.value = sec.cleanedPrompt;
+      renderPromptGuard();
+      if (!quiet) toast("已剥离首行 PROMPT: 前缀（可撤销）。", "ok", 2600);
+      return true;
+    }
+    if (action === "remove_negated_anatomy") {
+      const res = removeNegatedAnatomyPhrases(promptEl.value);
+      if (!res.matches.length) return false;
+      captureGuardUndoSnapshot(`已移除否定畸变词：${res.matches.slice(0, 2).join("、")}`);
+      promptEl.value = res.cleaned;
+      renderPromptGuard();
+      if (!quiet) toast("已移除正向框中的否定式畸变短语（可撤销）。", "ok", 2800);
+      return true;
+    }
+    if (action === "apply_aspect_ratio" && payload && payload.width && payload.height) {
+      captureGuardUndoSnapshot(`已切换画幅为 ${payload.ratio} (${payload.width}×${payload.height})`);
+      setSize(Number(payload.width), Number(payload.height));
+      renderPromptGuard();
+      if (!quiet) toast(`已切换至 ${payload.ratio}（${payload.width}×${payload.height}）。`, "ok", 2600);
+      return true;
+    }
+    if (action === "append_limb_anchor" && payload && payload.anchorText) {
+      const cur = promptEl.value.trim();
+      if (!cur || LIMB_ANCHOR_RE.test(cur)) return false;
+      captureGuardUndoSnapshot("已补充防多肢数量锚定句");
+      promptEl.value = `${cur}\n${payload.anchorText}`;
+      renderPromptGuard();
+      if (!quiet) toast("已在末尾补充防多肢锚定句（可撤销）。", "ok", 2800);
+      return true;
+    }
+    if (action === "clear_negative" && negEl) {
+      if (!negEl.value.trim()) return false;
+      captureGuardUndoSnapshot("已清空高风险负向词");
+      negEl.value = "";
+      updateNegPromptLabel();
+      renderPromptGuard();
+      if (!quiet) toast("已清空负向提示词（可撤销）。", "ok", 2600);
+      return true;
+    }
+    if (action === "replace_sdxl_negative" && negEl) {
+      captureGuardUndoSnapshot("已替换为 SDXL 英文防崩词");
+      negEl.value = (sc && sc.default_negative) || DEFAULT_NEG_PRESET;
+      updateNegPromptLabel();
+      renderPromptGuard();
+      if (!quiet) toast("已替换为英文通用防崩词（可撤销）。", "ok", 2600);
+      return true;
+    }
+    return false;
+  }
+
+  function restoreGuardUndoSnapshot() {
+    const snap = state.lastPromptBeforeGuardFix;
+    if (!snap) return;
+    if ($("promptInput")) $("promptInput").value = snap.prompt;
+    if ($("negPromptInput")) $("negPromptInput").value = snap.negative;
+    setSize(snap.width, snap.height);
+    state.lastPromptBeforeGuardFix = null;
+    updateNegPromptLabel();
+    renderPromptGuard();
+    toast("已撤销刚才的防护修复。", "info", 2200);
+  }
+
+  function renderPromptGuard() {
+    const bar = $("promptGuardBar");
+    if (!bar) return null;
+    const ctx = currentGuardContext();
+    const report = inspectPromptRisks(ctx);
+    const activeIssues = report.issues.filter(
+      (it) => !state.dismissedGuardKeys.has(makeGuardDismissKey(it, ctx.prompt, ctx.negativePrompt))
+    );
+    bar.innerHTML = "";
+    if (!activeIssues.length && !state.lastPromptBeforeGuardFix) {
+      bar.classList.add("hidden");
+      return { ...report, activeIssues };
+    }
+    bar.classList.remove("hidden");
+
+    if (state.lastPromptBeforeGuardFix) {
+      const undoRow = document.createElement("div");
+      undoRow.className = "guard-item sev-undo";
+      const msg = document.createElement("span");
+      msg.className = "guard-item-body";
+      msg.textContent = `✓ ${state.lastPromptBeforeGuardFix.label}`;
+      const acts = document.createElement("div");
+      acts.className = "guard-item-actions";
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "btn xs warn";
+      undoBtn.textContent = "↩ 撤销修复";
+      undoBtn.onclick = () => restoreGuardUndoSnapshot();
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn xs ghost";
+      closeBtn.textContent = "×";
+      closeBtn.onclick = () => { state.lastPromptBeforeGuardFix = null; renderPromptGuard(); };
+      acts.appendChild(undoBtn);
+      acts.appendChild(closeBtn);
+      undoRow.appendChild(msg);
+      undoRow.appendChild(acts);
+      bar.appendChild(undoRow);
+    }
+
+    const visible = state.guardShowAll ? activeIssues : activeIssues.slice(0, 2);
+    visible.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = `guard-item sev-${it.severity}`;
+      const body = document.createElement("div");
+      body.className = "guard-item-body";
+      const title = document.createElement("span");
+      title.className = "guard-item-title";
+      title.textContent = it.title;
+      const msg = document.createElement("span");
+      msg.className = "guard-item-msg";
+      msg.textContent = it.message;
+      body.appendChild(title);
+      body.appendChild(msg);
+
+      const acts = document.createElement("div");
+      acts.className = "guard-item-actions";
+      const sc = ctx.scenario;
+      const isSdxl = Boolean(sc && sc.prompt_lang === "english_clip");
+      const labelMap = {
+        strip_inline_negative: isSdxl ? "一键剥离" : "一键剥离（推荐）",
+        strip_leading_prompt: "剥离前缀",
+        remove_negated_anatomy: "一键移除",
+        apply_aspect_ratio: it.payload && it.payload.ratio ? `切至 ${it.payload.ratio}` : "切画幅",
+        append_limb_anchor: "补防多肢句",
+        optimize_to_english: "一键转英文",
+        clear_negative: "一键清空",
+        replace_sdxl_negative: "换英文防崩词",
+      };
+      const fixBtn = document.createElement("button");
+      fixBtn.type = "button";
+      fixBtn.className = `btn xs ${it.severity === "high" ? "primary" : "ghost"}`;
+      fixBtn.textContent = labelMap[it.action] || "一键修复";
+      fixBtn.onclick = () => applyGuardAction(it.action, it.payload);
+      acts.appendChild(fixBtn);
+
+      if (it.action === "strip_inline_negative" && isSdxl && it.payload && it.payload.inlineNegText) {
+        const moveBtn = document.createElement("button");
+        moveBtn.type = "button";
+        moveBtn.className = "btn xs primary";
+        moveBtn.textContent = "移入负向框";
+        moveBtn.onclick = () => applyGuardAction(it.action, it.payload, { moveNeg: true });
+        acts.appendChild(moveBtn);
+      }
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn xs ghost";
+      dismissBtn.textContent = "忽略";
+      dismissBtn.onclick = () => {
+        state.dismissedGuardKeys.add(makeGuardDismissKey(it, ctx.prompt, ctx.negativePrompt));
+        renderPromptGuard();
+      };
+      acts.appendChild(dismissBtn);
+
+      row.appendChild(body);
+      row.appendChild(acts);
+      bar.appendChild(row);
+    });
+
+    if (activeIssues.length > 2) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn xs ghost guard-more-btn";
+      moreBtn.textContent = state.guardShowAll ? "收起次要建议" : `+${activeIssues.length - 2} 条次要建议`;
+      moreBtn.onclick = () => { state.guardShowAll = !state.guardShowAll; renderPromptGuard(); };
+      bar.appendChild(moreBtn);
+    }
+    return { ...report, activeIssues };
+  }
+
+  function schedulePromptGuard(delayMs = 120) {
+    if (state.guardTimer) clearTimeout(state.guardTimer);
+    if (delayMs <= 0) {
+      state.guardTimer = null;
+      return renderPromptGuard();
+    }
+    state.guardTimer = setTimeout(() => {
+      state.guardTimer = null;
+      renderPromptGuard();
+    }, delayMs);
+    return null;
+  }
+
+  function promptGuardConfirmHighRisk(highIssues) {
+    const dlg = $("promptGuardModal");
+    const listEl = $("promptGuardModalList");
+    const btnFix = $("btnGuardFixAndRun");
+    const btnProceed = $("btnGuardProceed");
+    const btnCancel = $("btnGuardCancel");
+    if (!dlg || !listEl || !btnFix || !btnProceed || !btnCancel || typeof dlg.showModal !== "function") {
+      return Promise.resolve("proceed");
+    }
+    listEl.innerHTML = "";
+    highIssues.forEach((it) => {
+      const li = document.createElement("li");
+      const strong = document.createElement("strong");
+      strong.textContent = `${it.title}：`;
+      li.appendChild(strong);
+      li.appendChild(document.createTextNode(it.message));
+      listEl.appendChild(li);
+    });
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (choice) => {
+        if (settled) return;
+        settled = true;
+        dlg.removeEventListener("cancel", onCancel);
+        if (typeof dlg.close === "function") dlg.close();
+        resolve(choice);
+      };
+      const onCancel = (e) => { if (e && typeof e.preventDefault === "function") e.preventDefault(); done("cancel"); };
+      btnFix.onclick = () => done("fix");
+      btnProceed.onclick = () => done("proceed");
+      btnCancel.onclick = () => done("cancel");
+      dlg.addEventListener("cancel", onCancel);
+      dlg.showModal();
+      if (typeof btnFix.focus === "function") btnFix.focus();
+    });
   }
 
   function getNegativeRiskMessage(sc, negVal, cfgVal, mode) {
@@ -354,6 +847,7 @@
       }
       updateEditCompatibilityBanner();
       updateNegPromptLabel();
+      renderPromptGuard();
     } else if (tab === "gallery") {
       refreshGalleryStats();
     }
@@ -474,6 +968,7 @@
     updateNegPromptLabel();
     updateCivitaiGuideBanner();
     updateEditCompatibilityBanner();
+    renderPromptGuard();
   }
 
   function applyScenarioDefaults(sc) {
@@ -673,6 +1168,7 @@
       btn.classList.toggle("active", bw === w && bh === h);
     });
     updateParamSummary();
+    renderPromptGuard();
   }
 
   // ==================== 底图加载与一键流转 ====================
@@ -1050,6 +1546,7 @@
     }
     updateEditCompatibilityBanner();
     updateNegPromptLabel();
+    renderPromptGuard();
   }
 
   // ==================== 防打断增量日志 ====================
@@ -1504,6 +2001,38 @@
       toast(`提示：当前云端仍在运行 [${rtSc ? rtSc.title : state.runtimeStatus.scenario_id}]，而非 [${selSc ? selSc.title : state.selectedScenarioId}]。`, "warn", 5500);
     }
     const curSc = getActiveRuntimeScenario();
+    const guardCtx = currentGuardContext();
+    const guardReport = inspectPromptRisks(guardCtx);
+    const activeHighIssues = guardReport.issues.filter(
+      (it) => it.severity === "high" && !state.dismissedGuardKeys.has(makeGuardDismissKey(it, guardCtx.prompt, guardCtx.negativePrompt))
+    );
+    if (mode !== "comfy_workflow" && activeHighIssues.length > 0) {
+      const choice = await promptGuardConfirmHighRisk(activeHighIssues);
+      if (choice === "cancel") {
+        if ($("promptInput") && typeof $("promptInput").focus === "function") $("promptInput").focus();
+        return;
+      }
+      if (choice === "fix") {
+        const snapLabel = activeHighIssues.map((it) => it.title).join("、");
+        captureGuardUndoSnapshot(`生成前已修复：${snapLabel}`);
+        activeHighIssues.forEach((it) => {
+          if (it.action === "strip_inline_negative") {
+            const sec = stripInlinePromptSections($("promptInput").value);
+            if (sec.hasInlineNeg) {
+              $("promptInput").value = sec.cleanedPrompt;
+              if (curSc && curSc.prompt_lang === "english_clip" && sec.inlineNegText && !$("negPromptInput").value.trim()) {
+                $("negPromptInput").value = sec.inlineNegText;
+              }
+            }
+          } else if (it.action === "clear_negative" && $("negPromptInput")) {
+            $("negPromptInput").value = "";
+          }
+        });
+        updateNegPromptLabel();
+        renderPromptGuard();
+        toast("已自动修复高危提示词项并继续生成（可随时撤销）。", "ok", 3200);
+      }
+    }
     const promptVal = $("promptInput").value || "";
     const negVal = $("negPromptInput").value || "";
     const cfgVal = parseFloat($("cfgSlider").value || "1.0");
@@ -1511,7 +2040,7 @@
       toast("提示：当前 SDXL 模型不识别中文，建议改用英文标签或切到「Qwen-Image-2.1 Turbo / MOSS-Image Turbo」中文直懂模型。", "warn", 6000);
     }
     const negRisk = getNegativeRiskMessage(curSc, negVal, cfgVal, mode);
-    if (negRisk) {
+    if (negRisk && activeHighIssues.every((it) => it.code !== "negative_prompt_risk")) {
       toast(negRisk, "warn", 6500);
     }
     const body = {
@@ -1722,6 +2251,7 @@
         negEl.value = res.negative_prompt;
       }
       updateNegPromptLabel();
+      renderPromptGuard();
       if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.remove("hidden");
       const noteBar = $("optNoteBar");
       if (noteBar) {
@@ -1830,7 +2360,7 @@
     $("widthSlider").oninput = (e) => setSize(parseInt(e.target.value, 10), parseInt($("heightSlider").value, 10));
     $("heightSlider").oninput = (e) => setSize(parseInt($("widthSlider").value, 10), parseInt(e.target.value, 10));
     $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); };
-    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); };
+    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); schedulePromptGuard(120); };
     $("batchSlider").oninput = (e) => { $("batchVal").textContent = `${e.target.value} 张`; };
     $("strengthSlider").oninput = (e) => { $("strengthVal").textContent = Number(e.target.value).toFixed(2); };
 
@@ -1847,6 +2377,7 @@
         $("promptInput").value = state.lastPromptBeforeOptimize.prompt;
         $("negPromptInput").value = state.lastPromptBeforeOptimize.negative;
         updateNegPromptLabel();
+        renderPromptGuard();
         state.lastPromptBeforeOptimize = null;
         $("btnUndoOptimize").classList.add("hidden");
         if ($("optNoteBar")) $("optNoteBar").classList.add("hidden");
@@ -1855,13 +2386,25 @@
     }
     if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
-    $("promptInput").oninput = () => hideOptNoteBar();
-    $("negPromptInput").oninput = () => updateNegPromptLabel();
+    $("promptInput").oninput = () => { hideOptNoteBar(); schedulePromptGuard(120); };
+    if (typeof $("promptInput").addEventListener === "function") {
+      $("promptInput").addEventListener("paste", () => {
+        setTimeout(() => {
+          const rep = schedulePromptGuard(0);
+          if (rep && rep.hasInlineNeg) {
+            toast("检测到粘贴内容含「NEGATIVE PROMPT:」段落，建议点击下方提示条一键剥离！", "warn", 5000);
+          }
+        }, 0);
+      });
+    }
+    $("negPromptInput").oninput = () => { updateNegPromptLabel(); schedulePromptGuard(120); };
     $("btnClearPrompt").onclick = () => {
       $("promptInput").value = "";
       state.lastPromptBeforeOptimize = null;
+      state.lastPromptBeforeGuardFix = null;
       if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.add("hidden");
       hideOptNoteBar();
+      renderPromptGuard();
     };
     $("btnFillNegPreset").onclick = () => {
       hideOptNoteBar();
@@ -1893,10 +2436,12 @@
         if (curNeg && negEl) {
           negEl.value = "";
           updateNegPromptLabel();
+          renderPromptGuard();
           toast("已清空 MOSS 负向词（实测留空画质最稳）。", "ok", 3200);
         } else if (negEl) {
           negEl.value = DEFAULT_MOSS_NEG_PRESET;
           updateNegPromptLabel();
+          renderPromptGuard();
           toast("提醒：MOSS 实测留空负向词画质最稳！长中文负向词叠加 EasyCache 易炸图；已改填官方精简 4 词英文版，再点一次即可清空。", "warn", 6000);
         }
         return;
@@ -1905,10 +2450,12 @@
         if (curNeg && negEl) {
           negEl.value = "";
           updateNegPromptLabel();
+          renderPromptGuard();
           toast("已清空负向词（bilingual_llm 模型留空通常更稳）。", "ok", 3000);
         } else if (negEl) {
           negEl.value = sc.default_negative || DEFAULT_ZH_NEG_PRESET;
           updateNegPromptLabel();
+          renderPromptGuard();
           toast("已填入精简负向词（若发现画面发灰/噪点重，再点一次即可清空）。", "info", 3800);
         }
         return;
@@ -1916,6 +2463,7 @@
       if (negEl) {
         negEl.value = (sc && sc.default_negative) || DEFAULT_NEG_PRESET;
         updateNegPromptLabel();
+        renderPromptGuard();
       }
     };
     $("btnRandomSeed").onclick = () => { $("seedInput").value = "-1"; };

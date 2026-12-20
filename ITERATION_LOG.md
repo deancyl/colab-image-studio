@@ -1,5 +1,14 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.1 (2026-12-21)
+
+- **提示词输入后主动防护体系（5 层防护，零静默篡改）**：
+  - 新增零外部依赖纯函数模块 `src/core/prompt_guard.py`：统一检测 `inline_negative_block` (`high`)、`negative_prompt_risk` (`high`/`warn`)、`sdxl_cjk_prompt` (`warn`)、`inline_negated_anatomy` (`warn`)、`aspect_ratio_mismatch` (`info`)、`easycache_complex_pose` (`info`)、`leading_prompt_label` (`info`)；新增 `code_rank` 细分优先级（`aspect_ratio_mismatch` 优先于 `leading_prompt_label`），零误伤边界保护 `negative space` / `negative film` / `clock showing 9:16` / `no makeup` / `sign reads: PROMPT:`。
+  - `src/core/prompt_optimizer.py`：入口复用 `strip_inline_sections()` 自动剥离内联 `NEGATIVE PROMPT:` 与首行 `PROMPT:` 并写入 `warnings`/`notes`。
+  - `src/routers/studio_router.py` & `src/routers/openai_images_router.py`：收口负向风险检查至 `analyze_prompt_risks()`；新增只读 `POST /api/prompt/inspect`；`/api/generate` 记 `warn` 日志并返回 `warnings[]`（不篡改入参 `prompt`）；OpenAI 兼容路由同步记录 `warn` 日志。
+  - `src/static/index.html`、`styles.css`、`app.js`：新增 `#promptGuardBar`（纯 DOM 防 XSS、粘贴即时检查 + `120ms` 防抖、一键修复 + `↩ 撤销修复` + 指纹忽略）、仅拦截 `high` 级风险的 `#promptGuardModal`（默认焦点「一键修复并继续生成」）、同步 `btnUndoOptimize`/`btnFillNegPreset` 刷新，静态资源升至 `?v=1.2.1`；`src/main.py` 升至 **`1.2.1`**。
+- **验证**：新增 `tests/test_v121_prompt_active_guard.py`（覆盖真实事故样本、5 组零误伤、优化器清洗、API 契约与 Node.js VM 前端测试）；全量单测 **`70/70 PASS`**、`py_compile -W error` 0 警告、`node --check` PASS。
+
 ## v1.2.0 (2026-12-20)
 
 - **P0 能力契约单一真相源与改图全链路闭环**：

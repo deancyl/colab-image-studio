@@ -12,9 +12,11 @@ from pydantic import BaseModel, Field
 try:
     from ..core.engine_base import GenerateRequest, LoraSpec
     from ..core.model_catalog import get_default_scenario_id, get_scenario, list_scenarios
+    from ..core.prompt_guard import analyze_prompt_risks
 except (ImportError, ValueError):
     from core.engine_base import GenerateRequest, LoraSpec  # type: ignore
     from core.model_catalog import get_default_scenario_id, get_scenario, list_scenarios  # type: ignore
+    from core.prompt_guard import analyze_prompt_risks  # type: ignore
 
 
 def _parse_size(size_str: str) -> tuple[int, int]:
@@ -76,6 +78,21 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
         eff_cfg = float(body.cfg_scale if body.cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
         eff_sampler = body.sampler if body.sampler and body.sampler != "euler" else str(active_sc.get("default_sampler") or body.sampler or "euler")
         w, h = _parse_size(body.size)
+        eff_cache = str(st.get("cache_mode") if (st.get("ready") and "cache_mode" in st) else (active_sc.get("cache_mode") or ""))
+        risk_report = analyze_prompt_risks(
+            body.prompt,
+            negative_prompt=body.negative_prompt,
+            scenario=active_sc,
+            width=w,
+            height=h,
+            cfg_scale=eff_cfg,
+            mode="txt2img",
+            cache_mode=eff_cache,
+            has_init_image=False,
+        )
+        for issue in risk_report["issues"]:
+            if issue["severity"] in {"high", "warn"} and hasattr(runtime_mgr, "append_log"):
+                runtime_mgr.append_log(f"⚠️ [API /v1/images/generations] {issue['message']}", level="warn")
         req = GenerateRequest(
             prompt=body.prompt,
             negative_prompt=body.negative_prompt,
@@ -152,6 +169,21 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
         eff_cfg = float(cfg_scale if cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
         eff_sampler = str(sampler or active_sc.get("default_sampler") or "euler")
         w, h = _parse_size(size)
+        eff_cache = str(st.get("cache_mode") if (st.get("ready") and "cache_mode" in st) else (active_sc.get("cache_mode") or ""))
+        risk_report = analyze_prompt_risks(
+            prompt,
+            negative_prompt=negative_prompt,
+            scenario=active_sc,
+            width=w,
+            height=h,
+            cfg_scale=eff_cfg,
+            mode=eff_mode,
+            cache_mode=eff_cache,
+            has_init_image=True,
+        )
+        for issue in risk_report["issues"]:
+            if issue["severity"] in {"high", "warn"} and hasattr(runtime_mgr, "append_log"):
+                runtime_mgr.append_log(f"⚠️ [API /v1/images/edits] {issue['message']}", level="warn")
         req = GenerateRequest(
             prompt=prompt,
             negative_prompt=negative_prompt,
