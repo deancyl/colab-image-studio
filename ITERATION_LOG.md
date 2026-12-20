@@ -1,5 +1,17 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.8 (2026-12-20)
+
+- **接入 `Qwen-Image-2.1` 双预设并完成真机 T4 评测（零重编兼容现有预编译 `sd-server`）**：
+  - `qwen-image-21-turbo-uncensored`（`AtomicChat` Turbo DiT `AD-Q4_K` + 去拒绝 `Qwen3-VL-8B` + `mmproj` + 专用 VAE，常驻 `9.66 GiB`，冷启 `112.0s`）：`Q1` 人像 `8.5/10`、`Q2` `未来已来` 海报 `9.5/10`（`31.9s`，纠正 MOSS 错字 `未来己来`！）、`Q3` 赛博双人改图 `8.2/10`（`48.6s`，彻底消除晶格噪点）。
+  - `noctq-v4-qwen-image-21`（`NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot` + 专用 VAE，T4 `--offload-to-cpu`，冷启 `140.0s`）：`N1` 人像 `8.5/10`（`173.6s`）、`N2` 赛博双人改图 `8.5/10`（`184.5s`，高密度日英 UI 清晰保住）。
+  - `engine_sdcpp.py` 改图 `32px` 对齐并修复 `actual_steps` 正则（严格限定 `s/it | it/s`）。
+- **画廊管理全面升级**：
+  - `gallery_store.py` & `studio_router.py` 新增 `favorite`/`tags`、搜索/筛选/排序、批量删除、打包 ZIP（含 `metadata.json`）、统计与孤儿文件清理；前端落地工具栏、批量操作条与 `#galleryDetailDialog`。
+- **修复负向词预设跨模型误填**：
+  - Turbo（`CFG 1.0`）提示忽略保持清空；中文长句模型填中文通用防崩词；仅 SDXL 填英文标签。
+- **测试**：全量单测增至 **51/51 PASS**。
+
 ## v1.1.7 (2026-12-20)
 
 - **合并发布 v1.1.6 P0/P1 性能优化与 46 图真机 T4 实测修复**：

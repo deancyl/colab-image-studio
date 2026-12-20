@@ -4,6 +4,35 @@
 
 ---
 
+## v1.1.8 (2026-12-20)
+
+### 1. 正式接入 `Qwen-Image-2.1` 双预设（改图与文字质量历史性突破！）
+- **大白话**：
+  - 彻底告别 `MOSS-Edit` 的高频晶格碎玻璃噪点和 `未来己来` 形近字顽疾！现已直接复用现有 CUDA 13.0 预编译包，零重编原生接入两套 **`Qwen-Image-2.1` 无审查方案**：
+    1. **极速无审查全能 · `Qwen-Image-2.1 Turbo`（免 Key · 免费 T4 首选）**：`AtomicChat` Turbo DiT（`3.91 GiB`）+ 去拒绝 `Qwen3-VL-8B`（`4.92 GiB`）+ `mmproj`（`1.08 GiB`）+ 专用 VAE（`0.63 GiB`），常驻显存仅 **`9.66 GiB`**。真机 T4 实测：冷启 **`112.0s`**、写实人像 **`8.5/10`**（`31.9s` 热态，毛孔雀斑零磨皮）、科技海报 **`9.5/10`（准确写出 `未来已来` + `NEXT GEN AI`！）**、赛博双人换人+保日文 UI 改图 **`8.2/10`（`48.6s`，零晶格噪点，比 `MOSS-Edit` 快 2.6–3.5×！）**。
+    2. **写实成人 / 招牌 / 改图 · `NoctQ V4 INT8`（仅非商用）**：`NoctQ_V4_int8_convrot.safetensors`（`6.76 GiB`）免 LoRA 直融写实成人摄影与改图（T4 开 `--offload-to-cpu`）。真机 T4 实测：冷启 **`140.0s`**、咖啡师人像 **`8.5/10`**（杂志纪实光影最强）、高密度日英 UI 改图 **`8.5/10`（连 `戦闘制御の上書き`、`ELISIA`、`NEMESIS` 都清晰保住！）**，代价为 `~174–185s/张`。
+- **技术细节**：
+  - `src/core/model_catalog.py`：新增 `qwen-image-21-turbo-uncensored` 与 `noctq-v4-qwen-image-21`（均已通过 HuggingFace API 核验 `gated=False` 与精确二进制 GiB 体积，并填入真机 T4 `实测` 指标）。
+  - `src/core/engine_sdcpp.py`：`edit` / `inpaint` 传图尺寸强制 **`32px` 对齐**（符合 `sd.cpp` 官方 `qwen_image_2.1.md`）；修复 `actual_steps` 正则（严格匹配 `s/it | it/s`，不再误捕模型张量加载 `MB/s` 进度条）。
+
+### 2. 本地画廊管理全面升级（素材库级体验）
+- **大白话**：
+  - 顶部新增 **实时搜索（Prompt / Seed / 标签）**、**模型/模式/标签多维筛选**、**仅收藏 / 隐藏 NSFW**、**4 种排序（最新/最早/最快/分辨率）**、**磁盘占用与孤儿文件一键清理**。
+  - 卡片新增 **左上多选框**（勾选即弹批量工具条：**`打包下载 ZIP`** 含 `metadata.json`、**`批量永久删除`** 带二次确认）与 **右上收藏星标 `★/☆`**。
+  - 点击卡片直接弹出 **「画廊详情检查弹窗」**：大图预览、完整实跑参数表、自定义标签编辑、收藏/NSFW 标记切换、一键流转图生图/局部重绘/指令改图/叠字海报，以及改图谱系 **「↖ 查看原图」**。
+- **技术细节**：
+  - `src/core/gallery_store.py`：索引上限扩至 `2000`，新增 `favorite`/`tags` 字段、`query_items()`、`update_item()`、`batch_delete()`、`build_zip_bytes()`、`get_stats()`、`cleanup_orphans()`（全部原子写盘 + `safe_resolve_under` 防穿越）。
+  - `src/routers/studio_router.py`：扩展 `GET /api/gallery` 筛选排序参数，新增 `GET /api/gallery/stats`、`PATCH /api/gallery/{id}`、`POST /api/gallery/batch-delete`、`POST /api/gallery/batch-zip`、`POST /api/gallery/cleanup-orphans`。
+
+### 3. 修复「一键填入通用防崩词」跨模型误填英文 SDXL 标签
+- **大白话**：
+  - 解决截图反馈的 UX 缺口：在 `CFG 1.0` Turbo 档（`MOSS Turbo` / `Qwen 2.1 Turbo`）点「一键填入通用防崩词」会友好提示忽略负向词并保持清空；在 `MOSS SFT` / `NoctQ V4` 等中文长句模型自动填入**中文通用防崩词**；仅 SDXL 填入英文标签。
+- **技术细节**：
+  - `src/static/app.js`、`src/static/index.html`、`src/static/styles.css`、`src/main.py`：新增 `DEFAULT_ZH_NEG_PRESET` 与 `#negPromptLabel` 动态提示；统一版本升至 **`1.1.8`**。
+  - **验证**：全量自动化测试增至 **51/51 PASS**。
+
+---
+
 ## v1.1.7 (2026-12-20)
 
 > 本版合并并正式发布了 `v1.1.6` 全套 P0/P1 性能优化与 **46 张真机 T4 文生图 + 4 组改图 + Phase 0 A/B 排查** 实证修复。

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 try:
@@ -486,11 +486,64 @@ def build_studio_router(
         return {"ok": True, "items": saved_records}
 
     @router.get("/api/gallery")
-    def api_gallery(limit: int = 80, hide_nsfw: bool = False) -> Dict[str, Any]:
-        items = gallery.list_items(limit=limit)
-        if hide_nsfw:
-            items = [it for it in items if not bool(it.get("is_nsfw", False))]
+    def api_gallery(
+        limit: int = 200,
+        q: str = "",
+        scenario_id: str = "",
+        mode: str = "",
+        favorite_only: bool = False,
+        hide_nsfw: bool = False,
+        tag: str = "",
+        sort: str = "newest",
+    ) -> Dict[str, Any]:
+        items = gallery.query_items(
+            q=q,
+            scenario_id=scenario_id,
+            mode=mode,
+            favorite_only=favorite_only,
+            hide_nsfw=hide_nsfw,
+            tag=tag,
+            sort=sort,
+            limit=limit,
+        )
         return {"ok": True, "items": items}
+
+    @router.get("/api/gallery/stats")
+    def api_gallery_stats() -> Dict[str, Any]:
+        return {"ok": True, **gallery.get_stats()}
+
+    @router.post("/api/gallery/cleanup-orphans")
+    def api_gallery_cleanup_orphans() -> Dict[str, Any]:
+        return {"ok": True, **gallery.cleanup_orphans()}
+
+    @router.post("/api/gallery/batch-delete")
+    def api_gallery_batch_delete(payload: Dict[str, Any]) -> Dict[str, Any]:
+        ids = [str(x).strip() for x in ((payload or {}).get("ids") or []) if str(x).strip()]
+        return {"ok": True, **gallery.batch_delete(ids)}
+
+    @router.post("/api/gallery/batch-zip")
+    def api_gallery_batch_zip(payload: Dict[str, Any]) -> Response:
+        ids = [str(x).strip() for x in ((payload or {}).get("ids") or []) if str(x).strip()]
+        zip_bytes = gallery.build_zip_bytes(ids)
+        fname = f"colab-image-studio-{time.strftime('%Y%m%d_%H%M%S')}.zip"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @router.patch("/api/gallery/{item_id}")
+    def api_gallery_update(item_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        item = gallery.update_item(
+            item_id,
+            favorite=body.get("favorite") if "favorite" in body else None,
+            tags=body.get("tags") if "tags" in body else None,
+            is_nsfw=body.get("is_nsfw") if "is_nsfw" in body else None,
+        )
+        if item is None:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        return {"ok": True, "item": item}
 
     @router.get("/api/gallery/file/{rel_path:path}")
     def api_gallery_file(rel_path: str) -> FileResponse:

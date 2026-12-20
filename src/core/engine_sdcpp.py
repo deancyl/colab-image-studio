@@ -604,9 +604,11 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"
 
         if use_edits:
+            req_w = max(32, (int(req.width) // 32) * 32)
+            req_h = max(32, (int(req.height) // 32) * 32)
             edit_spec = {
                 "prompt": prompt_with_extra,
-                "size": f"{int(req.width)}x{int(req.height)}",
+                "size": f"{req_w}x{req_h}",
                 "n": "1",
                 "response_format": "b64_json",
                 "init_image_b64": req.init_image_b64 or "",
@@ -672,7 +674,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                         lf.seek(log_start)
                         delta = lf.read()
-                    ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-", delta)
+                    ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-\s*[\d.]+\s*(?:s/it|it/s)", delta)
                     if ms:
                         actual_steps = int(ms[-1][1])
                     me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)
@@ -742,7 +744,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                     lf.seek(log_start)
                     delta = lf.read()
-                ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-", delta)
+                ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-\s*[\d.]+\s*(?:s/it|it/s)", delta)
                 if ms:
                     actual_steps = int(ms[-1][1])
                 me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)

@@ -34,7 +34,7 @@ class GalleryStore:
         return items if isinstance(items, list) else []
 
     def _save_index(self, items: List[Dict[str, Any]]) -> None:
-        atomic_write_json(self.index_file, {"version": 1, "items": items[:500]})
+        atomic_write_json(self.index_file, {"version": 1, "items": items[:2000]})
 
     def save_image(self, png_bytes: bytes, metadata: Dict[str, Any]) -> Dict[str, Any]:
         """Embed generation metadata into PNG tEXt chunk and atomically save to outputs/YYYY-MM-DD/."""
@@ -100,6 +100,8 @@ class GalleryStore:
             "scenario_id": str(metadata.get("scenario_id") or ""),
             "engine": str(metadata.get("engine") or "sd-cpp"),
             "gpu": str(metadata.get("gpu") or ""),
+            "favorite": bool(metadata.get("favorite", False)),
+            "tags": self._normalize_tags(metadata.get("tags")),
         }
         with self._lock:
             items = self._load_index()
@@ -107,10 +109,222 @@ class GalleryStore:
             self._save_index(items)
         return record
 
+    @staticmethod
+    def _normalize_tags(raw: Any) -> List[str]:
+        if isinstance(raw, str):
+            seq = [p.strip() for p in raw.replace("，", ",").split(",")]
+        elif isinstance(raw, list):
+            seq = [str(p or "").strip() for p in raw]
+        else:
+            return []
+        out: List[str] = []
+        seen = set()
+        for t in seq:
+            clean = t[:32]
+            low = clean.lower()
+            if clean and low not in seen:
+                seen.add(low)
+                out.append(clean)
+            if len(out) >= 20:
+                break
+        return out
+
     def list_items(self, limit: int = 80) -> List[Dict[str, Any]]:
         with self._lock:
             items = self._load_index()
-        return items[: max(1, min(int(limit), 500))]
+        return items[: max(1, min(int(limit), 2000))]
+
+    def query_items(
+        self,
+        *,
+        q: str = "",
+        scenario_id: str = "",
+        mode: str = "",
+        favorite_only: bool = False,
+        hide_nsfw: bool = False,
+        tag: str = "",
+        sort: str = "newest",
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._load_index())
+        needle = str(q or "").strip().lower()
+        sc_filter = str(scenario_id or "").strip()
+        mode_filter = str(mode or "").strip().lower()
+        tag_filter = str(tag or "").strip().lower()
+
+        filtered: List[Dict[str, Any]] = []
+        for it in items:
+            if hide_nsfw and bool(it.get("is_nsfw", False)):
+                continue
+            if favorite_only and not bool(it.get("favorite", False)):
+                continue
+            if sc_filter and str(it.get("scenario_id") or "") != sc_filter:
+                continue
+            if mode_filter and str(it.get("mode") or "txt2img").lower() != mode_filter:
+                continue
+            tags = [str(t).lower() for t in (it.get("tags") or [])]
+            if tag_filter and tag_filter not in tags:
+                continue
+            if needle:
+                hay = " ".join([
+                    str(it.get("prompt") or ""),
+                    str(it.get("negative_prompt") or ""),
+                    str(it.get("seed") or ""),
+                    str(it.get("id") or ""),
+                    " ".join(tags),
+                ]).lower()
+                if needle not in hay:
+                    continue
+            filtered.append(it)
+
+        sort_key = str(sort or "newest").strip().lower()
+        if sort_key == "oldest":
+            filtered.sort(key=lambda x: str(x.get("created_at") or ""))
+        elif sort_key == "fastest":
+            filtered.sort(key=lambda x: float(x.get("elapsed_sec") or 999999.0))
+        elif sort_key == "largest":
+            filtered.sort(key=lambda x: int(x.get("width") or 0) * int(x.get("height") or 0), reverse=True)
+        else:
+            filtered.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return filtered[: max(1, min(int(limit), 2000))]
+
+    def update_item(
+        self,
+        item_id: str,
+        *,
+        favorite: Optional[bool] = None,
+        tags: Any = None,
+        is_nsfw: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            items = self._load_index()
+            updated: Optional[Dict[str, Any]] = None
+            for it in items:
+                if it.get("id") == item_id:
+                    if favorite is not None:
+                        it["favorite"] = bool(favorite)
+                    if tags is not None:
+                        it["tags"] = self._normalize_tags(tags)
+                    if is_nsfw is not None:
+                        it["is_nsfw"] = bool(is_nsfw)
+                    updated = dict(it)
+                    break
+            if updated is not None:
+                self._save_index(items)
+            return updated
+
+    def batch_delete(self, item_ids: List[str]) -> Dict[str, Any]:
+        targets = {str(x).strip() for x in (item_ids or []) if str(x).strip()}
+        if not targets:
+            return {"deleted_count": 0, "deleted_ids": []}
+        removed_list: List[Dict[str, Any]] = []
+        with self._lock:
+            items = self._load_index()
+            kept: List[Dict[str, Any]] = []
+            for it in items:
+                if str(it.get("id") or "") in targets:
+                    removed_list.append(it)
+                else:
+                    kept.append(it)
+            if removed_list:
+                self._save_index(kept)
+        for removed in removed_list:
+            for key in ("rel_path", "preview_rel_path"):
+                rel = str(removed.get(key) or "")
+                if not rel:
+                    continue
+                try:
+                    p = safe_resolve_under(self.outputs_dir, rel)
+                    if p.is_file():
+                        p.unlink()
+                except Exception:
+                    pass
+        return {"deleted_count": len(removed_list), "deleted_ids": [str(x.get("id") or "") for x in removed_list]}
+
+    def build_zip_bytes(self, item_ids: List[str]) -> bytes:
+        import zipfile
+
+        targets = {str(x).strip() for x in (item_ids or []) if str(x).strip()}
+        with self._lock:
+            selected = [dict(it) for it in self._load_index() if (not targets or str(it.get("id") or "") in targets)]
+        buf = io.BytesIO()
+        meta_rows: List[Dict[str, Any]] = []
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for it in selected:
+                rel = str(it.get("rel_path") or "")
+                if not rel:
+                    continue
+                try:
+                    p = safe_resolve_under(self.outputs_dir, rel)
+                except ValueError:
+                    continue
+                if p.is_file():
+                    zf.write(p, arcname=p.name)
+                    meta_rows.append({k: it.get(k) for k in (
+                        "id", "created_at", "width", "height", "seed", "steps", "actual_steps",
+                        "cfg_scale", "sampler", "scenario_id", "mode", "parent_id", "prompt",
+                        "negative_prompt", "favorite", "tags", "is_nsfw", "elapsed_sec",
+                    )})
+            zf.writestr("metadata.json", json.dumps(meta_rows, ensure_ascii=False, indent=2))
+        return buf.getvalue()
+
+    def _scan_disk_and_orphans(self, items: List[Dict[str, Any]]) -> tuple[int, List[Path], int]:
+        known: set[Path] = set()
+        for it in items:
+            for key in ("rel_path", "preview_rel_path"):
+                rel = str(it.get(key) or "")
+                if not rel:
+                    continue
+                try:
+                    known.add(safe_resolve_under(self.outputs_dir, rel).resolve())
+                except ValueError:
+                    pass
+        total_bytes = 0
+        orphans: List[Path] = []
+        orphan_bytes = 0
+        if self.outputs_dir.is_dir():
+            for p in self.outputs_dir.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in {".png", ".webp", ".jpg", ".jpeg"}:
+                    continue
+                rp = p.resolve()
+                sz = p.stat().st_size
+                total_bytes += sz
+                if rp not in known:
+                    orphans.append(rp)
+                    orphan_bytes += sz
+        return total_bytes, orphans, orphan_bytes
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            items = list(self._load_index())
+        total_bytes, orphans, orphan_bytes = self._scan_disk_and_orphans(items)
+        scenarios = sorted({str(it.get("scenario_id") or "") for it in items if it.get("scenario_id")})
+        all_tags = sorted({str(t) for it in items for t in (it.get("tags") or []) if str(t).strip()})
+        return {
+            "total": len(items),
+            "favorites": sum(1 for it in items if bool(it.get("favorite", False))),
+            "nsfw_count": sum(1 for it in items if bool(it.get("is_nsfw", False))),
+            "total_bytes": total_bytes,
+            "orphan_count": len(orphans),
+            "orphan_bytes": orphan_bytes,
+            "scenarios": scenarios,
+            "tags": all_tags,
+        }
+
+    def cleanup_orphans(self) -> Dict[str, Any]:
+        with self._lock:
+            items = list(self._load_index())
+        _total_bytes, orphans, orphan_bytes = self._scan_disk_and_orphans(items)
+        removed = 0
+        for op in orphans:
+            try:
+                if op.is_file() and op.is_relative_to(self.outputs_dir.resolve()):
+                    op.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        return {"removed_count": removed, "freed_bytes": orphan_bytes}
 
     def resolve_file(self, rel_path: str) -> Path:
         return safe_resolve_under(self.outputs_dir, rel_path)

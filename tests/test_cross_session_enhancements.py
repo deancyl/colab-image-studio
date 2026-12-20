@@ -1423,6 +1423,129 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             self.assertEqual(ci.getpixel((5, 5)), (10, 20, 30))   # 100% original pixel outside mask
             self.assertEqual(ci.getpixel((32, 32)), (240, 100, 50))  # 100% generated pixel inside mask
 
+    def test_v118_qwen21_presets_and_32px_align(self) -> None:
+        import ast
+        import json
+        import re
+        from core.engine_base import GenerateRequest
+        from core.engine_sdcpp import StableDiffusionCppEngine
+        from core.model_catalog import get_scenario, list_scenarios
+
+        ids = [s["id"] for s in list_scenarios()]
+        self.assertIn("qwen-image-21-turbo-uncensored", ids)
+        self.assertIn("noctq-v4-qwen-image-21", ids)
+
+        qt = get_scenario("qwen-image-21-turbo-uncensored")
+        self.assertEqual(qt["family"], "qwen-image-2.1")
+        self.assertEqual(qt["model_spec"]["diffusion_repo"], "AtomicChat/Qwen-Image-2.1-Turbo-GGUF")
+        self.assertEqual(qt["model_spec"]["llm_repo"], "AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF")
+        self.assertEqual(qt["model_spec"]["vae_repo"], "Comfy-Org/Qwen-Image-2.1")
+        self.assertFalse(qt["offload_to_cpu"])
+        self.assertEqual(qt["default_steps"], 8)
+        self.assertEqual(qt["default_cfg"], 1.0)
+        self.assertEqual(qt["default_scheduler"], "simple")
+
+        nq = get_scenario("noctq-v4-qwen-image-21")
+        self.assertEqual(nq["family"], "qwen-image-2.1")
+        self.assertEqual(nq["model_spec"]["diffusion_repo"], "Noctaluna/Noct-Q-Uncensored-Qwen-Image-2.1")
+        self.assertEqual(nq["model_spec"]["diffusion_file"], "NoctQ_V4_int8_convrot.safetensors")
+        self.assertTrue(nq["offload_to_cpu"])
+        self.assertEqual(nq["default_steps"], 25)
+        self.assertEqual(nq["default_cfg"], 3.0)
+        self.assertEqual(nq["default_scheduler"], "simple")
+
+        # sd-cpp must NOT inject armV5 LoRA for qwen-image-2.1 edit & MUST align edit size to 32px
+        eng = StableDiffusionCppEngine()
+        req = GenerateRequest(
+            prompt="把右侧角色换成骑士", width=650, height=1130, steps=8, cfg_scale=1.0,
+            mode="edit", init_image_b64="AAAA",
+        )
+        code = eng.build_generate_code(req, {"sd_server_port": 8088, "scenario": qt, "model_spec": qt["model_spec"]}, "/content/out.png")
+        ast.parse(code)
+        self.assertNotIn("armV5-moss-edit-lora", code)
+        self.assertIn("640x1120", code)
+
+    def test_v118_gallery_management_api(self) -> None:
+        import io
+        import zipfile
+        from PIL import Image
+        from fastapi.testclient import TestClient
+        from main import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _rm, _cfg = create_app(app_root=Path(tmp), adapter_override=RichStubAdapter())
+            g = app.state.gallery
+            b1, b2, b3 = io.BytesIO(), io.BytesIO(), io.BytesIO()
+            Image.new("RGB", (64, 64), (255, 0, 0)).save(b1, format="PNG")
+            Image.new("RGB", (128, 128), (0, 255, 0)).save(b2, format="PNG")
+            Image.new("RGB", (64, 64), (0, 0, 255)).save(b3, format="PNG")
+            r1 = g.save_image(b1.getvalue(), {"prompt": "cute red fox in snow", "scenario_id": "moss-image-sft-turbo", "elapsed_sec": 22.0, "is_nsfw": False, "seed": 101})
+            r2 = g.save_image(b2.getvalue(), {"prompt": "cyberpunk portrait night", "scenario_id": "noctq-v4-qwen-image-21", "elapsed_sec": 45.0, "is_nsfw": True, "seed": 987654, "mode": "edit", "parent_id": r1["id"]})
+            r3 = g.save_image(b3.getvalue(), {"prompt": "minimal coffee poster", "scenario_id": "moss-image-sft-turbo", "elapsed_sec": 18.0, "is_nsfw": False, "seed": 303})
+
+            # Drop an orphan PNG file inside outputs/
+            orphan = g.outputs_dir / "2026-12-20" / "orphan_leftover.png"
+            orphan.parent.mkdir(parents=True, exist_ok=True)
+            orphan.write_bytes(b3.getvalue())
+
+            client = TestClient(app)
+
+            # PATCH favorite & tags
+            rp = client.patch(f"/api/gallery/{r1['id']}", json={"favorite": True, "tags": ["animal", "winter", "animal"]})
+            self.assertEqual(rp.status_code, 200)
+            self.assertTrue(rp.json()["item"]["favorite"])
+            self.assertEqual(rp.json()["item"]["tags"], ["animal", "winter"])
+
+            # Filter q / favorite / hide_nsfw / tag / scenario_id / sort
+            self.assertEqual(len(client.get("/api/gallery?q=fox").json()["items"]), 1)
+            self.assertEqual(len(client.get("/api/gallery?q=987654").json()["items"]), 1)
+            self.assertEqual(len(client.get("/api/gallery?favorite_only=true").json()["items"]), 1)
+            self.assertEqual(len(client.get("/api/gallery?hide_nsfw=true").json()["items"]), 2)
+            self.assertEqual(len(client.get("/api/gallery?tag=winter").json()["items"]), 1)
+            self.assertEqual(len(client.get("/api/gallery?scenario_id=noctq-v4-qwen-image-21").json()["items"]), 1)
+            fastest = client.get("/api/gallery?sort=fastest").json()["items"]
+            self.assertEqual(fastest[0]["id"], r3["id"])
+            largest = client.get("/api/gallery?sort=largest").json()["items"]
+            self.assertEqual(largest[0]["id"], r2["id"])
+
+            # Stats & orphan cleanup
+            stats = client.get("/api/gallery/stats").json()
+            self.assertEqual(stats["total"], 3)
+            self.assertEqual(stats["favorites"], 1)
+            self.assertEqual(stats["nsfw_count"], 1)
+            self.assertEqual(stats["orphan_count"], 1)
+            cln = client.post("/api/gallery/cleanup-orphans").json()
+            self.assertEqual(cln["removed_count"], 1)
+            self.assertFalse(orphan.exists())
+            self.assertTrue(Path(r1["abs_path"]).is_file())
+
+            # Batch ZIP export
+            rz = client.post("/api/gallery/batch-zip", json={"ids": [r1["id"], r3["id"]]})
+            self.assertEqual(rz.status_code, 200)
+            self.assertEqual(rz.headers["content-type"], "application/zip")
+            with zipfile.ZipFile(io.BytesIO(rz.content)) as zf:
+                names = zf.namelist()
+                self.assertIn("metadata.json", names)
+                self.assertEqual(len([n for n in names if n.endswith(".png")]), 2)
+
+            # Batch delete
+            rd = client.post("/api/gallery/batch-delete", json={"ids": [r2["id"], r3["id"]]})
+            self.assertEqual(rd.status_code, 200)
+            self.assertEqual(rd.json()["deleted_count"], 2)
+            self.assertEqual(len(client.get("/api/gallery").json()["items"]), 1)
+            self.assertFalse(Path(r2["abs_path"]).exists())
+
+    def test_v118_neg_preset_guard_contract(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (Path(__file__).resolve().parent.parent / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("DEFAULT_ZH_NEG_PRESET", js)
+        self.assertIn("忽略负向词", js)
+        self.assertIn("negPromptLabel", html)
+        self.assertIn("galleryDetailDialog", html)
+        self.assertIn("gallerySearchInput", html)
+        self.assertIn("btnGalleryBatchZip", html)
+        self.assertIn("btnGalleryBatchDelete", html)
+
 
 if __name__ == "__main__":
     unittest.main()

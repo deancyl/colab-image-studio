@@ -35,6 +35,8 @@
 
   const DEFAULT_NEG_PRESET =
     "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, blurry";
+  const DEFAULT_ZH_NEG_PRESET =
+    "低画质，模糊，噪点，塑料皮肤，肢体畸形，多余手指，缺指，水印，乱码文字，签名";
 
   const state = {
     config: {},
@@ -215,6 +217,7 @@
     const trimmed = String(val || "").trim();
     if (!trimmed) return true;
     if (trimmed === DEFAULT_NEG_PRESET.trim()) return true;
+    if (trimmed === DEFAULT_ZH_NEG_PRESET.trim()) return true;
     return state.scenarios.some((s) => s && s.default_negative && String(s.default_negative).trim() === trimmed);
   }
 
@@ -260,6 +263,16 @@
       } else {
         langLbl.textContent = "正向提示词（✅ 原生支持中英文超长自然语言，短句建议点「🪄 一键优化」补全单幅与姿势）";
         promptEl.placeholder = "直接写中文想法即可；短句建议点右上角「🪄 一键优化提示词」自动补全单幅构图、画风与手脚姿势...";
+      }
+    }
+    const negLbl = $("negPromptLabel");
+    if (negLbl) {
+      if (sc.prompt_lang === "bilingual_llm" && Number(sc.default_cfg ?? 1.0) <= 1.2) {
+        negLbl.textContent = "负向提示词（当前 CFG 1.0 下忽略，无需填写）";
+      } else if (sc.prompt_lang === "bilingual_llm") {
+        negLbl.textContent = "负向提示词（推荐使用中文自然语言描述）";
+      } else {
+        negLbl.textContent = "负向提示词 (不想出现的元素)";
       }
     }
     if (sc.lock_steps_hint) {
@@ -798,26 +811,208 @@
   }
 
   // ==================== 画廊 ====================
+  const galSelected = new Set();
+  let galSearchTimer = null;
+
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (v >= 1024 * 1024 * 1024) return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MiB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(0)} KiB`;
+    return `${v} B`;
+  }
+
+  function updateGalleryBatchBar() {
+    const bar = $("galleryBatchBar");
+    const cnt = $("gallerySelectedCount");
+    if (!bar || !cnt) return;
+    cnt.textContent = `已选 ${galSelected.size} 张`;
+    bar.classList.toggle("hidden", galSelected.size === 0);
+  }
+
+  async function refreshGalleryStats() {
+    try {
+      const st = await api("/api/gallery/stats");
+      const line = $("galleryStatsLine");
+      if (line) {
+        const orphanNote = st.orphan_count ? ` · 可清理孤儿 ${st.orphan_count} 个 (${fmtBytes(st.orphan_bytes)})` : "";
+        line.textContent = `共 ${st.total} 张 · 收藏 ${st.favorites} · NSFW ${st.nsfw_count} · 占用 ${fmtBytes(st.total_bytes)}${orphanNote}`;
+      }
+      const scSel = $("galleryScenarioFilter");
+      if (scSel) {
+        const cur = scSel.value;
+        scSel.innerHTML = `<option value="">全部模型</option>` +
+          (st.scenarios || []).map((id) => `<option value="${id}">${id}</option>`).join("");
+        scSel.value = cur;
+      }
+      const tagSel = $("galleryTagFilter");
+      if (tagSel) {
+        const cur = tagSel.value;
+        tagSel.innerHTML = `<option value="">全部标签</option>` +
+          (st.tags || []).map((t) => `<option value="${t}">${t}</option>`).join("");
+        tagSel.value = cur;
+      }
+    } catch (_e) {}
+  }
+
+  async function fetchFilteredGallery() {
+    const params = new URLSearchParams();
+    const q = ($("gallerySearchInput") && $("gallerySearchInput").value.trim()) || "";
+    const sc = ($("galleryScenarioFilter") && $("galleryScenarioFilter").value) || "";
+    const md = ($("galleryModeFilter") && $("galleryModeFilter").value) || "";
+    const tg = ($("galleryTagFilter") && $("galleryTagFilter").value) || "";
+    const sort = ($("gallerySortSelect") && $("gallerySortSelect").value) || "newest";
+    const fav = Boolean($("galleryFavOnlyCheck") && $("galleryFavOnlyCheck").checked);
+    const hideNsfw = Boolean($("hideNsfwGalleryCheck") && $("hideNsfwGalleryCheck").checked);
+    if (q) params.set("q", q);
+    if (sc) params.set("scenario_id", sc);
+    if (md) params.set("mode", md);
+    if (tg) params.set("tag", tg);
+    if (sort) params.set("sort", sort);
+    if (fav) params.set("favorite_only", "true");
+    if (hideNsfw) params.set("hide_nsfw", "true");
+    const r = await api(`/api/gallery?${params.toString()}`);
+    state.gallery = r.items || [];
+    renderGallery();
+    refreshGalleryStats();
+  }
+
+  function openGalleryDetail(it) {
+    const dlg = $("galleryDetailDialog");
+    if (!dlg || !it) return;
+    $("gdTitle").textContent = `${it.id} · ${it.scenario_id || "未知模型"}`;
+    $("gdImg").src = it.url;
+    const stepTxt = it.actual_steps != null ? `${it.steps}（实跑 ${it.actual_steps}）` : `${it.steps}`;
+    $("gdMeta").textContent =
+      `尺寸 ${it.width}×${it.height} · 大小 ${fmtBytes(it.bytes)} · 耗时 ${it.elapsed_sec}s · 步数 ${stepTxt} · CFG ${it.cfg_scale} · Seed ${it.seed} · ${it.created_at || ""}`;
+    $("gdTagsInput").value = (it.tags || []).join(", ");
+    $("gdFavCheck").checked = Boolean(it.favorite);
+    $("gdNsfwCheck").checked = Boolean(it.is_nsfw);
+    $("gdPromptBox").textContent = it.prompt || "(无提示词)";
+    $("gdDownloadLink").href = it.url;
+    $("gdDownloadLink").download = `${it.id}.png`;
+
+    const jumpBtn = $("gdJumpParentBtn");
+    if (it.parent_id) {
+      jumpBtn.classList.remove("hidden");
+      jumpBtn.onclick = () => {
+        const parent = state.gallery.find((x) => x.id === it.parent_id);
+        if (parent) openGalleryDetail(parent);
+        else toast(`未在当前筛选结果中找到原图 ${it.parent_id}`, "info");
+      };
+    } else {
+      jumpBtn.classList.add("hidden");
+    }
+
+    const patchItem = async (body) => {
+      const res = await api(`/api/gallery/${encodeURIComponent(it.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      Object.assign(it, res.item || {});
+      renderGallery();
+      refreshGalleryStats();
+    };
+    $("gdSaveTagsBtn").onclick = async () => {
+      await patchItem({ tags: $("gdTagsInput").value });
+      toast("标签已保存。", "ok", 2000);
+    };
+    $("gdFavCheck").onchange = () => patchItem({ favorite: $("gdFavCheck").checked });
+    $("gdNsfwCheck").onchange = () => patchItem({ is_nsfw: $("gdNsfwCheck").checked });
+    $("gdCopyPromptBtn").onclick = () => {
+      navigator.clipboard.writeText(it.prompt || "");
+      toast("已复制正向提示词。", "ok", 2000);
+    };
+    $("gdReuseBtn").onclick = () => {
+      $("promptInput").value = it.prompt || "";
+      $("negPromptInput").value = it.negative_prompt || "";
+      $("seedInput").value = it.seed ?? -1;
+      $("stepsSlider").value = it.steps || 12;
+      $("stepsVal").textContent = String(it.steps || 12);
+      $("cfgSlider").value = it.cfg_scale || 1.0;
+      $("cfgVal").textContent = Number(it.cfg_scale || 1.0).toFixed(1);
+      dlg.close();
+      switchTab("txt2img");
+    };
+    $("gdSendI2IBtn").onclick = () => { dlg.close(); sendImageToTab(it.url, "img2img", it.id); };
+    $("gdSendInpaintBtn").onclick = () => { dlg.close(); sendImageToTab(it.url, "inpaint", it.id); };
+    $("gdSendEditBtn").onclick = () => { dlg.close(); sendImageToTab(it.url, "edit", it.id); };
+    $("gdPosterBtn").onclick = () => {
+      if (window.PosterOverlayStudio) window.PosterOverlayStudio.open(it.url);
+    };
+    $("gdDeleteBtn").onclick = async () => {
+      const ok = await confirmModal("删除本地图片", "确定永久删除这张本地原图吗？此操作无法撤销。");
+      if (!ok) return;
+      await api(`/api/gallery/${encodeURIComponent(it.id)}`, { method: "DELETE" });
+      galSelected.delete(it.id);
+      state.gallery = state.gallery.filter((x) => x.id !== it.id);
+      dlg.close();
+      renderGallery();
+      refreshGalleryStats();
+      toast("已删除图片。", "ok");
+    };
+    $("gdCloseBtn").onclick = () => dlg.close();
+    dlg.showModal();
+  }
+
   function renderGallery() {
     $("navGalleryCount").textContent = String(state.gallery.length);
     const grid = $("galleryGrid");
     grid.innerHTML = "";
+    updateGalleryBatchBar();
     if (!state.gallery.length) {
-      grid.innerHTML = `<div class="muted-text">画廊为空，去「文生图」创作你的第一张图片吧！</div>`;
+      grid.innerHTML = `<div class="muted-text">没有符合条件的图片，试试清空筛选或去「文生图」创作吧！</div>`;
       return;
     }
     state.gallery.forEach((it) => {
       const card = document.createElement("div");
-      card.className = "gal-card";
+      card.className = "gal-card" + (galSelected.has(it.id) ? " selected" : "");
+
+      const media = document.createElement("div");
+      media.className = "gal-media";
+
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "gal-select-chk";
+      chk.checked = galSelected.has(it.id);
+      chk.onclick = (ev) => {
+        ev.stopPropagation();
+        if (chk.checked) galSelected.add(it.id);
+        else galSelected.delete(it.id);
+        card.classList.toggle("selected", chk.checked);
+        updateGalleryBatchBar();
+      };
+
+      const favBtn = document.createElement("button");
+      favBtn.type = "button";
+      favBtn.className = "gal-fav-btn" + (it.favorite ? " active" : "");
+      favBtn.textContent = it.favorite ? "★" : "☆";
+      favBtn.title = it.favorite ? "取消收藏" : "收藏";
+      favBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const nextVal = !Boolean(it.favorite);
+        try {
+          const res = await api(`/api/gallery/${encodeURIComponent(it.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ favorite: nextVal }),
+          });
+          it.favorite = Boolean(res.item && res.item.favorite);
+          favBtn.classList.toggle("active", it.favorite);
+          favBtn.textContent = it.favorite ? "★" : "☆";
+          refreshGalleryStats();
+        } catch (e) {
+          toast(`收藏失败: ${e.message}`, "error");
+        }
+      };
 
       const img = document.createElement("img");
       img.src = it.preview_url || it.url;
       img.loading = "lazy";
       img.alt = it.prompt || it.id;
-      img.onclick = () => {
-        $("lightboxImg").src = it.url;
-        $("lightboxDialog").showModal();
-      };
+      img.onclick = () => openGalleryDetail(it);
+      media.append(img, chk, favBtn);
 
       const meta = document.createElement("div");
       meta.className = "gal-meta";
@@ -828,16 +1023,22 @@
 
       const sub = document.createElement("div");
       sub.className = "gal-sub";
-      const lineage = it.parent_id ? " · 改图衍生" : "";
+      const lineage = it.parent_id ? " · 衍生" : "";
+      const nsfwTag = it.is_nsfw ? " · NSFW" : "";
       const stepTag = it.actual_steps != null ? ` · ${it.actual_steps}步` : "";
-      sub.textContent = `${it.width}×${it.height} · ${it.elapsed_sec}s · Seed ${it.seed}${stepTag}${lineage}`;
+      sub.textContent = `${it.width}×${it.height} · ${it.elapsed_sec}s · Seed ${it.seed}${stepTag}${lineage}${nsfwTag}`;
 
       const acts = document.createElement("div");
       acts.className = "gal-actions";
 
+      const btnDetail = document.createElement("button");
+      btnDetail.className = "btn xs ghost";
+      btnDetail.textContent = "详情";
+      btnDetail.onclick = () => openGalleryDetail(it);
+
       const btnReuse = document.createElement("button");
       btnReuse.className = "btn xs ghost";
-      btnReuse.textContent = "复用参数";
+      btnReuse.textContent = "复用";
       btnReuse.onclick = () => {
         $("promptInput").value = it.prompt || "";
         $("negPromptInput").value = it.negative_prompt || "";
@@ -849,30 +1050,19 @@
         switchTab("txt2img");
       };
 
-      const btnI2I = document.createElement("button");
-      btnI2I.className = "btn xs ghost";
-      btnI2I.textContent = "送图生图";
-      btnI2I.onclick = () => sendImageToTab(it.url, "img2img", it.id);
+      const btnEdit = document.createElement("button");
+      btnEdit.className = "btn xs ghost";
+      btnEdit.textContent = "改图";
+      btnEdit.onclick = () => sendImageToTab(it.url, "edit", it.id);
 
-      const btnDel = document.createElement("button");
-      btnDel.className = "btn xs ghost";
-      btnDel.textContent = "删除";
-      btnDel.onclick = async () => {
-        const ok = await confirmModal("删除本地图片", "确定永久删除这张已生成的本地原图吗？此操作无法撤销。");
-        if (!ok) return;
-        try {
-          await api(`/api/gallery/${encodeURIComponent(it.id)}`, { method: "DELETE" });
-          state.gallery = state.gallery.filter((x) => x.id !== it.id);
-          renderGallery();
-          toast("已删除图片。", "ok");
-        } catch (e) {
-          toast(`删除失败: ${e.message}`, "error");
-        }
-      };
+      const btnPoster = document.createElement("button");
+      btnPoster.className = "btn xs ghost";
+      btnPoster.textContent = "叠字";
+      btnPoster.onclick = () => window.PosterOverlayStudio && window.PosterOverlayStudio.open(it.url);
 
-      acts.append(btnReuse, btnI2I, btnDel);
+      acts.append(btnDetail, btnReuse, btnEdit, btnPoster);
       meta.append(p, sub, acts);
-      card.append(img, meta);
+      card.append(media, meta);
       grid.appendChild(card);
     });
   }
@@ -1325,7 +1515,19 @@
     if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
     $("btnClearPrompt").onclick = () => { $("promptInput").value = ""; };
-    $("btnFillNegPreset").onclick = () => { $("negPromptInput").value = DEFAULT_NEG_PRESET; };
+    $("btnFillNegPreset").onclick = () => {
+      const sc = getSelectedScenario();
+      if (sc && sc.prompt_lang === "bilingual_llm" && Number(sc.default_cfg ?? 1.0) <= 1.2) {
+        toast("当前 Turbo 档（CFG 1.0）会忽略负向词，无需填写（已保持清空）。", "info", 3800);
+        return;
+      }
+      if (sc && sc.prompt_lang === "bilingual_llm") {
+        $("negPromptInput").value = sc.default_negative || DEFAULT_ZH_NEG_PRESET;
+        toast("已填入适配中文模型的通用防崩词。", "ok", 2500);
+        return;
+      }
+      $("negPromptInput").value = (sc && sc.default_negative) || DEFAULT_NEG_PRESET;
+    };
     $("btnRandomSeed").onclick = () => { $("seedInput").value = "-1"; };
     $("btnReuseLastSeed").onclick = () => { if (state.lastSeed >= 0) $("seedInput").value = String(state.lastSeed); };
 
@@ -1543,14 +1745,70 @@
     $("btnRunComfyJson").onclick = () => handleGenerate("comfy_workflow");
     $("btnAddLora").onclick = () => addLoraRow();
     $("btnRefreshAccounts").onclick = () => refreshAccounts(true);
-    $("btnRefreshGallery").onclick = async () => {
-      const hideNsfw = Boolean($("hideNsfwGalleryCheck") && $("hideNsfwGalleryCheck").checked);
-      const r = await api(`/api/gallery${hideNsfw ? "?hide_nsfw=true" : ""}`);
-      state.gallery = r.items || [];
-      renderGallery();
-    };
-    if ($("hideNsfwGalleryCheck")) {
-      $("hideNsfwGalleryCheck").onchange = () => $("btnRefreshGallery").click();
+    $("btnRefreshGallery").onclick = () => fetchFilteredGallery();
+    if ($("gallerySearchInput")) {
+      $("gallerySearchInput").oninput = () => {
+        clearTimeout(galSearchTimer);
+        galSearchTimer = setTimeout(() => fetchFilteredGallery(), 200);
+      };
+    }
+    ["galleryScenarioFilter", "galleryModeFilter", "galleryTagFilter", "gallerySortSelect", "galleryFavOnlyCheck", "hideNsfwGalleryCheck"].forEach((id) => {
+      if ($(id)) $(id).onchange = () => fetchFilteredGallery();
+    });
+    if ($("btnGallerySelectAll")) {
+      $("btnGallerySelectAll").onclick = () => {
+        state.gallery.forEach((it) => galSelected.add(it.id));
+        renderGallery();
+      };
+    }
+    if ($("btnGalleryClearSel")) {
+      $("btnGalleryClearSel").onclick = () => {
+        galSelected.clear();
+        renderGallery();
+      };
+    }
+    if ($("btnGalleryBatchDelete")) {
+      $("btnGalleryBatchDelete").onclick = async () => {
+        if (!galSelected.size) return;
+        const ok = await confirmModal("批量删除本地图片", `确定永久删除所选的 ${galSelected.size} 张本地原图吗？此操作无法撤销。`);
+        if (!ok) return;
+        const res = await api("/api/gallery/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: Array.from(galSelected) }),
+        });
+        galSelected.clear();
+        await fetchFilteredGallery();
+        toast(`已永久删除 ${res.deleted_count || 0} 张图片。`, "ok");
+      };
+    }
+    if ($("btnGalleryBatchZip")) {
+      $("btnGalleryBatchZip").onclick = async () => {
+        if (!galSelected.size) return;
+        const resp = await fetch("/api/gallery/batch-zip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: Array.from(galSelected) }),
+        });
+        if (!resp.ok) {
+          toast("打包 ZIP 失败，请重试。", "error");
+          return;
+        }
+        const blob = await resp.blob();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `colab-image-studio-selected-${galSelected.size}.zip`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+        toast(`已打包导出 ${galSelected.size} 张原图与 metadata.json。`, "ok");
+      };
+    }
+    if ($("btnGalleryCleanupOrphans")) {
+      $("btnGalleryCleanupOrphans").onclick = async () => {
+        const res = await api("/api/gallery/cleanup-orphans", { method: "POST" });
+        await refreshGalleryStats();
+        toast(`已清理 ${res.removed_count || 0} 个孤儿文件，释放 ${fmtBytes(res.freed_bytes || 0)}。`, "ok");
+      };
     }
     if ($("btnRestartFromStale")) {
       $("btnRestartFromStale").onclick = () => $("btnShutdown").click();
