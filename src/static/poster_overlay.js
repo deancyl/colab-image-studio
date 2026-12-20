@@ -15,15 +15,15 @@
     }
     const dlg = document.createElement("dialog");
     dlg.id = "posterOverlayDialog";
-    dlg.className = "modal-dialog poster-overlay-dialog";
+    dlg.className = "modal poster-overlay-dialog";
     dlg.innerHTML = `
       <div class="poster-overlay-shell">
         <div class="poster-overlay-head">
           <div>
             <strong>无字底图 + 本地高清叠字海报（0 错字 · 可导出 SVG）</strong>
-            <div class="muted-note">纯本地 Canvas/SVG 合成，不消耗算力、彻底告别「未来己来」错别字与乱码。</div>
+            <div class="muted-text">纯本地 Canvas/SVG 合成，不消耗算力、彻底告别「未来己来」错别字与乱码。</div>
           </div>
-          <button type="button" class="btn-ghost" id="poCloseBtn">关闭</button>
+          <button type="button" class="btn sm ghost" id="poCloseBtn">关闭</button>
         </div>
         <div class="poster-overlay-body">
           <div class="poster-canvas-wrap">
@@ -75,8 +75,8 @@
               </label>
             </div>
             <div class="po-actions">
-              <button type="button" class="btn-primary" id="poExportPngBtn">导出高清 PNG</button>
-              <button type="button" class="btn-secondary" id="poExportSvgBtn">导出可编辑 SVG</button>
+              <button type="button" class="btn sm primary" id="poExportPngBtn">导出高清 PNG</button>
+              <button type="button" class="btn sm ghost" id="poExportSvgBtn">导出可编辑 SVG</button>
             </div>
           </div>
         </div>

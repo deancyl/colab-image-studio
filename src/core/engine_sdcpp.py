@@ -588,7 +588,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
         edit_lora_name = str((plan.get("model_spec") or {}).get("edit_lora_name") or "").strip()
         if req.mode == "edit" and use_edits and edit_lora_name and f"<lora:{edit_lora_name}:" not in prompt_text:
-            prompt_text = f"{prompt_text}<lora:{edit_lora_name}:1.0>"
+            prompt_text = f"{prompt_text} <lora:{edit_lora_name}:1.0>" if prompt_text else f"<lora:{edit_lora_name}:1.0>"
 
         extra_args: Dict[str, Any] = {
             "negative_prompt": req.negative_prompt or "",
@@ -674,10 +674,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                         lf.seek(log_start)
                         delta = lf.read()
-                    ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-\s*[\d.]+\s*(?:s/it|it/s)", delta)
+                    ms = re.findall(r"\\|\\s*(\\d+)/(\\d+)\\s*-\\s*[\\d.]+\\s*(?:s/it|it/s)", delta)
                     if ms:
                         actual_steps = int(ms[-1][1])
-                    me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)
+                    me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
                     if me:
                         ec_skipped = int(me.group(1))
                 items = data.get("data") or []
@@ -744,10 +744,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                     lf.seek(log_start)
                     delta = lf.read()
-                ms = re.findall(r"\|\s*(\d+)/(\d+)\s*-\s*[\d.]+\s*(?:s/it|it/s)", delta)
+                ms = re.findall(r"\\|\\s*(\\d+)/(\\d+)\\s*-\\s*[\\d.]+\\s*(?:s/it|it/s)", delta)
                 if ms:
                     actual_steps = int(ms[-1][1])
-                me = re.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)
+                me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
                 if me:
                     ec_skipped = int(me.group(1))
             items = data.get("data") or []

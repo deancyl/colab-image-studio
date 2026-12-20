@@ -18,11 +18,13 @@ if str(_SRC_DIR) not in sys.path:
 from core.bridge_adapter import ColabBridgeAdapter
 from core.desktop_shell import AppShellConfig, compute_disk_build_id, load_shell_config, run_desktop_main
 from core.gallery_store import GalleryStore
+from core.model_catalog import get_default_scenario_id
 from core.runtime_manager import RuntimeManager
 from routers.openai_images_router import build_openai_images_router
 from routers.studio_router import build_studio_router
 
 APP_ID = "colab-image-studio"
+APP_VERSION = "1.2.0"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 18792,
     "preferred_mode": "free",
@@ -33,7 +35,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "prebuilt_release_url_template": "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz",
     "enable_dit_cache": True,
     "offload_policy": "auto",
-    "active_scenario": "moss-image-sft-turbo",
+    "active_scenario": get_default_scenario_id(),
     "acquire_strategy": "sequential",
     "queue_retry_on_no_gpu": True,
     "queue_retry_interval_sec": 25,
@@ -82,7 +84,7 @@ def create_app(
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
-    app = FastAPI(title="Colab Image Studio", version="1.1.9")
+    app = FastAPI(title="Colab Image Studio", version=APP_VERSION)
 
     @app.middleware("http")
     async def _no_cache_local_assets(request, call_next):

@@ -1,5 +1,20 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.0 (2026-12-20)
+
+- **P0 能力契约单一真相源与改图全链路闭环**：
+  - `model_catalog.py` 新增 `DEFAULT_SCENARIO_ID = "qwen-image-21-turbo-uncensored"` / `get_default_scenario_id()`（保持 `SCENARIO_PRESETS[0]` 为 `moss-image-sft-turbo`）。
+  - 前后端（`app.js`、`studio_router.py`、`openai_images_router.py`）统一校验 `capabilities[mode]` 与 `init_image_b64`；新增 `#editCompatBanner`（随 `renderTelemetry()` 实时刷新）与一键切换 `Qwen-Image-2.1 Turbo`；底图自动对齐 `32px`。
+  - `prompt_optimizer.py` 区分改图「局部微调 / 大幅动作表情重绘」，补 `english_clip` + `edit` 规则与空 prompt 校验，`User-Agent` 对齐 `APP_VERSION`。
+- **MOSS 负向提示词防崩治理与同类 UX 修复**：
+  - 基于 `moss-image-sft` 同参数 A/B 实证（留空干净 vs 10 词中文负向噪点崩坏），3 端统一区分 `cjk_long` / `en_long`、`runtime_manager.py` 透出 `cache_mode`；`DEFAULT_MOSS_NEG_PRESET` 精简为 `blurry, lowres, watermark, deformed`；修复 `btnUndoOptimize` 漏刷新、画廊复用跨模型元信息未同步/未知采样器清空、进入 `edit` Tab 清理残留预设负向词。
+- **P1 更新横幅治理、安全修复与状态机稳固**：
+  - `desktop_shell.py` 拆分 `backend_build_id` / `frontend_build_id`（相对路径哈希 + 剪枝 + 1s TTL）；纯前端更新只提示刷新不劝杀 GPU；对齐真实托盘菜单文案并修双弹 Toast 与 `finally` 竞态；`/api/system/shutdown` 支持 `release_free`。
+  - 修复存储型 DOM XSS（`refreshGalleryStats()`）、`poster_overlay.js` 5 个缺失类名与对话框宽度、`parentItemId` 谱系污染、`state.lastStatus` 死代码、`already exists` 空转 20 轮、412 二次领养异常、`SessionNotFoundError` 轮询 fail-fast 与 `ReadTimeout` 盲重试。
+- **P2 云端优先无审查 LLM 预设与代码卫生**：
+  - `#promptLlmDrawer` 新增 **OpenRouter** / **Venice.ai** 云端预设（保留 Ollama/LM Studio/llama-server 离线回退）；补 3 个密钥清除按钮；排队间隔文案对齐 `25s`；`engine_sdcpp.py` 清零 `\|` / `\d` 转义警告与 LoRA 前置空格。
+- **验证**：`node --check` + `python -W error -m py_compile` + 全量单测 **`64/64 PASS`**（新增后端行为测试 + Node.js VM 前端行为测试）。
+
 ## v1.1.9 (2026-12-20)
 
 - **模型场景卡片精简重构（6 主力 + 5 折叠旧版兼容）**：

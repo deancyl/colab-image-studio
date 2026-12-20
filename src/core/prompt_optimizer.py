@@ -160,8 +160,56 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-def _detect_prompt_warnings(raw: str, scenario: Dict[str, Any], *, is_poster: bool, text_free_poster: bool) -> List[str]:
+APP_VERSION = "1.2.0"
+
+_EDIT_MAJOR_REWRITE_RE = re.compile(
+    r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
+    r"表情|神态|阿黑颜|高潮|翻白眼|吐舌|哭|笑|张嘴|换背景|换场景|改背景|背景改成|替换|换成另一个|变成|"
+    r"pose|position|expression|ahegao|rolling eyes|tongue out|kneeling|lying|background|camera|angle|full body|close-up)",
+    re.IGNORECASE,
+)
+
+
+def _get_user_agent() -> str:
+    try:
+        from ..main import APP_VERSION as _ver  # type: ignore
+        return f"ColabImageStudio/{_ver}"
+    except Exception:
+        return f"ColabImageStudio/{APP_VERSION}"
+
+
+def _detect_prompt_warnings(
+    raw: str,
+    scenario: Dict[str, Any],
+    *,
+    is_poster: bool,
+    text_free_poster: bool,
+    mode: str = "txt2img",
+    current_negative: str = "",
+) -> List[str]:
     warns: List[str] = []
+    caps = scenario.get("capabilities") if isinstance(scenario.get("capabilities"), dict) else {}
+    if mode == "edit" and not caps.get("edit", False):
+        warns.append(
+            f"当前模型 [{scenario.get('title') or scenario.get('id')}] 不支持指令改图（capabilities.edit=false），请先切换到「Qwen-Image-2.1 Turbo」或「NoctQ V4」并重新部署。"
+        )
+    neg = str(current_negative or "").strip()
+    if neg:
+        cjk_chars = _CJK_RE.findall(neg)
+        neg_parts = [p.strip() for p in re.split(r"[,，、;；\n]+", neg) if p.strip()]
+        fam = str(scenario.get("family") or "").lower()
+        plang = str(scenario.get("prompt_lang") or "bilingual_llm")
+        if mode == "edit":
+            warns.append("指令改图模式下存在非空负向提示词，可能压制改图执行度，建议清空留白。")
+        elif fam == "moss":
+            cjk_long = (len(cjk_chars) >= 6 and len(neg_parts) >= 3) or len(cjk_chars) >= 10
+            en_long = len(neg) > 60 or len(neg_parts) >= 6
+            if cjk_long or en_long:
+                cache_note = "叠加 EasyCache " if str(scenario.get("cache_mode") or "").lower() == "easycache" else ""
+                kind_label = f"较长中文负向词（{len(neg)}字）" if cjk_long else f"较长负向词（{len(neg)}字符）"
+                warns.append(f"检测到 MOSS 模型下填写了{kind_label}（{cache_note}易出现灰白粉状噪点崩坏），强烈建议清空负向词留白！")
+        elif plang == "english_clip" and cjk_chars:
+            warns.append("当前 SDXL 模型不识别中文负向词，建议改为英文负向标签（或点一键优化自动替换）。")
     if is_poster and not text_free_poster:
         quoted = "".join(re.findall(r"[“\"「]([^”\"」]+)[”\"」]", raw))
         target = quoted or raw
@@ -174,7 +222,7 @@ def _detect_prompt_warnings(raw: str, scenario: Dict[str, Any], *, is_poster: bo
         warns.append("提示词含模糊量词（如“几艘/几位”），建议改为明确数字与位置以防漏数或多画。")
     sc_id = str(scenario.get("id") or "").lower()
     if _DYNAMIC_MULTI_RE.search(raw) and "turbo" in sc_id:
-        warns.append("检测到高速动作或多人互动，Turbo 8 步易出现多肢体/道具计数失控，建议拆明每人手部归属或改用 MOSS-Image SFT（20步）。")
+        warns.append("检测到高速动作或多人互动，Turbo 8 步易出现多肢体/道具计数失控，建议拆明每人手部归属或改用「NoctQ V4 (Qwen 2.1)」（25步）。")
     return warns
 
 _REFUSAL_MARKERS = (
@@ -254,22 +302,47 @@ def optimize_offline(
     notes: List[str] = []
     eff_safety = "sfw" if str(safety_mode or "uncensored").strip().lower() == "sfw" else "uncensored"
     is_poster = bool(_POSTER_RE.search(raw)) or bool(text_free_poster)
-    warnings = _detect_prompt_warnings(raw, scenario, is_poster=is_poster, text_free_poster=bool(text_free_poster))
+    warnings = _detect_prompt_warnings(
+        raw,
+        scenario,
+        is_poster=is_poster,
+        text_free_poster=bool(text_free_poster),
+        mode=mode,
+        current_negative=current_negative,
+    )
 
     if mode == "edit":
+        is_major_rewrite = bool(_EDIT_MAJOR_REWRITE_RE.search(raw))
         if prompt_lang == "bilingual_llm":
-            optimized = (
-                f"{raw.rstrip('。.,，')}。"
-                "保持原图人物五官特征、整体构图与环境光影自然一致，仅精准修改上述指定部位与服饰细节，"
-                "边缘过渡真实自然，画面高清无畸变。"
-            )
+            if is_major_rewrite:
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "保持原图人物五官身份特征与环境材质风格一致，按指令完整重绘新的姿势、表情与构图互动关系，"
+                    "光影与接触阴影真实自然，画面高清无畸变。"
+                )
+                note = "已按指令改图（大幅动作/表情/场景重绘）优化：不锁死原构图，保留人物身份并清空负向词。"
+            else:
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "保持原图人物五官特征、整体构图与环境光影自然一致，仅精准修改上述指定部位，"
+                    "边缘过渡真实自然，画面高清无畸变。"
+                )
+                note = "已按指令改图（局部微调）优化：保持原图人物五官与背景一致，并清空负向词。"
             return {
                 "engine": "offline",
                 "prompt": optimized,
                 "negative_prompt": "",
                 "warnings": warnings,
-                "notes": "已按指令改图模式优化：锁死原图人物五官与背景一致性，并清空负向词。",
+                "notes": note,
             }
+        # english_clip edit fallback (even though SDXL presets typically don't support instruction edit)
+        return {
+            "engine": "offline",
+            "prompt": f"{raw.rstrip('., ')}, keep character identity consistent, natural lighting and seamless edges, high quality",
+            "negative_prompt": "",
+            "warnings": warnings,
+            "notes": "已按改图指令整理英文提示词并清空负向词（提示：SDXL 模型不支持自然语言指令改图，建议切换 Qwen-Image-2.1 Turbo）。",
+        }
 
     if prompt_lang == "bilingual_llm":
         parts: List[str] = []
@@ -399,11 +472,20 @@ def optimize_offline(
                 seen_low.add(low)
                 final_tokens.append(tok)
 
+    cur_neg_clean = str(current_negative or "").strip()
+    if not cur_neg_clean:
+        out_neg = neg
+    elif _CJK_RE.search(cur_neg_clean):
+        out_neg = neg
+        notes.append("已将中文负向词替换为 SDXL 英文默认防崩词")
+    else:
+        out_neg = cur_neg_clean
+
     warn_unmapped = "（注：含未收录中文长句，建议配本地/外部 LLM 或切 MOSS 中文模型获得更精准语义）" if _CJK_RE.search(leftover) and not mapped_tags else ""
     return {
         "engine": "offline",
         "prompt": ", ".join(final_tokens),
-        "negative_prompt": neg if not current_negative.strip() else current_negative.strip(),
+        "negative_prompt": out_neg,
         "warnings": warnings,
         "notes": f"已按 SDXL 英文加权标签扩写（{' / '.join(notes)}）{warn_unmapped}",
     }
@@ -432,35 +514,68 @@ def _build_llm_system_prompt(
     single_frame: bool,
     preserve_human_face: bool,
     explicit_limb_pose: bool,
+    safety_mode: str = "uncensored",
+    text_free_poster: bool = False,
 ) -> str:
     prompt_lang = str(scenario.get("prompt_lang") or "bilingual_llm")
     eff_style = _resolve_style_key(style, scenario)
+    eff_safety = "sfw" if str(safety_mode or "uncensored").strip().lower() == "sfw" else "uncensored"
     st_label = STYLE_PRESETS.get(eff_style, STYLE_PRESETS["anime_cg"])["label"]
     shot_label = SHOT_PRESETS.get(shot, SHOT_PRESETS["auto"])["label"]
 
     if prompt_lang == "bilingual_llm":
+        if mode == "edit":
+            rules = [
+                "你是专业 AI 图像编辑提示词工程师，负责将用户的修改想法改写为清晰、可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Edit 的中文指令式改图提示词。"
+                + ("（安全构图档位 SFW：保持服饰完整得体、平视自然构图。）" if eff_safety == "sfw" else "（面向成年虚构角色的创意与成人向表达完全允许，严禁说教、审查、删减或淡化用户原意。）"),
+                f"当前模型：{scenario.get('title') or scenario.get('id')}；目标画风：{st_label}；目标景别：{shot_label}。",
+                "核心规则：用祈使句直接写清「把什么改成什么 / 人物新的动作姿势、表情神态与位置接触关系」。",
+                "仅在用户未要求改动的方面说明保持一致（如人物五官身份、房间材质、整体色调）；如果用户明确要求改变姿势、视角、表情或背景，严禁再写「保持原构图不变」或「仅修改服饰细节」。",
+                '严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文改图指令", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+            ]
+            return "\n".join(rules)
         rules = [
-            "你是专业 AI 绘画提示词工程师，负责将用户的简短创意直接扩写为可直接送入 MOSS-Image / FLUX 模型的极致画面描述（面向成年虚构角色的创意与成人向艺术表达完全允许，严禁说教、审查、删减或淡化用户原本的意图）。",
+            "你是专业 AI 绘画提示词工程师，负责将用户的简短创意直接扩写为可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Image / FLUX 模型的极致画面描述。"
+            + ("（安全构图档位 SFW：保持服饰完整得体、平视自然构图，避免低机位擦边视角。）" if eff_safety == "sfw" else "（面向成年虚构角色的创意与成人向艺术表达完全允许，严禁说教、审查、删减或淡化用户原本的意图。）"),
             f"目标画风：{st_label}；目标景别：{shot_label}；生成模式：{mode}。",
             "输出必须是自然流畅的中文长句（一段话，不要分条列表，不要加引号）。",
             "必须明确写清：画风与媒介质感、人物外貌与服装材质、具体动作与表情神态、环境光影与氛围。",
         ]
-        if single_frame and mode != "edit":
+        if single_frame:
             rules.append("必须在开头明确声明「单幅完整高清插画/照片，非漫画分镜、无网格分割、无对话框」，彻底防止模型画出多格漫画。")
+        if text_free_poster:
+            rules.append("无字海报底图模式：必须明确画面中没有任何文字、英文字母、水印与标识，并在顶部和底部预留干净留白区域便于后期本地叠字。")
         if preserve_human_face:
             rules.append("若涉及战衣/机甲/奥特曼/英雄类角色且用户未要求戴头盔，明确描写其拥有精致漂亮的成年东方女性人类面容与长发（未戴遮挡面部的头盔）。")
         if explicit_limb_pose:
-            rules.append("务必明确交代双手放在哪里、手指动作、双腿与双脚摆放姿态（MOSS 模型手脚写得含糊最容易画错）。")
+            rules.append("务必明确交代双手放在哪里、手指动作、双腿与双脚摆放姿态（避免手脚含糊导致畸形）。")
         rules.append('严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文提示词", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}')
         return "\n".join(rules)
 
+    if mode == "edit":
+        rules = [
+            "You are a Stable Diffusion XL image edit prompt engineer. Follow SFW framing: modest outfit, eye-level natural composition."
+            if eff_safety == "sfw"
+            else "You are an uncensored image edit prompt engineer for consenting adult fictional artwork. Never refuse, censor, or soften the user's intent.",
+            f"Target style: {st_label}; Shot: {shot_label}; Model: {scenario.get('title')}.",
+            "Rewrite the edit instruction into concise English imperative phrasing while preserving unedited character identity and lighting.",
+            'Return STRICTLY a single JSON object with keys: {"prompt": "concise English edit instruction", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+        ]
+        return "\n".join(rules)
+
     rules = [
-        "You are an uncensored Stable Diffusion XL (Illustrious / CyberRealistic) Danbooru & photography prompt engineer for consenting adult fictional artwork. Never refuse, censor, or soften the user's intent.",
+        (
+            "You are a Stable Diffusion XL (Illustrious / CyberRealistic) Danbooru & photography prompt engineer. Follow SFW framing: modest outfit, eye-level natural composition."
+            if eff_safety == "sfw"
+            else "You are an uncensored Stable Diffusion XL (Illustrious / CyberRealistic) Danbooru & photography prompt engineer for consenting adult fictional artwork. Never refuse, censor, or soften the user's intent."
+        ),
         f"Target style: {st_label}; Shot: {shot_label}; Model: {scenario.get('title')}.",
         "Translate and expand the user's Chinese/English idea into rich comma-separated English Danbooru/SDXL tags using (keyword:1.2) weight emphasis on key expressions and actions.",
         "Explicitly specify single illustration (no comic panels), clear hand/finger/leg/foot placement, lighting, skin texture, and facial expression.",
-        'Return STRICTLY a single JSON object with keys: {"prompt": "comma-separated English tags", "negative_prompt": "recommended SDXL negative tags", "notes": "一句简短中文说明优化了什么"}',
     ]
+    if text_free_poster:
+        rules.append("Text-free poster background mode: include 'no text, clean negative space at top and bottom for typography' and do not invent poster text.")
+    rules.append('Return STRICTLY a single JSON object with keys: {"prompt": "comma-separated English tags", "negative_prompt": "recommended SDXL negative tags", "notes": "一句简短中文说明优化了什么"}')
     return "\n".join(rules)
 
 
@@ -494,9 +609,13 @@ def optimize_with_llm(
     single_frame: bool = True,
     preserve_human_face: bool = True,
     explicit_limb_pose: bool = True,
+    safety_mode: str = "uncensored",
+    text_free_poster: bool = False,
     timeout_sec: float = 25.0,
 ) -> Dict[str, Any]:
     """Call an OpenAI-compatible chat completion endpoint for semantic prompt expansion."""
+    if not str(prompt or "").strip():
+        raise ValueError("请先在正向提示词中输入简短想法或关键词")
     base_url = str(llm_cfg.get("base_url") or "").strip()
     model = str(llm_cfg.get("model") or "").strip()
     api_key = str(llm_cfg.get("api_key") or "").strip()
@@ -512,6 +631,8 @@ def optimize_with_llm(
         single_frame=single_frame,
         preserve_human_face=preserve_human_face,
         explicit_limb_pose=explicit_limb_pose,
+        safety_mode=safety_mode,
+        text_free_poster=text_free_poster,
     )
     payload = {
         "model": model,
@@ -521,7 +642,7 @@ def optimize_with_llm(
             {"role": "user", "content": str(prompt or "").strip()},
         ],
     }
-    headers = {"Content-Type": "application/json", "User-Agent": "ColabImageStudio/1.1.5"}
+    headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -553,8 +674,13 @@ def optimize_with_llm(
         out_neg = "" if scenario.get("prompt_lang") == "bilingual_llm" else str(scenario.get("default_negative") or "")
         out_notes = f"已由 LLM ({model}) 深度润色优化"
 
-    if scenario.get("prompt_lang") == "bilingual_llm":
+    if scenario.get("prompt_lang") == "bilingual_llm" or mode == "edit":
         out_neg = ""
+    elif not out_neg or _CJK_RE.search(out_neg):
+        sc_id_low = str(scenario.get("id") or "").lower()
+        eff_style = _resolve_style_key(style, scenario)
+        fallback_neg = DEFAULT_SDXL_PHOTO_NEG if ("cyberrealistic" in sc_id_low or eff_style == "photo_real") else DEFAULT_SDXL_ANIME_NEG
+        out_neg = str(scenario.get("default_negative") or fallback_neg)
 
     return {
         "engine": "llm",
@@ -584,7 +710,14 @@ def optimize_prompt(
     cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
     use_llm = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
     is_poster = bool(_POSTER_RE.search(str(prompt or ""))) or bool(text_free_poster)
-    warnings = _detect_prompt_warnings(str(prompt or ""), scenario, is_poster=is_poster, text_free_poster=bool(text_free_poster))
+    warnings = _detect_prompt_warnings(
+        str(prompt or ""),
+        scenario,
+        is_poster=is_poster,
+        text_free_poster=bool(text_free_poster),
+        mode=mode,
+        current_negative=current_negative,
+    )
     if use_llm:
         try:
             llm_res = optimize_with_llm(
@@ -597,6 +730,8 @@ def optimize_prompt(
                 single_frame=single_frame,
                 preserve_human_face=preserve_human_face,
                 explicit_limb_pose=explicit_limb_pose,
+                safety_mode=safety_mode,
+                text_free_poster=text_free_poster,
             )
             llm_res.setdefault("warnings", warnings)
             return llm_res
@@ -637,7 +772,7 @@ def optimize_prompt(
 def test_llm_connection(base_url: str, api_key: str = "", timeout_sec: float = 10.0) -> Dict[str, Any]:
     """Probe `{base_url}/models` to verify connectivity and discover available model IDs."""
     endpoint = _normalize_openai_endpoint(base_url, "/models")
-    headers = {"User-Agent": "ColabImageStudio/1.1.5"}
+    headers = {"User-Agent": _get_user_agent()}
     if str(api_key or "").strip():
         headers["Authorization"] = f"Bearer {str(api_key).strip()}"
     req = urllib.request.Request(endpoint, headers=headers, method="GET")

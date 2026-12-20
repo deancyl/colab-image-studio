@@ -3,7 +3,7 @@
   "preferred_mode": "free",
   "default_session_name": "image-studio",
   "default_engine": "sd-cpp",
-  "active_scenario": "moss-image-sft-turbo",
+  "active_scenario": "qwen-image-21-turbo-uncensored",
   "offload_policy": "auto",
   "acquire_strategy": "sequential",
   "queue_retry_on_no_gpu": true,

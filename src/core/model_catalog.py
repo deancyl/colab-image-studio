@@ -146,7 +146,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
             "llm_repo": "Comfy-Org/Qwen-Image-2.1",
             "llm_file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
         },
-        "default_negative": "低画质，模糊，塑料皮肤，肢体畸形，多余手指，水印，乱码文字",
+        "default_negative": "",
         "capabilities": {"txt2img": True, "img2img": True, "inpaint": True, "edit": True, "lora": True},
     },
     {
@@ -427,6 +427,14 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "capabilities": {"txt2img": True, "img2img": True, "inpaint": True, "edit": False, "lora": True},
     },
 ]
+
+
+DEFAULT_SCENARIO_ID = "qwen-image-21-turbo-uncensored"
+
+
+def get_default_scenario_id() -> str:
+    """Single source of truth for the recommended default scenario (keeps SCENARIO_PRESETS[0] unchanged)."""
+    return DEFAULT_SCENARIO_ID
 
 
 def list_scenarios() -> List[Dict[str, Any]]:

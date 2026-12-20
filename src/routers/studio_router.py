@@ -19,13 +19,14 @@ from pydantic import BaseModel, Field
 
 try:
     from ..core.bridge_adapter import detect_colab_cli_version
-    from ..core.desktop_shell import compute_disk_build_id
+    from ..core.desktop_shell import compute_split_build_ids
     from ..core.engine_base import GenerateRequest, LoraSpec
     from ..core.model_catalog import (
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
         assess_vram_fit,
+        get_default_scenario_id,
         get_scenario,
         list_scenarios,
     )
@@ -33,13 +34,14 @@ try:
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
     from core.bridge_adapter import detect_colab_cli_version  # type: ignore
-    from core.desktop_shell import compute_disk_build_id  # type: ignore
+    from core.desktop_shell import compute_split_build_ids  # type: ignore
     from core.engine_base import GenerateRequest, LoraSpec  # type: ignore
     from core.model_catalog import (  # type: ignore
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
         assess_vram_fit,
+        get_default_scenario_id,
         get_scenario,
         list_scenarios,
     )
@@ -112,17 +114,29 @@ def build_studio_router(
 ) -> APIRouter:
     router = APIRouter()
 
+    boot_ids = compute_split_build_ids(src_dir, use_cache=False)
+    boot_backend_id = boot_ids["backend_build_id"]
+    boot_frontend_id = boot_ids["frontend_build_id"]
+
     @router.get("/api/health")
     def api_health(request: Request) -> Dict[str, Any]:
         if getattr(request.app.state, "shutting_down", False):
             raise HTTPException(status_code=503, detail="shutting_down")
-        disk_id = compute_disk_build_id(src_dir)
+        disk = compute_split_build_ids(src_dir, use_cache=True)
+        backend_stale = bool(disk["backend_build_id"] and disk["backend_build_id"] != boot_backend_id)
+        frontend_stale = bool(disk["frontend_build_id"] and disk["frontend_build_id"] != boot_frontend_id)
         return {
             "ok": True,
             "app_id": app_id,
             "pid": os.getpid(),
             "build_id": boot_build_id,
-            "build_stale": disk_id != boot_build_id,
+            "backend_build_id": boot_backend_id,
+            "frontend_build_id": boot_frontend_id,
+            "disk_backend_build_id": disk["backend_build_id"],
+            "disk_frontend_build_id": disk["frontend_build_id"],
+            "backend_stale": backend_stale,
+            "frontend_stale": frontend_stale,
+            "build_stale": backend_stale,
             "ts": time.time(),
         }
 
@@ -133,6 +147,7 @@ def build_studio_router(
             "ok": True,
             "config": _sanitize_config_for_ui(cfg),
             "scenarios": list_scenarios(),
+            "default_scenario_id": get_default_scenario_id(),
             "free_gpus": list(FREE_ALLOWED_GPUS),
             "pro_gpus": list(PRO_ALLOWED_GPUS),
             "single_shape_gpus": sorted(SINGLE_SHAPE_GPUS),
@@ -344,7 +359,7 @@ def build_studio_router(
         raw_prompt = str(body.get("prompt") or "").strip()
         if not raw_prompt:
             raise HTTPException(status_code=400, detail="请先输入简短想法或关键词后再点击优化")
-        scenario_id = str(body.get("scenario_id") or cfg.get("active_scenario") or "moss-image-sft")
+        scenario_id = str(body.get("scenario_id") or cfg.get("active_scenario") or get_default_scenario_id())
         scenario = get_scenario(scenario_id)
         llm_cfg = {
             "enabled": bool(cfg.get("prompt_llm_enabled", False)),
@@ -387,12 +402,20 @@ def build_studio_router(
 
     @router.get("/api/runtime/status")
     def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
-        disk_id = compute_disk_build_id(src_dir)
+        disk = compute_split_build_ids(src_dir, use_cache=True)
+        backend_stale = bool(disk["backend_build_id"] and disk["backend_build_id"] != boot_backend_id)
+        frontend_stale = bool(disk["frontend_build_id"] and disk["frontend_build_id"] != boot_frontend_id)
         return {
             "ok": True,
             "server_pid": os.getpid(),
             "build_id": boot_build_id,
-            "build_stale": bool(disk_id and disk_id != boot_build_id),
+            "backend_build_id": boot_backend_id,
+            "frontend_build_id": boot_frontend_id,
+            "disk_backend_build_id": disk["backend_build_id"],
+            "disk_frontend_build_id": disk["frontend_build_id"],
+            "backend_stale": backend_stale,
+            "frontend_stale": frontend_stale,
+            "build_stale": backend_stale,
             "status": runtime_mgr.get_public_status(),
             "logs": runtime_mgr.get_logs(since_seq=since_seq),
         }
@@ -448,6 +471,39 @@ def build_studio_router(
     def api_generate(body: GenerateBody) -> Dict[str, Any]:
         if body.mode != "comfy_workflow" and not body.prompt.strip():
             raise HTTPException(status_code=400, detail="请输入正向提示词（Prompt）")
+        if body.mode in {"img2img", "inpaint", "edit"} and not (body.init_image_b64 or "").strip():
+            raise HTTPException(status_code=400, detail=f"模式 [{body.mode}] 必须提供参考底图（init_image_b64）")
+        if body.mode in {"txt2img", "img2img", "inpaint", "edit"}:
+            st_cur = runtime_mgr.get_public_status()
+            active_sid = str((st_cur.get("scenario_id") if st_cur.get("ready") else "") or cfg.get("active_scenario") or get_default_scenario_id())
+            active_sc = get_scenario(active_sid)
+            caps = active_sc.get("capabilities") if isinstance(active_sc.get("capabilities"), dict) else {}
+            if not caps.get(body.mode, True):
+                hint = "请切换至「Qwen-Image-2.1 Turbo」或「NoctQ V4 (Qwen 2.1)」并重新部署。" if body.mode == "edit" else "请切换支持该模式的模型场景后重试。"
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前模型 [{active_sc.get('title') or active_sid}] 不支持 [{body.mode}] 模式。{hint}",
+                )
+            neg_clean = (body.negative_prompt or "").strip()
+            if neg_clean:
+                if body.mode == "edit":
+                    runtime_mgr.append_log(
+                        f"⚠️ 风险提醒：指令改图模式下携带了非空负向词（{len(neg_clean)}字符），可能压制改图执行度，建议清空留白。",
+                        level="warn",
+                    )
+                elif str(active_sc.get("family") or "").lower() == "moss" and float(body.cfg_scale) > 1.2:
+                    cjk_cnt = sum(1 for ch in neg_clean if "\u4e00" <= ch <= "\u9fff")
+                    neg_parts = [p.strip() for p in neg_clean.replace("，", ",").replace("、", ",").replace("；", ",").replace(";", ",").replace("\n", ",").split(",") if p.strip()]
+                    cjk_long = (cjk_cnt >= 6 and len(neg_parts) >= 3) or cjk_cnt >= 10
+                    en_long = len(neg_clean) > 60 or len(neg_parts) >= 6
+                    if cjk_long or en_long:
+                        eff_cache_mode = str(st_cur.get("cache_mode") if (st_cur.get("ready") and "cache_mode" in st_cur) else (active_sc.get("cache_mode") or "")).lower()
+                        cache_note = "叠加 EasyCache " if eff_cache_mode == "easycache" else ""
+                        kind_label = f"较长中文负向词（{len(neg_clean)}字）" if cjk_long else f"较长负向词（{len(neg_clean)}字符）"
+                        runtime_mgr.append_log(
+                            f"⚠️ 风险提醒：[{active_sc.get('title') or active_sid}] 当前携带{kind_label}（CFG {body.cfg_scale}），{cache_note}易出现灰白粉状噪点崩坏，建议留空。",
+                            level="warn",
+                        )
         req = GenerateRequest(
             prompt=body.prompt,
             negative_prompt=body.negative_prompt,
@@ -599,15 +655,16 @@ def build_studio_router(
         return {"ok": True}
 
     @router.post("/api/system/shutdown")
-    def api_system_shutdown(request: Request) -> Dict[str, Any]:
+    def api_system_shutdown(request: Request, release_free: bool = True) -> Dict[str, Any]:
         def _bg_stop() -> None:
             time.sleep(0.15)
-            runtime_mgr.shutdown()
+            runtime_mgr.shutdown(release_free=release_free)
             req_shutdown = getattr(request.app.state, "request_shutdown", None)
             if callable(req_shutdown):
                 req_shutdown()
 
         threading.Thread(target=_bg_stop, daemon=True).start()
-        return {"ok": True, "message": "正在释放云端算力并安全退出..."}
+        msg = "正在释放云端算力并安全退出..." if release_free else "正在退出本地工作台（保留 Free 热机，Pro 会话仍自动止费）..."
+        return {"ok": True, "release_free": bool(release_free), "message": msg}
 
     return router

@@ -381,7 +381,7 @@ def health():
 @app.post("/generate")
 def generate(req: GenPayload):
     if req.mode == "edit":
-        raise HTTPException(status_code=400, detail="PyTorch Diffusers 免编译模式暂不支持自然语言指令改图，请切回 sd-cpp + MOSS-Image Edit / Qwen-Image-Edit 场景")
+        raise HTTPException(status_code=400, detail="PyTorch Diffusers 免编译模式暂不支持自然语言指令改图，请切回 sd-cpp + Qwen-Image-2.1 Turbo / NoctQ V4 场景")
     seed = req.seed if req.seed >= 0 else int(time.time() * 1000) % 2147483647
     gen = torch.Generator(device="cuda").manual_seed(seed)
     cskip = req.clip_skip if req.clip_skip and req.clip_skip >= 2 else (PIPE_META["default_clip_skip"] if PIPE_META["default_clip_skip"] >= 2 else None)

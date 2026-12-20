@@ -11,10 +11,10 @@ from pydantic import BaseModel, Field
 
 try:
     from ..core.engine_base import GenerateRequest, LoraSpec
-    from ..core.model_catalog import list_scenarios
+    from ..core.model_catalog import get_default_scenario_id, get_scenario, list_scenarios
 except (ImportError, ValueError):
     from core.engine_base import GenerateRequest, LoraSpec  # type: ignore
-    from core.model_catalog import list_scenarios  # type: ignore
+    from core.model_catalog import get_default_scenario_id, get_scenario, list_scenarios  # type: ignore
 
 
 def _parse_size(size_str: str) -> tuple[int, int]:
@@ -64,15 +64,26 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
     def openai_generations(body: OpenAIGenerateRequest, request: Request) -> Dict[str, Any]:
         if not body.prompt.strip():
             raise HTTPException(status_code=400, detail="prompt 不能为空")
+        st = runtime_mgr.get_public_status()
+        active_sid = str(st.get("scenario_id") or get_default_scenario_id())
+        if body.model and body.model.strip() and st.get("ready") and body.model.strip() != active_sid:
+            raise HTTPException(
+                status_code=409,
+                detail=f"请求模型 [{body.model.strip()}] 与当前在线模型 [{active_sid}] 不一致，请先在工作台切换并部署对应模型。",
+            )
+        active_sc = get_scenario(active_sid)
+        eff_steps = int(body.steps if body.steps is not None else (active_sc.get("default_steps") or 12))
+        eff_cfg = float(body.cfg_scale if body.cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
+        eff_sampler = body.sampler if body.sampler and body.sampler != "euler" else str(active_sc.get("default_sampler") or body.sampler or "euler")
         w, h = _parse_size(body.size)
         req = GenerateRequest(
             prompt=body.prompt,
             negative_prompt=body.negative_prompt,
             width=w,
             height=h,
-            steps=int(body.steps or 12),
-            cfg_scale=float(body.cfg_scale if body.cfg_scale is not None else 1.0),
-            sampler=body.sampler,
+            steps=eff_steps,
+            cfg_scale=eff_cfg,
+            sampler=eff_sampler,
             seed=body.seed,
             batch_count=body.n,
             mode="txt2img",
@@ -103,31 +114,58 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
         prompt: str = Form(...),
         image: UploadFile = File(...),
         mask: Optional[UploadFile] = File(default=None),
+        model: Optional[str] = Form(default=None),
+        negative_prompt: str = Form(default=""),
         n: int = Form(default=1),
         size: str = Form(default="1024x1024"),
         response_format: str = Form(default="b64_json"),
         strength: float = Form(default=0.75),
-        steps: int = Form(default=16),
+        steps: Optional[int] = Form(default=None),
+        cfg_scale: Optional[float] = Form(default=None),
+        sampler: Optional[str] = Form(default=None),
+        seed: int = Form(default=-1),
     ) -> Dict[str, Any]:
         img_raw = await image.read()
         if not img_raw:
             raise HTTPException(status_code=400, detail="image 文件不能为空")
+        st = runtime_mgr.get_public_status()
+        active_sid = str(st.get("scenario_id") or get_default_scenario_id())
+        if model and model.strip() and st.get("ready") and model.strip() != active_sid:
+            raise HTTPException(
+                status_code=409,
+                detail=f"请求模型 [{model.strip()}] 与当前在线模型 [{active_sid}] 不一致，请先在工作台切换并部署对应模型。",
+            )
         mask_b64: Optional[str] = None
         if mask is not None:
             mask_raw = await mask.read()
             if mask_raw:
                 mask_b64 = base64.b64encode(mask_raw).decode("ascii")
+        eff_mode = "inpaint" if mask_b64 else "edit"
+        active_sc = get_scenario(active_sid)
+        caps = active_sc.get("capabilities") if isinstance(active_sc.get("capabilities"), dict) else {}
+        if not caps.get(eff_mode, False):
+            raise HTTPException(
+                status_code=400,
+                detail=f"当前模型 [{active_sc.get('title') or active_sid}] 不支持 [{eff_mode}] 模式，请切换至「Qwen-Image-2.1 Turbo」或「NoctQ V4」。",
+            )
+        eff_steps = int(steps if steps is not None else (active_sc.get("default_steps") or 12))
+        eff_cfg = float(cfg_scale if cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
+        eff_sampler = str(sampler or active_sc.get("default_sampler") or "euler")
         w, h = _parse_size(size)
         req = GenerateRequest(
             prompt=prompt,
+            negative_prompt=negative_prompt,
             width=w,
             height=h,
-            steps=steps,
+            steps=eff_steps,
+            cfg_scale=eff_cfg,
+            sampler=eff_sampler,
+            seed=seed,
             strength=strength,
             batch_count=max(1, min(int(n), 4)),
             init_image_b64=base64.b64encode(img_raw).decode("ascii"),
             mask_image_b64=mask_b64,
-            mode="inpaint" if mask_b64 else "edit",
+            mode=eff_mode,
         )
         try:
             images = runtime_mgr.generate_images(req)

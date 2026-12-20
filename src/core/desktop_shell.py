@@ -39,18 +39,55 @@ class AppShellConfig:
     tray_icon_name: str = "ColabImageStudio"
 
 
-def compute_disk_build_id(src_dir: Path) -> str:
+_BUILD_ID_CACHE: Dict[str, tuple[float, Dict[str, str]]] = {}
+_BUILD_ID_TTL_SEC = 1.0
+
+
+def _hash_dir_files(src_dir: Path, watched_exts: set[str]) -> str:
     h = hashlib.sha256()
-    watched_exts = {".py", ".html", ".js", ".css"}
-    for p in sorted(Path(src_dir).rglob("*")):
-        if p.suffix.lower() not in watched_exts or not p.is_file():
-            continue
+    root = Path(src_dir)
+    if not root.exists():
+        return ""
+    skip_dirs = {"__pycache__", ".pytest_cache", ".git", "node_modules"}
+    matched: list[Path] = []
+    for cur_root, dirs, files in os.walk(root):
+        dirs[:] = sorted([d for d in dirs if d not in skip_dirs])
+        for fname in sorted(files):
+            p = Path(cur_root) / fname
+            if p.suffix.lower() in watched_exts:
+                matched.append(p)
+    for p in sorted(matched, key=lambda x: x.relative_to(root).as_posix()):
         try:
             st = p.stat()
-            h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+            rel = p.relative_to(root).as_posix()
+            h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
         except OSError:
             continue
     return h.hexdigest()[:12]
+
+
+def compute_split_build_ids(src_dir: Path, *, use_cache: bool = True) -> Dict[str, str]:
+    """Compute separate hashes for backend (.py) and frontend (.html/.js/.css) assets with short TTL cache."""
+    key = str(Path(src_dir).resolve())
+    now = time.monotonic()
+    if use_cache:
+        cached = _BUILD_ID_CACHE.get(key)
+        if cached and (now - cached[0]) < _BUILD_ID_TTL_SEC:
+            return dict(cached[1])
+    backend_id = _hash_dir_files(src_dir, {".py"})
+    frontend_id = _hash_dir_files(src_dir, {".html", ".js", ".css"})
+    combined = hashlib.sha256(f"{backend_id}:{frontend_id}".encode("utf-8")).hexdigest()[:12]
+    res = {
+        "build_id": combined,
+        "backend_build_id": backend_id,
+        "frontend_build_id": frontend_id,
+    }
+    _BUILD_ID_CACHE[key] = (now, res)
+    return dict(res)
+
+
+def compute_disk_build_id(src_dir: Path) -> str:
+    return compute_split_build_ids(src_dir, use_cache=False)["build_id"]
 
 
 def load_shell_config(config_file: Path, data_dir: Path, defaults: Dict[str, Any]) -> Dict[str, Any]:
@@ -326,6 +363,9 @@ def run_tray_main_loop(
                     on_shutdown()
             with contextlib.suppress(Exception):
                 icon.stop()
+            with contextlib.suppress(Exception):
+                sys.stdout.flush()
+                sys.stderr.flush()
             os._exit(0)
 
         def on_exit(icon, _item):
@@ -336,6 +376,9 @@ def run_tray_main_loop(
                     on_shutdown()
             with contextlib.suppress(Exception):
                 icon.stop()
+            with contextlib.suppress(Exception):
+                sys.stdout.flush()
+                sys.stderr.flush()
             os._exit(0)
 
         menu = pystray.Menu(
@@ -484,7 +527,12 @@ def run_desktop_main(
 
         threading.Thread(target=_delayed_open, daemon=True).start()
 
+    shutdown_mode: Dict[str, bool] = {"done": False, "keep_free": False}
+
     def _shutdown_all() -> None:
+        if shutdown_mode["done"]:
+            return
+        shutdown_mode["done"] = True
         server.should_exit = True
         if callable(on_shutdown):
             with contextlib.suppress(Exception):
@@ -492,6 +540,10 @@ def run_desktop_main(
         _cleanup_files()
 
     def _shutdown_keep_free_all() -> None:
+        if shutdown_mode["done"]:
+            return
+        shutdown_mode["done"] = True
+        shutdown_mode["keep_free"] = True
         server.should_exit = True
         if callable(on_shutdown_keep_free):
             with contextlib.suppress(Exception):
@@ -521,6 +573,10 @@ def run_desktop_main(
         pass
     finally:
         stop_event.set()
-        _shutdown_all()
+        if not shutdown_mode["done"]:
+            if shutdown_mode["keep_free"]:
+                _shutdown_keep_free_all()
+            else:
+                _shutdown_all()
         _log(f"{shell_cfg.app_title} gracefully exited.")
     return 0

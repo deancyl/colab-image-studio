@@ -36,16 +36,21 @@
   const DEFAULT_NEG_PRESET =
     "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, blurry";
   const DEFAULT_ZH_NEG_PRESET =
+    "低画质，模糊，畸形，水印";
+  const DEFAULT_MOSS_NEG_PRESET =
+    "blurry, lowres, watermark, deformed";
+  const LEGACY_ZH_NEG_PRESET =
     "低画质，模糊，噪点，塑料皮肤，肢体畸形，多余手指，缺指，水印，乱码文字，签名";
 
   const state = {
     config: {},
     scenarios: [],
+    defaultScenarioId: "qwen-image-21-turbo-uncensored",
     freeGpus: ["T4"],
     proGpus: ["L4", "T4", "G4", "A100", "H100"],
     singleShapeGpus: ["G4", "H100", "L4"],
     accounts: [],
-    selectedScenarioId: "z-image-turbo",
+    selectedScenarioId: "qwen-image-21-turbo-uncensored",
     activeTab: "txt2img",
     activeTagCat: "画质增强",
     initImageB64: null,
@@ -54,7 +59,13 @@
     logEntries: [],
     serverPid: null,
     bootBuildId: "",
+    backendBuildId: "",
+    frontendBuildId: "",
+    loadedFrontendBuildId: "",
+    lastStaleInfo: null,
     staleWarned: false,
+    frontendStaleWarned: false,
+    staleDismissedKey: "",
     runtimeStatus: {},
     gallery: [],
     currentBatch: [],
@@ -108,6 +119,192 @@
     });
   }
 
+  function getActiveRuntimeScenario() {
+    const rt = state.runtimeStatus || {};
+    if (rt.ready && rt.scenario_id) {
+      return state.scenarios.find((s) => s.id === rt.scenario_id) || getSelectedScenario();
+    }
+    return getSelectedScenario();
+  }
+
+  function hideOptNoteBar() {
+    const noteBar = $("optNoteBar");
+    if (noteBar) noteBar.classList.add("hidden");
+  }
+
+  function alignDim32(val) {
+    return Math.max(256, Math.min(2048, Math.round(val / 32) * 32));
+  }
+
+  function getNegativeRiskMessage(sc, negVal, cfgVal, mode) {
+    const trimmed = String(negVal || "").trim();
+    if (!trimmed) return "";
+    const cjkCount = (trimmed.match(/[\u4e00-\u9fff]/g) || []).length;
+    const partCount = trimmed.split(/[,，、;；\n]+/).filter((x) => x.trim()).length;
+    if (mode === "edit") {
+      return "指令改图模式下填写了负向词，可能压制改图执行度，建议清空留白。";
+    }
+    if (sc && sc.family === "moss" && cfgVal > 1.2) {
+      const cjkLong = (cjkCount >= 6 && partCount >= 3) || cjkCount >= 10;
+      const enLong = trimmed.length > 60 || partCount >= 6;
+      if (cjkLong || enLong) {
+        const rt = state.runtimeStatus || {};
+        const effCacheMode = String(
+          rt.ready && rt.scenario_id === sc.id && rt.cache_mode !== undefined
+            ? rt.cache_mode
+            : (sc.cache_mode || "")
+        ).toLowerCase();
+        const cacheNote = effCacheMode === "easycache" ? "叠加 EasyCache " : "";
+        const kindLabel = cjkLong ? `较长中文负向词（${trimmed.length}字）` : `较长负向词（${trimmed.length}字符）`;
+        return `⚠️ 风险：[${sc.title}] 当前携带${kindLabel}，${cacheNote}易出现灰白粉状噪点崩坏，强烈建议清空留白！`;
+      }
+    }
+    if (sc && sc.prompt_lang === "english_clip" && cjkCount > 0) {
+      return `提示：当前 SDXL 模型 [${sc.title}] 不识别中文负向词，建议改为英文标签或点「一键优化提示词」自动替换。`;
+    }
+    return "";
+  }
+
+  function updateNegPromptLabel() {
+    const negLbl = $("negPromptLabel");
+    const negEl = $("negPromptInput");
+    const fillBtn = $("btnFillNegPreset");
+    if (!negLbl) return;
+    const sc = getActiveRuntimeScenario();
+    const curCfg = Number($("cfgSlider") ? $("cfgSlider").value : (sc && sc.default_cfg != null ? sc.default_cfg : 1.0));
+    const curNeg = negEl ? negEl.value.trim() : "";
+    const isEdit = state.activeTab === "edit";
+    const rt = state.runtimeStatus || {};
+    const usingOnlineDiff = Boolean(rt.ready && rt.scenario_id && rt.scenario_id !== state.selectedScenarioId && sc);
+    const scopeTag = usingOnlineDiff ? `（按在线 ${sc.title}）` : "";
+    const riskMsg = getNegativeRiskMessage(sc, curNeg, curCfg, state.activeTab);
+    negLbl.classList.toggle("is-warn-label", Boolean(riskMsg));
+
+    if (isEdit) {
+      negLbl.textContent = riskMsg || `负向提示词（指令改图模式下建议留空）${scopeTag}`;
+      if (negEl) negEl.placeholder = "指令改图模式建议留空，避免压制改图执行度...";
+      if (fillBtn) fillBtn.textContent = curNeg ? "清空残留负向词" : "留空最稳";
+    } else if (sc && sc.prompt_lang === "bilingual_llm" && curCfg <= 1.2) {
+      negLbl.textContent = `负向提示词（当前 CFG ≤ 1.2 下会忽略负向词，无需填写）${scopeTag}`;
+      if (negEl) negEl.placeholder = "当前 CFG ≤ 1.2，模型会忽略负向词，建议留空...";
+      if (fillBtn) fillBtn.textContent = curNeg ? "清空残留负向词" : "无需填写";
+    } else if (sc && sc.family === "moss") {
+      const rt = state.runtimeStatus || {};
+      const effCacheMode = String(
+        rt.ready && rt.scenario_id === sc.id && rt.cache_mode !== undefined
+          ? rt.cache_mode
+          : (sc.cache_mode || "")
+      ).toLowerCase();
+      const cacheWarn = effCacheMode === "easycache" ? "叠加 EasyCache " : "";
+      negLbl.textContent = riskMsg || `负向提示词（MOSS 实测留空最稳！长负向词易导致画质崩坏）${scopeTag}`;
+      if (negEl) negEl.placeholder = `MOSS 实测留空最稳（长负向词${cacheWarn}易出灰白噪点崩坏）...`;
+      if (fillBtn) fillBtn.textContent = curNeg ? "一键清空（最稳）" : "慎填精简 4 词";
+    } else if (sc && sc.prompt_lang === "bilingual_llm") {
+      negLbl.textContent = riskMsg || `负向提示词（建议留空或仅填 3–4 个精简词）${scopeTag}`;
+      if (negEl) negEl.placeholder = "建议留空；如需填写仅建议 3–4 个精简词，如：低画质，模糊，畸形，水印";
+      if (fillBtn) fillBtn.textContent = curNeg ? "清空负向词" : "填入精简 4 词";
+    } else {
+      const hasCjk = /[\u4e00-\u9fff]/.test(curNeg);
+      negLbl.textContent = riskMsg || `负向提示词 (不想出现的元素 · SDXL 仅识别英文)${scopeTag}`;
+      if (negEl) negEl.placeholder = "lowres, bad anatomy, bad hands, watermark, blurry...";
+      if (fillBtn) fillBtn.textContent = hasCjk ? "替换为英文防崩词" : "一键填入通用防崩词";
+    }
+  }
+
+  function updateEditCompatibilityBanner() {
+    const banner = $("editCompatBanner");
+    const textEl = $("editCompatText");
+    const switchBtn = $("btnSwitchEditModel");
+    if (!banner || !textEl) return;
+    if (state.activeTab !== "edit") {
+      banner.classList.add("hidden");
+      return;
+    }
+    const selSc = getSelectedScenario();
+    const rt = state.runtimeStatus || {};
+    const rtSc = rt.ready && rt.scenario_id ? state.scenarios.find((s) => s.id === rt.scenario_id) : null;
+    const selCanEdit = Boolean(selSc && selSc.capabilities && selSc.capabilities.edit);
+    const rtCanEdit = rtSc ? Boolean(rtSc.capabilities && rtSc.capabilities.edit) : selCanEdit;
+
+    if (rtSc && !rtCanEdit) {
+      banner.classList.remove("hidden");
+      textEl.textContent = `当前在线模型 [${rtSc.title}] 不支持指令改图（capabilities.edit=false）！请先切换为「Qwen-Image-2.1 Turbo」或「NoctQ V4」并在「云端算力与模型」页重新部署。`;
+      if (switchBtn) switchBtn.classList.remove("hidden");
+    } else if (!selCanEdit) {
+      banner.classList.remove("hidden");
+      textEl.textContent = `当前选中模型 [${selSc ? selSc.title : state.selectedScenarioId}] 不支持指令改图，建议切换至「Qwen-Image-2.1 Turbo」（T4 实测 ~49s/张）。`;
+      if (switchBtn) switchBtn.classList.remove("hidden");
+    } else if (rtSc && selSc && rtSc.id !== selSc.id) {
+      banner.classList.remove("hidden");
+      textEl.textContent = `注意：你当前选中了 [${selSc.title}]，但云端仍在运行 [${rtSc.title}]；如需用新模型改图，请到「云端算力与模型」页重新部署。`;
+      if (switchBtn) switchBtn.classList.add("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  function getStaleDismissKey(info) {
+    const bId = (info && (info.disk_backend_build_id || info.backend_build_id)) || "";
+    const fId = (info && (info.disk_frontend_build_id || info.frontend_build_id)) || "";
+    const legacyId = (!bId && !fId && info && info.build_id) ? info.build_id : "";
+    return `cis_stale_dismissed:${bId || legacyId}:${fId}`;
+  }
+
+  function isStaleDismissed(info) {
+    const key = getStaleDismissKey(info);
+    if (state.staleDismissedKey === key) return true;
+    try {
+      return window.sessionStorage.getItem(key) === "1";
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function applyStaleBannerState(info) {
+    const bn = $("buildStaleBanner");
+    const txt = $("buildStaleText");
+    const btnRefresh = $("btnRefreshStale");
+    const btnRestart = $("btnRestartFromStale");
+    if (!bn || !info) return;
+    if (info.disk_frontend_build_id && !state.loadedFrontendBuildId) {
+      state.loadedFrontendBuildId = info.disk_frontend_build_id;
+    }
+    state.lastStaleInfo = info;
+    if (isStaleDismissed(info)) {
+      bn.classList.add("hidden");
+      return;
+    }
+    const backendStale = Boolean(info.backend_stale ?? info.build_stale);
+    const frontendStale = info.disk_frontend_build_id && state.loadedFrontendBuildId
+      ? info.disk_frontend_build_id !== state.loadedFrontendBuildId
+      : Boolean(info.frontend_stale);
+    if (backendStale) {
+      bn.classList.remove("hidden");
+      if (txt) {
+        txt.textContent = "检测到后台 Python 代码已更新，当前服务仍在运行旧版本。请从右下角托盘「安全退出并释放全部 GPU」或「仅退出本地（保留 Free 热机，Pro 必止费）」后重开桌面快捷方式。";
+      }
+      if (btnRefresh) btnRefresh.classList.add("hidden");
+      if (btnRestart) btnRestart.classList.remove("hidden");
+      if (!state.staleWarned) {
+        state.staleWarned = true;
+        toast("检测到后台 Python 代码已更新！请从右下角托盘「安全退出并释放全部 GPU」后重开桌面快捷方式。", "error", 12000);
+      }
+    } else if (frontendStale) {
+      bn.classList.remove("hidden");
+      if (txt) {
+        txt.textContent = "检测到界面文件（HTML/JS/CSS）已更新，无需释放云端 GPU，直接刷新页面即可生效。";
+      }
+      if (btnRefresh) btnRefresh.classList.remove("hidden");
+      if (btnRestart) btnRestart.classList.add("hidden");
+      if (!state.frontendStaleWarned) {
+        state.frontendStaleWarned = true;
+        toast("界面已更新，刷新页面即可生效（无需释放 GPU）。", "info", 8000);
+      }
+    } else {
+      bn.classList.add("hidden");
+    }
+  }
+
   // ==================== 导航标签切换 ====================
   function switchTab(tab) {
     state.activeTab = tab;
@@ -118,6 +315,7 @@
     $("viewCreate").classList.toggle("hidden", !isCreate);
     $("viewGallery").classList.toggle("hidden", tab !== "gallery");
     $("viewCompute").classList.toggle("hidden", tab !== "compute");
+    hideOptNoteBar();
 
     const drawer = $("logDrawer");
     if (drawer) {
@@ -134,15 +332,30 @@
       $("initImgPreview").classList.toggle("hidden", tab === "inpaint" || !state.initImageDataUrl);
       $("dropPlaceholder").classList.toggle("hidden", Boolean(state.initImageDataUrl));
       $("strengthRow").classList.toggle("hidden", tab === "edit");
+      const effSc = getActiveRuntimeScenario();
+      const editModelName = effSc && effSc.capabilities && effSc.capabilities.edit
+        ? effSc.title
+        : "Qwen-Image-2.1 Turbo / NoctQ V4";
       const titles = {
         img2img: "参考底图（图生图）",
         inpaint: "底图与局部涂抹蒙版（局部重绘）",
-        edit: "待修改原图（配合 Qwen-Image-Edit 用中文自然语言改图）",
+        edit: `待修改原图（指令改图 · 推荐 ${editModelName}）`,
       };
       if (titles[tab]) $("imgInputTitle").textContent = titles[tab];
       if (tab === "inpaint" && state.initImageDataUrl && state.maskPainter && !state.maskPainter.hasImage) {
         state.maskPainter.loadDataUrl(state.initImageDataUrl);
       }
+      if (tab === "edit") {
+        const negEl = $("negPromptInput");
+        if (negEl && negEl.value.trim() && isKnownPresetNegative(negEl.value)) {
+          negEl.value = "";
+          toast("进入指令改图模式，已自动清空残留的预设负向词。", "info", 2800);
+        }
+      }
+      updateEditCompatibilityBanner();
+      updateNegPromptLabel();
+    } else if (tab === "gallery") {
+      refreshGalleryStats();
     }
   }
 
@@ -202,15 +415,17 @@
     const baseSteps = Number(sc.default_steps || 12);
     let steps = baseSteps;
     if (state.qualityPreset === "fast") {
-      steps = Math.max(4, Math.round(baseSteps * 0.65));
+      steps = sc.recommended_max_steps && baseSteps <= 10 ? baseSteps : Math.max(4, Math.round(baseSteps * 0.65));
     } else if (state.qualityPreset === "hd") {
-      steps = Math.min(50, Math.round(baseSteps * 1.45));
+      const targetHd = Math.min(50, Math.round(baseSteps * 1.45));
+      steps = sc.recommended_max_steps ? Math.min(Number(sc.recommended_max_steps), targetHd) : targetHd;
     }
     $("stepsSlider").value = steps;
     $("stepsVal").textContent = String(steps);
     $("cfgSlider").value = sc.default_cfg;
     $("cfgVal").textContent = Number(sc.default_cfg).toFixed(1);
     updateParamSummary();
+    updateNegPromptLabel();
   }
 
   function isKnownPresetNegative(val) {
@@ -218,6 +433,8 @@
     if (!trimmed) return true;
     if (trimmed === DEFAULT_NEG_PRESET.trim()) return true;
     if (trimmed === DEFAULT_ZH_NEG_PRESET.trim()) return true;
+    if (trimmed === DEFAULT_MOSS_NEG_PRESET.trim()) return true;
+    if (trimmed === LEGACY_ZH_NEG_PRESET.trim()) return true;
     return state.scenarios.some((s) => s && s.default_negative && String(s.default_negative).trim() === trimmed);
   }
 
@@ -231,29 +448,18 @@
     banner.classList.toggle("hidden", !needWarn);
   }
 
-  function applyScenarioDefaults(sc) {
+  function updateScenarioMetaUI(sc) {
     if (!sc) return;
-    setSize(sc.default_width, sc.default_height);
-    $("samplerSelect").value = sc.default_sampler;
-    applyQualityPreset(state.qualityPreset);
-    const negEl = $("negPromptInput");
-    if (negEl) {
-      const curNeg = negEl.value.trim();
-      if (sc.default_negative) {
-        if (!curNeg) negEl.value = sc.default_negative;
-      } else if (curNeg && isKnownPresetNegative(curNeg)) {
-        negEl.value = "";
-        toast(`已自动清空残留的 SDXL 负向词，以适配 [${sc.title}]。`, "info", 3200);
-      }
-    }
     const badgesEl = $("activeScenarioBadges");
-    badgesEl.innerHTML = "";
-    (sc.badges || []).forEach((b) => {
-      const sp = document.createElement("span");
-      sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
-      sp.textContent = b;
-      badgesEl.appendChild(sp);
-    });
+    if (badgesEl) {
+      badgesEl.innerHTML = "";
+      (sc.badges || []).forEach((b) => {
+        const sp = document.createElement("span");
+        sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
+        sp.textContent = b;
+        badgesEl.appendChild(sp);
+      });
+    }
     const langLbl = $("promptLangLabel");
     const promptEl = $("promptInput");
     if (langLbl && promptEl) {
@@ -265,28 +471,47 @@
         promptEl.placeholder = "直接写中文想法即可；短句建议点右上角「🪄 一键优化提示词」自动补全单幅构图、画风与手脚姿势...";
       }
     }
-    const negLbl = $("negPromptLabel");
-    if (negLbl) {
-      if (sc.prompt_lang === "bilingual_llm" && Number(sc.default_cfg ?? 1.0) <= 1.2) {
-        negLbl.textContent = "负向提示词（当前 CFG 1.0 下忽略，无需填写）";
-      } else if (sc.prompt_lang === "bilingual_llm") {
-        negLbl.textContent = "负向提示词（推荐使用中文自然语言描述）";
-      } else {
-        negLbl.textContent = "负向提示词 (不想出现的元素)";
+    updateNegPromptLabel();
+    updateCivitaiGuideBanner();
+    updateEditCompatibilityBanner();
+  }
+
+  function applyScenarioDefaults(sc) {
+    if (!sc) return;
+    setSize(sc.default_width, sc.default_height);
+    $("samplerSelect").value = sc.default_sampler;
+    applyQualityPreset(state.qualityPreset);
+    const negEl = $("negPromptInput");
+    if (negEl) {
+      const curNeg = negEl.value.trim();
+      if (state.activeTab === "edit") {
+        if (curNeg && isKnownPresetNegative(curNeg)) {
+          negEl.value = "";
+          toast("指令改图模式下已自动清空残留的预设负向词。", "info", 3000);
+        }
+      } else if (sc.default_negative) {
+        if (!curNeg || isKnownPresetNegative(curNeg)) {
+          negEl.value = sc.default_negative;
+        }
+      } else if (curNeg && isKnownPresetNegative(curNeg)) {
+        negEl.value = "";
+        toast(`已自动清空残留的预设负向词，以适配 [${sc.title}]。`, "info", 3200);
       }
     }
+    updateScenarioMetaUI(sc);
     if (sc.lock_steps_hint) {
       toast(`💡 ${sc.lock_steps_hint}`, "info", 4500);
     }
-    updateCivitaiGuideBanner();
   }
 
   function selectScenario(id, applyDefaults = true) {
     state.selectedScenarioId = id;
     $("quickScenarioSelect").value = id;
+    hideOptNoteBar();
     renderScenarioCards();
     const sc = getSelectedScenario();
     if (applyDefaults) applyScenarioDefaults(sc);
+    else updateScenarioMetaUI(sc);
     if (sc && sc.model_spec && sc.model_spec.mode !== "checkpoint" && state.warmupMode === "diffusers_zero_build") {
       setWarmupMode("release_first", true);
       toast(`已自动切换为「极速预编译（方案 1）」以运行 GGUF 场景 [${sc.title}]。`, "info", 3800);
@@ -458,6 +683,17 @@
     $("initImgPreview").src = dataUrl;
     $("dropPlaceholder").classList.add("hidden");
     $("initImgPreview").classList.toggle("hidden", state.activeTab === "inpaint");
+    if (["edit", "img2img"].includes(state.activeTab)) {
+      const probeImg = new Image();
+      probeImg.onload = () => {
+        if (probeImg.naturalWidth > 0 && probeImg.naturalHeight > 0) {
+          const maxSide = 1024;
+          const scale = Math.min(1, maxSide / Math.max(probeImg.naturalWidth, probeImg.naturalHeight));
+          setSize(alignDim32(probeImg.naturalWidth * scale), alignDim32(probeImg.naturalHeight * scale));
+        }
+      };
+      probeImg.src = dataUrl;
+    }
     if (state.maskPainter) {
       await state.maskPainter.loadDataUrl(dataUrl);
     }
@@ -506,15 +742,18 @@
 
     const actualTxt = item.actual_steps != null ? ` (实跑${item.actual_steps})` : "";
     const ecTxt = item.easycache_skipped ? ` | EC跳过:${item.easycache_skipped}` : "";
-    const mismatchWarn = (item.actual_steps != null && item.mode === "txt2img" && Number(item.actual_steps) !== Number(item.steps))
+    const mismatchWarn = (item.actual_steps != null && ["txt2img", "img2img", "inpaint", "edit"].includes(item.mode) && Number(item.actual_steps) !== Number(item.steps))
       ? ` ⚠️ 步数失配！` : "";
+    const negStr = String(item.negative_prompt || "").trim();
+    const negTxt = negStr ? ` | 负向词(${negStr.length}字): ${negStr.slice(0, 36)}${negStr.length > 36 ? "…" : ""}` : "";
     $("stageMeta").textContent =
-      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps}${actualTxt}${ecTxt}${mismatchWarn} | CFG: ${item.cfg_scale} | 提示词: ${item.prompt || "(空)"}`;
+      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps}${actualTxt}${ecTxt}${mismatchWarn} | CFG: ${item.cfg_scale}${negTxt} | 提示词: ${item.prompt || "(空)"}`;
     const cmpBtn = $("btnCompareBeforeAfter");
     if (cmpBtn) {
-      if (item.parent_id || (["img2img", "inpaint", "edit"].includes(item.mode) && state.lastUploadDataUrl)) {
-        if (state.lastUploadDataUrl) cmpBtn.classList.remove("hidden");
-        else cmpBtn.classList.add("hidden");
+      const parentRec = item.parent_id ? state.gallery.find((g) => g.id === item.parent_id) : null;
+      const hasBefore = Boolean((parentRec && parentRec.url) || state.lastUploadDataUrl);
+      if (hasBefore && (item.parent_id || ["img2img", "inpaint", "edit"].includes(item.mode))) {
+        cmpBtn.classList.remove("hidden");
       } else {
         cmpBtn.classList.add("hidden");
       }
@@ -809,6 +1048,8 @@
         dsTxt.textContent = `☁️ ${ds.message}`;
       }
     }
+    updateEditCompatibilityBanner();
+    updateNegPromptLabel();
   }
 
   // ==================== 防打断增量日志 ====================
@@ -885,20 +1126,24 @@
         const orphanNote = st.orphan_count ? ` · 可清理孤儿 ${st.orphan_count} 个 (${fmtBytes(st.orphan_bytes)})` : "";
         line.textContent = `共 ${st.total} 张 · 收藏 ${st.favorites} · NSFW ${st.nsfw_count} · 占用 ${fmtBytes(st.total_bytes)}${orphanNote}`;
       }
-      const scSel = $("galleryScenarioFilter");
-      if (scSel) {
-        const cur = scSel.value;
-        scSel.innerHTML = `<option value="">全部模型</option>` +
-          (st.scenarios || []).map((id) => `<option value="${id}">${id}</option>`).join("");
-        scSel.value = cur;
-      }
-      const tagSel = $("galleryTagFilter");
-      if (tagSel) {
-        const cur = tagSel.value;
-        tagSel.innerHTML = `<option value="">全部标签</option>` +
-          (st.tags || []).map((t) => `<option value="${t}">${t}</option>`).join("");
-        tagSel.value = cur;
-      }
+      const fillOptions = (sel, defaultLabel, items) => {
+        if (!sel) return;
+        const cur = sel.value;
+        sel.innerHTML = "";
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = defaultLabel;
+        sel.appendChild(defOpt);
+        (items || []).forEach((val) => {
+          const opt = document.createElement("option");
+          opt.value = String(val);
+          opt.textContent = String(val);
+          sel.appendChild(opt);
+        });
+        sel.value = cur;
+      };
+      fillOptions($("galleryScenarioFilter"), "全部模型", st.scenarios);
+      fillOptions($("galleryTagFilter"), "全部标签", st.tags);
     } catch (_e) {}
   }
 
@@ -924,18 +1169,59 @@
     refreshGalleryStats();
   }
 
+  function reuseGalleryItemParams(it) {
+    if (!it) return;
+    if (it.scenario_id && state.scenarios.some((s) => s.id === it.scenario_id)) {
+      selectScenario(it.scenario_id, false);
+    }
+    $("promptInput").value = it.prompt || "";
+    $("negPromptInput").value = it.negative_prompt || "";
+    $("seedInput").value = it.seed ?? -1;
+    $("stepsSlider").value = it.steps || 12;
+    $("stepsVal").textContent = String(it.steps || 12);
+    $("cfgSlider").value = it.cfg_scale ?? 1.0;
+    $("cfgVal").textContent = Number(it.cfg_scale ?? 1.0).toFixed(1);
+    if (it.width && it.height) setSize(Number(it.width), Number(it.height));
+    if (it.sampler && $("samplerSelect")) {
+      const sSel = $("samplerSelect");
+      if ([...(sSel.options || [])].some((o) => o.value === it.sampler)) {
+        sSel.value = it.sampler;
+      }
+    }
+    updateParamSummary();
+    const targetTab = ["txt2img", "img2img", "inpaint", "edit"].includes(it.mode) ? it.mode : "txt2img";
+    switchTab(targetTab);
+    const sc = getActiveRuntimeScenario();
+    const risk = getNegativeRiskMessage(sc, $("negPromptInput").value, Number(it.cfg_scale ?? 1.0), targetTab);
+    if (risk) toast(risk, "warn", 6500);
+    if (["img2img", "inpaint", "edit"].includes(targetTab) && !state.initImageB64) {
+      toast("已复用参数并切换模式，请先上传底图或从原图发送过来。", "info", 4200);
+    }
+  }
+
   function openGalleryDetail(it) {
     const dlg = $("galleryDetailDialog");
     if (!dlg || !it) return;
     $("gdTitle").textContent = `${it.id} · ${it.scenario_id || "未知模型"}`;
     $("gdImg").src = it.url;
     const stepTxt = it.actual_steps != null ? `${it.steps}（实跑 ${it.actual_steps}）` : `${it.steps}`;
+    const ecTxt = it.easycache_skipped ? ` · EC跳过 ${it.easycache_skipped}` : "";
+    const samplerTxt = it.sampler ? ` · ${it.sampler}` : "";
+    const modeTxt = it.mode ? ` · ${it.mode}` : "";
+    const gpuTxt = it.gpu ? ` · ${it.gpu}` : "";
     $("gdMeta").textContent =
-      `尺寸 ${it.width}×${it.height} · 大小 ${fmtBytes(it.bytes)} · 耗时 ${it.elapsed_sec}s · 步数 ${stepTxt} · CFG ${it.cfg_scale} · Seed ${it.seed} · ${it.created_at || ""}`;
+      `尺寸 ${it.width}×${it.height} · 大小 ${fmtBytes(it.bytes)} · 耗时 ${it.elapsed_sec}s · 步数 ${stepTxt}${ecTxt} · CFG ${it.cfg_scale}${samplerTxt}${modeTxt}${gpuTxt} · Seed ${it.seed} · ${it.created_at || ""}`;
     $("gdTagsInput").value = (it.tags || []).join(", ");
     $("gdFavCheck").checked = Boolean(it.favorite);
     $("gdNsfwCheck").checked = Boolean(it.is_nsfw);
     $("gdPromptBox").textContent = it.prompt || "(无提示词)";
+    const gdNegWrap = $("gdNegPromptWrap");
+    const gdNegBox = $("gdNegPromptBox");
+    if (gdNegWrap && gdNegBox) {
+      const negVal = String(it.negative_prompt || "").trim();
+      gdNegWrap.classList.toggle("hidden", !negVal);
+      gdNegBox.textContent = negVal;
+    }
     $("gdDownloadLink").href = it.url;
     $("gdDownloadLink").download = `${it.id}.png`;
 
@@ -972,15 +1258,8 @@
       toast("已复制正向提示词。", "ok", 2000);
     };
     $("gdReuseBtn").onclick = () => {
-      $("promptInput").value = it.prompt || "";
-      $("negPromptInput").value = it.negative_prompt || "";
-      $("seedInput").value = it.seed ?? -1;
-      $("stepsSlider").value = it.steps || 12;
-      $("stepsVal").textContent = String(it.steps || 12);
-      $("cfgSlider").value = it.cfg_scale || 1.0;
-      $("cfgVal").textContent = Number(it.cfg_scale || 1.0).toFixed(1);
       dlg.close();
-      switchTab("txt2img");
+      reuseGalleryItemParams(it);
     };
     $("gdSendI2IBtn").onclick = () => { dlg.close(); sendImageToTab(it.url, "img2img", it.id); };
     $("gdSendInpaintBtn").onclick = () => { dlg.close(); sendImageToTab(it.url, "inpaint", it.id); };
@@ -1086,16 +1365,7 @@
       const btnReuse = document.createElement("button");
       btnReuse.className = "btn xs ghost";
       btnReuse.textContent = "复用";
-      btnReuse.onclick = () => {
-        $("promptInput").value = it.prompt || "";
-        $("negPromptInput").value = it.negative_prompt || "";
-        $("seedInput").value = it.seed ?? -1;
-        $("stepsSlider").value = it.steps || 12;
-        $("stepsVal").textContent = String(it.steps || 12);
-        $("cfgSlider").value = it.cfg_scale || 1.0;
-        $("cfgVal").textContent = Number(it.cfg_scale || 1.0).toFixed(1);
-        switchTab("txt2img");
-      };
+      btnReuse.onclick = () => reuseGalleryItemParams(it);
 
       const btnEdit = document.createElement("button");
       btnEdit.className = "btn xs ghost";
@@ -1220,14 +1490,33 @@
 
   async function handleGenerate(overrideMode = null) {
     const mode = overrideMode || state.activeTab;
-    const curSc = getSelectedScenario();
+    if (mode === "edit") {
+      const effSc = getActiveRuntimeScenario();
+      if (effSc && effSc.capabilities && !effSc.capabilities.edit) {
+        toast(`当前${state.runtimeStatus && state.runtimeStatus.ready ? "在线" : "选中"}模型 [${effSc.title}] 不支持指令改图！请先切换为「Qwen-Image-2.1 Turbo」或「NoctQ V4」并重新部署。`, "error", 6500);
+        updateEditCompatibilityBanner();
+        return;
+      }
+    }
+    if (state.runtimeStatus && state.runtimeStatus.ready && state.runtimeStatus.scenario_id && state.runtimeStatus.scenario_id !== state.selectedScenarioId) {
+      const selSc = getSelectedScenario();
+      const rtSc = state.scenarios.find((s) => s.id === state.runtimeStatus.scenario_id);
+      toast(`提示：当前云端仍在运行 [${rtSc ? rtSc.title : state.runtimeStatus.scenario_id}]，而非 [${selSc ? selSc.title : state.selectedScenarioId}]。`, "warn", 5500);
+    }
+    const curSc = getActiveRuntimeScenario();
     const promptVal = $("promptInput").value || "";
+    const negVal = $("negPromptInput").value || "";
+    const cfgVal = parseFloat($("cfgSlider").value || "1.0");
     if (curSc && curSc.prompt_lang === "english_clip" && /[\u4e00-\u9fff]/.test(promptVal)) {
-      toast("提示：当前 SDXL 模型不识别中文，建议改用英文标签或切到「MOSS-Image SFT / Z-Image-Turbo」中文直懂模型。", "warn", 6000);
+      toast("提示：当前 SDXL 模型不识别中文，建议改用英文标签或切到「Qwen-Image-2.1 Turbo / MOSS-Image Turbo」中文直懂模型。", "warn", 6000);
+    }
+    const negRisk = getNegativeRiskMessage(curSc, negVal, cfgVal, mode);
+    if (negRisk) {
+      toast(negRisk, "warn", 6500);
     }
     const body = {
-      prompt: $("promptInput").value,
-      negative_prompt: $("negPromptInput").value,
+      prompt: promptVal,
+      negative_prompt: negVal,
       width: parseInt($("widthSlider").value || "1024", 10),
       height: parseInt($("heightSlider").value || "1024", 10),
       steps: parseInt($("stepsSlider").value || "8", 10),
@@ -1319,10 +1608,7 @@
         }
         state.bootBuildId = res.build_id;
       }
-      if (res.build_stale && !state.staleWarned) {
-        state.staleWarned = true;
-        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式。", "error", 15000);
-      }
+      applyStaleBannerState(res);
       const pidChanged = Boolean(res.server_pid && state.serverPid && res.server_pid !== state.serverPid);
       const seqReset = Boolean(res.logs && typeof res.logs.seq === "number" && res.logs.seq < state.lastLogSeq);
       if (res.server_pid) state.serverPid = res.server_pid;
@@ -1405,6 +1691,11 @@
       if (promptEl) promptEl.focus();
       return;
     }
+    const targetSc = getActiveRuntimeScenario();
+    const targetScId = (targetSc && targetSc.id) || state.selectedScenarioId;
+    if (state.runtimeStatus && state.runtimeStatus.ready && state.runtimeStatus.scenario_id && state.runtimeStatus.scenario_id !== state.selectedScenarioId) {
+      toast(`已按当前云端在线模型 [${targetSc ? targetSc.title : targetScId}] 进行提示词优化。`, "info", 3800);
+    }
     const btn = $("btnOptimizePrompt");
     if (btn) { btn.disabled = true; btn.textContent = "⏳ 优化中..."; }
     try {
@@ -1414,7 +1705,7 @@
         body: JSON.stringify({
           prompt: rawPrompt,
           negative_prompt: negEl ? negEl.value : "",
-          scenario_id: state.selectedScenarioId,
+          scenario_id: targetScId,
           mode: state.activeTab,
           style: ($("optStyleSelect") && $("optStyleSelect").value) || "auto",
           shot: ($("optShotSelect") && $("optShotSelect").value) || "auto",
@@ -1430,6 +1721,7 @@
       if (negEl && typeof res.negative_prompt === "string") {
         negEl.value = res.negative_prompt;
       }
+      updateNegPromptLabel();
       if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.remove("hidden");
       const noteBar = $("optNoteBar");
       if (noteBar) {
@@ -1438,7 +1730,11 @@
         noteBar.textContent = `${engineTag}：${res.notes || "优化完成"}${warns}`;
         noteBar.classList.remove("hidden");
       }
-      toast(res.engine === "llm" ? "已通过无审查 LLM 深度润色提示词！" : "已按当前模型完成提示词扩写（不满意可点「↩ 还原原句」）。", "ok", 4000);
+      if (Array.isArray(res.warnings) && res.warnings.length) {
+        toast(`⚠️ ${res.warnings[0]}`, "warn", 6000);
+      } else {
+        toast(res.engine === "llm" ? "已通过无审查 LLM 深度润色提示词！" : "已按当前模型完成提示词扩写（不满意可点「↩ 还原原句」）。", "ok", 4000);
+      }
     } catch (e) {
       toast(`提示词优化失败: ${e.message}`, "error", 5000);
     } finally {
@@ -1453,10 +1749,11 @@
     const boot = await api("/api/bootstrap");
     state.config = boot.config || {};
     state.scenarios = boot.scenarios || [];
+    state.defaultScenarioId = boot.default_scenario_id || "qwen-image-21-turbo-uncensored";
     state.freeGpus = boot.free_gpus || ["T4"];
     state.proGpus = boot.pro_gpus || ["L4", "T4", "G4", "A100", "H100"];
     state.singleShapeGpus = boot.single_shape_gpus || ["G4", "H100", "L4"];
-    state.selectedScenarioId = state.config.active_scenario || (state.scenarios[0] && state.scenarios[0].id) || "z-image-turbo";
+    state.selectedScenarioId = state.config.active_scenario || state.defaultScenarioId;
     state.gallery = boot.gallery || [];
 
     $("modeSelect").value = state.config.preferred_mode || "free";
@@ -1485,11 +1782,7 @@
     setWarmupMode(bootWarmup, false);
 
     api("/api/health").then((h) => {
-      if (h && h.build_stale) {
-        const bn = $("buildStaleBanner");
-        if (bn) bn.classList.remove("hidden");
-        toast("检测到后台服务仍是旧版本（代码已更新）！请从右下角托盘「释放算力并退出」后重开桌面快捷方式。", "error", 15000);
-      }
+      applyStaleBannerState(h);
     }).catch(() => {});
 
     if (boot.colab_cli && boot.colab_cli.outdated) {
@@ -1537,7 +1830,7 @@
     $("widthSlider").oninput = (e) => setSize(parseInt(e.target.value, 10), parseInt($("heightSlider").value, 10));
     $("heightSlider").oninput = (e) => setSize(parseInt($("widthSlider").value, 10), parseInt(e.target.value, 10));
     $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); };
-    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); };
+    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); };
     $("batchSlider").oninput = (e) => { $("batchVal").textContent = `${e.target.value} 张`; };
     $("strengthSlider").oninput = (e) => { $("strengthVal").textContent = Number(e.target.value).toFixed(2); };
 
@@ -1553,6 +1846,7 @@
         if (!state.lastPromptBeforeOptimize) return;
         $("promptInput").value = state.lastPromptBeforeOptimize.prompt;
         $("negPromptInput").value = state.lastPromptBeforeOptimize.negative;
+        updateNegPromptLabel();
         state.lastPromptBeforeOptimize = null;
         $("btnUndoOptimize").classList.add("hidden");
         if ($("optNoteBar")) $("optNoteBar").classList.add("hidden");
@@ -1561,19 +1855,68 @@
     }
     if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
-    $("btnClearPrompt").onclick = () => { $("promptInput").value = ""; };
+    $("promptInput").oninput = () => hideOptNoteBar();
+    $("negPromptInput").oninput = () => updateNegPromptLabel();
+    $("btnClearPrompt").onclick = () => {
+      $("promptInput").value = "";
+      state.lastPromptBeforeOptimize = null;
+      if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.add("hidden");
+      hideOptNoteBar();
+    };
     $("btnFillNegPreset").onclick = () => {
-      const sc = getSelectedScenario();
-      if (sc && sc.prompt_lang === "bilingual_llm" && Number(sc.default_cfg ?? 1.0) <= 1.2) {
-        toast("当前 Turbo 档（CFG 1.0）会忽略负向词，无需填写（已保持清空）。", "info", 3800);
+      hideOptNoteBar();
+      const sc = getActiveRuntimeScenario();
+      const negEl = $("negPromptInput");
+      const curNeg = negEl ? negEl.value.trim() : "";
+      const curCfg = Number($("cfgSlider") ? $("cfgSlider").value : (sc && sc.default_cfg != null ? sc.default_cfg : 1.0));
+      if (state.activeTab === "edit") {
+        if (curNeg && negEl) {
+          negEl.value = "";
+          updateNegPromptLabel();
+          toast("已清空指令改图模式下的残留负向词。", "ok", 2800);
+        } else {
+          toast("指令改图模式下建议留空负向词，以免压制改图执行度。", "info", 3800);
+        }
+        return;
+      }
+      if (sc && sc.prompt_lang === "bilingual_llm" && curCfg <= 1.2) {
+        if (curNeg && negEl) {
+          negEl.value = "";
+          updateNegPromptLabel();
+          toast("当前 CFG ≤ 1.2 下模型会忽略负向词，已为你清空残留内容。", "ok", 3500);
+        } else {
+          toast("当前 CFG ≤ 1.2 下模型会忽略负向词，无需填写（已保持清空）。", "info", 3800);
+        }
+        return;
+      }
+      if (sc && sc.family === "moss") {
+        if (curNeg && negEl) {
+          negEl.value = "";
+          updateNegPromptLabel();
+          toast("已清空 MOSS 负向词（实测留空画质最稳）。", "ok", 3200);
+        } else if (negEl) {
+          negEl.value = DEFAULT_MOSS_NEG_PRESET;
+          updateNegPromptLabel();
+          toast("提醒：MOSS 实测留空负向词画质最稳！长中文负向词叠加 EasyCache 易炸图；已改填官方精简 4 词英文版，再点一次即可清空。", "warn", 6000);
+        }
         return;
       }
       if (sc && sc.prompt_lang === "bilingual_llm") {
-        $("negPromptInput").value = sc.default_negative || DEFAULT_ZH_NEG_PRESET;
-        toast("已填入适配中文模型的通用防崩词。", "ok", 2500);
+        if (curNeg && negEl) {
+          negEl.value = "";
+          updateNegPromptLabel();
+          toast("已清空负向词（bilingual_llm 模型留空通常更稳）。", "ok", 3000);
+        } else if (negEl) {
+          negEl.value = sc.default_negative || DEFAULT_ZH_NEG_PRESET;
+          updateNegPromptLabel();
+          toast("已填入精简负向词（若发现画面发灰/噪点重，再点一次即可清空）。", "info", 3800);
+        }
         return;
       }
-      $("negPromptInput").value = (sc && sc.default_negative) || DEFAULT_NEG_PRESET;
+      if (negEl) {
+        negEl.value = (sc && sc.default_negative) || DEFAULT_NEG_PRESET;
+        updateNegPromptLabel();
+      }
     };
     $("btnRandomSeed").onclick = () => { $("seedInput").value = "-1"; };
     $("btnReuseLastSeed").onclick = () => { if (state.lastSeed >= 0) $("seedInput").value = String(state.lastSeed); };
@@ -1599,11 +1942,41 @@
         if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
       };
     }
+    const _bindClearSecret = (btnId, flagName, inputId, label) => {
+      if (!$(btnId)) return;
+      $(btnId).onclick = async () => {
+        const ok = await confirmModal(`清除 ${label}`, `确定要清除本地保存的 ${label} 吗？`);
+        if (!ok) return;
+        try {
+          const res = await api("/api/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [flagName]: true }),
+          });
+          if (res && res.config) state.config = res.config;
+          if ($(inputId)) $(inputId).value = "";
+          syncSecretPlaceholders();
+          toast(`已清除本地 ${label}。`, "ok", 2500);
+        } catch (e) {
+          toast(`清除失败: ${e.message}`, "error");
+        }
+      };
+    };
+    _bindClearSecret("btnClearCivitaiKey", "clear_civitai_api_key", "civitaiKeyInput", "Civitai API Key");
+    _bindClearSecret("btnClearHfToken", "clear_hf_token", "hfTokenInput", "HuggingFace Token");
+    _bindClearSecret("btnClearPromptLlmKey", "clear_prompt_llm_api_key", "promptLlmApiKey", "LLM API Key");
     document.querySelectorAll("[data-llm-preset]").forEach((btn) => {
       btn.onclick = () => {
-        if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = btn.dataset.llmPreset || "";
+        const url = btn.dataset.llmPreset || "";
+        const model = btn.dataset.llmModel || "";
+        const kind = btn.dataset.llmKind || "local";
+        if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = url;
+        if (model && $("promptLlmModel")) $("promptLlmModel").value = model;
         if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = true;
-        toast(`已填入本地预设 ${btn.dataset.llmPreset}，请点击「测试连接 & 拉取模型」并保存设置。`, "info", 3500);
+        const hint = kind === "cloud"
+          ? `已填入云端预设（${url}），请填写 API Key 后点「测试连接 & 拉取模型」并保存设置。`
+          : `已填入本地离线预设 ${url}，请点击「测试连接 & 拉取模型」并保存设置。`;
+        toast(hint, "info", 4200);
       };
     });
     if ($("btnTestPromptLlm")) {
@@ -1648,6 +2021,7 @@
     // 拖拽与上传底图
     const handleFile = (file) => {
       if (!file) return;
+      state.parentItemId = "";
       const reader = new FileReader();
       reader.onload = () => loadInitImageFromDataUrl(String(reader.result || ""));
       reader.readAsDataURL(file);
@@ -1666,6 +2040,8 @@
     $("btnClearInitImg").onclick = () => {
       state.initImageB64 = null;
       state.initImageDataUrl = null;
+      state.lastUploadDataUrl = null;
+      state.parentItemId = "";
       $("initImgPreview").classList.add("hidden");
       $("dropPlaceholder").classList.remove("hidden");
       if (state.maskPainter) { state.maskPainter.clearMask(); state.maskPainter.hasImage = false; }
@@ -1857,6 +2233,25 @@
         toast(`已清理 ${res.removed_count || 0} 个孤儿文件，释放 ${fmtBytes(res.freed_bytes || 0)}。`, "ok");
       };
     }
+    if ($("btnSwitchEditModel")) {
+      $("btnSwitchEditModel").onclick = () => {
+        selectScenario("qwen-image-21-turbo-uncensored", true);
+        toast("已切换为「Qwen-Image-2.1 Turbo」，如云端仍运行旧模型，请前往「云端算力与模型」页点击「启动 / 重新装载模型」。", "ok", 5000);
+      };
+    }
+    if ($("btnRefreshStale")) {
+      $("btnRefreshStale").onclick = () => window.location.reload();
+    }
+    if ($("btnDismissStale")) {
+      $("btnDismissStale").onclick = () => {
+        const key = getStaleDismissKey(state.lastStaleInfo);
+        state.staleDismissedKey = key;
+        try {
+          window.sessionStorage.setItem(key, "1");
+        } catch (_e) {}
+        if ($("buildStaleBanner")) $("buildStaleBanner").classList.add("hidden");
+      };
+    }
     if ($("btnRestartFromStale")) {
       $("btnRestartFromStale").onclick = () => $("btnShutdown").click();
     }
@@ -1875,7 +2270,9 @@
     if ($("btnCompareBeforeAfter")) {
       $("btnCompareBeforeAfter").onclick = () => {
         const afterSrc = $("stageMainImg") && $("stageMainImg").src;
-        const beforeSrc = state.lastUploadDataUrl;
+        const cur = state.currentStageItem;
+        const parentRec = cur && cur.parent_id ? state.gallery.find((g) => g.id === cur.parent_id) : null;
+        const beforeSrc = (parentRec && parentRec.url) || state.lastUploadDataUrl;
         const dlg = $("beforeAfterDialog");
         if (!afterSrc || !beforeSrc || !dlg) return;
         $("baBefore").src = beforeSrc;
@@ -1901,7 +2298,7 @@
       toast(`已复制 OpenAI 兼容生图 API 地址：${apiUrl}`, "ok");
     };
     $("btnReleaseGpu").onclick = async () => {
-      const ds = (state.lastStatus && state.lastStatus.drive_sync) || {};
+      const ds = (state.runtimeStatus && state.runtimeStatus.drive_sync) || {};
       const syncingWarn = ds.state === "syncing" ? `\n\n⚠️ 后台网盘缓存仍在同步（${ds.message || "上传中"}），立即释放将中断本次备份！` : "";
       const ok = await confirmModal("释放云端 GPU", `确定要立即停止并释放当前云端 Colab 运行时吗？${syncingWarn}`);
       if (!ok) return;

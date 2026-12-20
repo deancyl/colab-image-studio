@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.1.9" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.0" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -45,10 +45,14 @@
     <div class="deploy-progress-bar" id="deployProgressBar" style="width:0%"></div>
   </div>
 
-  <!-- 陈旧构建提醒横幅 -->
+  <!-- 陈旧构建提醒横幅（区分纯前端刷新与后台重启） -->
   <div id="buildStaleBanner" class="alert-banner warn hidden">
-    <span>检测到本地代码已更新，当前后台服务仍在运行旧版本（新版提速与修复未生效）。请释放算力并退出后重开桌面快捷方式。</span>
-    <button class="btn xs danger" id="btnRestartFromStale" type="button">释放算力并退出</button>
+    <span id="buildStaleText">检测到本地后台代码已更新，当前服务仍在运行旧版本。请从右下角托盘「安全退出并释放全部 GPU」或「仅退出本地（保留 Free 热机，Pro 必止费）」后重开桌面快捷方式。</span>
+    <div class="inline-actions">
+      <button class="btn xs primary hidden" id="btnRefreshStale" type="button">立即刷新页面</button>
+      <button class="btn xs ghost" id="btnDismissStale" type="button">本次忽略</button>
+      <button class="btn xs danger" id="btnRestartFromStale" type="button">安全退出并释放全部 GPU</button>
+    </div>
   </div>
   <!-- 旧版 google-colab-cli 门禁提醒条 & HTTP 412 交互接管横幅 -->
   <div id="cliOutdatedBanner" class="alert-banner warn hidden">
@@ -142,6 +146,10 @@
 
         <!-- 底图 / 蒙版重绘区（仅在 图生图 / 局部重绘 / 指令改图 时显示） -->
         <div id="imgInputCard" class="card hidden">
+          <div id="editCompatBanner" class="compat-banner hidden">
+            <span id="editCompatText">当前模型不支持指令改图。</span>
+            <button class="btn xs primary" id="btnSwitchEditModel" type="button">一键切换 Qwen-Image-2.1 Turbo</button>
+          </div>
           <div class="card-head">
             <span class="card-title" id="imgInputTitle">参考底图</span>
             <div class="inline-actions">
@@ -461,7 +469,7 @@
             <option value="cpu_offload">强制 CPU 卸载（最省显存，超大图防爆用）</option>
           </select>
         </div>
-        <label class="check-inline mt-8"><input type="checkbox" id="enableDitCacheCheck" checked /> 启用 DiT 特征缓存加速（EasyCache · 原版 MOSS SFT 预计提速 ~1.5×–1.8×，画质近无损）</label>
+        <label class="check-inline mt-8"><input type="checkbox" id="enableDitCacheCheck" checked /> 启用 DiT 特征缓存加速（EasyCache · 原版 MOSS SFT 预计提速 ~1.5×–1.8×；开启时请留空负向词防噪点崩坏）</label>
         <label class="check-inline mt-8"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
         <input type="text" id="prebuiltUrlInput" placeholder="https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz" />
       </details>
@@ -519,7 +527,7 @@
 
           <div class="grid-2 mt-8">
             <div class="field">
-              <label>低频排队上限（分钟 · 每 60s 问卡，0 CCU 消耗）</label>
+              <label>低频排队上限（分钟 · 每 25s 问卡，0 CCU 消耗）</label>
               <input type="number" id="queueMaxMinInput" min="1" max="180" value="30" />
             </div>
             <div class="field">
@@ -580,42 +588,56 @@
           </div>
           <div class="grid-2 mt-8">
             <div class="field">
-              <label>Civitai API Key（可选，仅本地保存）</label>
+              <div class="card-head" style="margin-bottom:2px;">
+                <label>Civitai API Key（可选，仅本地保存）</label>
+                <button class="btn xs ghost" id="btnClearCivitaiKey" type="button">清除</button>
+              </div>
               <input type="password" id="civitaiKeyInput" placeholder="用于拉取需登录的 Civitai 模型" />
             </div>
             <div class="field">
-              <label>HuggingFace Token（可选，仅本地保存）</label>
+              <div class="card-head" style="margin-bottom:2px;">
+                <label>HuggingFace Token（可选，仅本地保存）</label>
+                <button class="btn xs ghost" id="btnClearHfToken" type="button">清除</button>
+              </div>
               <input type="password" id="hfTokenInput" placeholder="hf_..." />
             </div>
           </div>
 
           <details class="sub-drawer mt-8" id="promptLlmDrawer">
-            <summary>🪄 提示词优化器 LLM（可选 · 默认已内置离线无审查扩写）</summary>
+            <summary>🪄 提示词优化器 LLM（推荐云端 API，支持本地离线回退）</summary>
             <div class="sub-drawer-body">
               <label class="check-inline">
                 <input type="checkbox" id="promptLlmEnabledCheck" />
-                启用外部/本地 OpenAI 兼容无审查 LLM 深度润色（不可用时自动无缝回退离线扩写）
+                启用云端/本地 OpenAI 兼容无审查 LLM 深度润色（不可用时自动无缝回退离线扩写）
               </label>
               <div class="inline-actions">
-                <span class="muted-text">本地快捷填入：</span>
-                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:11434/v1">Ollama (11434)</button>
-                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:1234/v1">LM Studio (1234)</button>
-                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:8080/v1">llama-server (8080)</button>
+                <span class="muted-text">云端推荐（免本机显卡）：</span>
+                <button class="btn xs primary" type="button" data-llm-preset="https://openrouter.ai/api/v1" data-llm-model="cognitivecomputations/dolphin-mistral-24b-venice-edition" data-llm-kind="cloud">OpenRouter (Dolphin Venice)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://api.venice.ai/api/v1" data-llm-model="venice-uncensored" data-llm-kind="cloud">Venice.ai (零日志原生无审查)</button>
+              </div>
+              <div class="inline-actions">
+                <span class="muted-text">本地离线回退：</span>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:11434/v1" data-llm-model="huihui_ai/qwen3-abliterated:14b" data-llm-kind="local">Ollama (11434)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:1234/v1" data-llm-model="" data-llm-kind="local">LM Studio (1234)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:8080/v1" data-llm-model="" data-llm-kind="local">llama-server (8080)</button>
               </div>
               <div class="grid-2">
                 <div class="field">
                   <label for="promptLlmBaseUrl">API Base URL（OpenAI 兼容）</label>
-                  <input type="text" id="promptLlmBaseUrl" placeholder="例如 http://127.0.0.1:11434/v1 或 https://api.xxx.com/v1" />
+                  <input type="text" id="promptLlmBaseUrl" placeholder="例如 https://openrouter.ai/api/v1 或 http://127.0.0.1:11434/v1" />
                 </div>
                 <div class="field">
-                  <label for="promptLlmApiKey">API Key（本地 Ollama/LM Studio 可留空）</label>
+                  <div class="card-head" style="margin-bottom:2px;">
+                    <label for="promptLlmApiKey">API Key（本地 Ollama/LM Studio 可留空）</label>
+                    <button class="btn xs ghost" id="btnClearPromptLlmKey" type="button">清除</button>
+                  </div>
                   <input type="password" id="promptLlmApiKey" placeholder="sk-...（仅本地加密/脱敏保存）" />
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
                   <label for="promptLlmModel">Model ID（可点右侧测试自动拉取）</label>
-                  <input type="text" id="promptLlmModel" list="promptLlmModelList" placeholder="例如 qwen2.5:14b / dolphin-llama3" />
+                  <input type="text" id="promptLlmModel" list="promptLlmModelList" placeholder="例如 cognitivecomputations/dolphin-mistral-24b-venice-edition" />
                   <datalist id="promptLlmModelList"></datalist>
                 </div>
                 <div class="field" style="justify-content:flex-end;">
@@ -701,6 +723,10 @@
           <button class="btn xs ghost hidden" id="gdJumpParentBtn" type="button">↖ 查看原图</button>
         </div>
         <div class="gd-prompt-box" id="gdPromptBox"></div>
+        <div class="gd-neg-wrap hidden" id="gdNegPromptWrap">
+          <div class="muted-text">负向提示词</div>
+          <div class="gd-neg-box" id="gdNegPromptBox"></div>
+        </div>
         <div class="gd-actions">
           <button class="btn xs ghost" id="gdCopyPromptBtn" type="button">复制提示词</button>
           <button class="btn xs ghost" id="gdReuseBtn" type="button">复用参数</button>
@@ -738,8 +764,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.1.9"></script>
-  <script src="/static/poster_overlay.js?v=1.1.9"></script>
-  <script src="/static/app.js?v=1.1.9"></script>
+  <script src="/static/canvas_mask.js?v=1.2.0"></script>
+  <script src="/static/poster_overlay.js?v=1.2.0"></script>
+  <script src="/static/app.js?v=1.2.0"></script>
 </body>
 </html>

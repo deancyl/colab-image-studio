@@ -4,6 +4,48 @@
 
 ---
 
+## v1.2.0 (2026-12-20)
+
+> 本版为全面架构治理与 UX 收敛大版本：彻底解决「指令改图错用模型」「MOSS 长中文负向词崩图」「改界面误劝杀 GPU」等系统性断层，接入 **OpenRouter / Venice.ai** 云端无审查 LLM 优化器预设（保留本地离线回退），并补齐 **13 项行为级与 Node.js VM 前端回归测试**（全量 **`64/64 PASS`**）。
+
+### 1. 指令改图全链路闭环 + 单一模型能力门禁（P0）
+- **大白话**：
+  - 以前切到「指令改图」但云端跑着不支持改图的模型（如 `MOSS-Image SFT`）时，软件不拦截、直接硬跑 150 秒出废图；现在会立刻弹出醒目黄条并提供 **「一键切换 Qwen-Image-2.1 Turbo」**，缺底图或能力不匹配时后端也会直接拦下。
+  - 上传/流转原图到改图或图生图时自动按原比例对齐 `32px`；后台在线模型变化时兼容横幅实时刷新。
+  - 提示词优化器学会区分「局部微调」和「姿势/表情/场景大幅重绘」，大幅改姿势时不再错误追加「仅修改服饰细节」。
+- **技术细节**：
+  - `src/core/model_catalog.py`：新增 `DEFAULT_SCENARIO_ID = "qwen-image-21-turbo-uncensored"` 与 `get_default_scenario_id()`（保持 `SCENARIO_PRESETS[0]` 为 `moss-image-sft-turbo` 以兼容契约测试）；收拢 `main.py`、`config.example.json`、`studio_router.py`、`runtime_manager.py`、`app.js` 全部默认硬编码。
+  - `src/routers/studio_router.py` & `src/routers/openai_images_router.py`：`/api/generate` 强制校验 `img2img/inpaint/edit` 必填 `init_image_b64` 与在线模型 `capabilities[mode]`；OpenAI `/v1/images/generations` 与 `/v1/images/edits` 校验 `model` 一致性（409）、继承在线默认 `steps/cfg/sampler` 并补齐参数透传。
+  - `src/core/prompt_optimizer.py`：`_EDIT_MAJOR_REWRITE_RE` 分流局部微调与大幅重绘；补齐 `english_clip` + `edit` 系统规则（要求 `negative_prompt: ""`）与空 prompt 校验；`User-Agent` 改为读取单一常量 `APP_VERSION`；替换旧版 `MOSS-Image SFT（20步）` 推荐文案。
+
+### 2. 负向提示词防崩治理 & 全仓同类问题修复（P0/P1）
+- **大白话**：
+  - 实测同参数 A/B（`moss-image-sft` · `CFG 3.0` · `EC跳过:7`）：负向词**留空**画质干净正常，填入 10 词**中文负向词**会触发严重灰白粉状噪点崩坏。现已针对 `MOSS` 默认提醒**留空最稳**，精简预设仅保留 4 个短英文词 **`blurry, lowres, watermark, deformed`**（避免自触发预警），并按实际是否启用 `EasyCache` 与中/英文长度精准告警。
+  - 修复「↩ 还原原句」后预警标签不刷新、进入「指令改图」残留预设负向词、画廊「复用参数」未同步语言提示/徽章及未知采样器置空下拉框、SDXL 残留中文负向词时缺少「替换为英文防崩词」引导等同类 UX 断层。
+- **技术细节**：
+  - `src/core/runtime_manager.py`：`get_public_status()` 在 `ready` 且计划匹配时透出只读 `cache_mode`。
+  - `src/core/prompt_optimizer.py`、`src/routers/studio_router.py`、`src/static/app.js`：统一区分 `cjk_long` / `en_long`（不再将英文误标为中文）；仅在 `cache_mode == "easycache"` 时附加 `EasyCache` 警告；`/api/generate` 在 `mode == "edit"` 且负向非空时记录 `warn` 日志；`app.js` 抽取 `updateScenarioMetaUI()` 共用，进入 `edit` Tab 自动清理已知预设负向词，`btnUndoOptimize` 补调 `updateNegPromptLabel()`。
+
+### 3. 更新横幅治理、安全修复与运行状态机加固（P1）
+- **大白话**：
+  - **改前端界面不再劝你关 GPU！** 现在把「后台 Python 更新」与「界面 HTML/JS/CSS 更新」拆开检测：纯改界面只提示「立即刷新页面」；真改后台才提示重启，并对齐了真实的右下角托盘菜单名称（**「安全退出并释放全部 GPU」** / **「仅退出本地（保留 Free 热机，Pro 必止费）」**），修复双弹 Toast 并新增「本次忽略」。
+  - 修复画廊标签筛选潜在 XSS、叠字海报弹窗缺失样式被压扁、清除/重传底图导致的画廊谱系污染、`Session already exists` 冲突空转 20 轮、部署轮询遇 `SessionNotFoundError` 空转 6 次、以及生图遇 `ReadTimeout` 盲重试 3 次。
+- **技术细节**：
+  - `src/core/desktop_shell.py`：新增 `compute_split_build_ids()`（按相对路径哈希、剪枝 `__pycache__`、`1.0s` TTL）；修复 `finally` 退出竞态及退出前 `flush()`。
+  - `src/routers/studio_router.py`：`/api/health` 与 `/api/runtime/status` 暴露 `backend_build_id`/`frontend_build_id`/`backend_stale`/`frontend_stale`；`/api/system/shutdown` 支持 `release_free` 参数。
+  - `src/static/app.js` & `src/static/poster_overlay.js` & `src/static/styles.css`：`refreshGalleryStats()` 改用 `createElement("option")` + `textContent` 防存储型 DOM XSS；替换 `poster_overlay.js` 5 个缺失类名并新增 `.modal.poster-overlay-dialog { max-width: 94vw; }`；`handleFile`/`btnClearInitImg` 清理 `state.parentItemId`；移除死代码 `state.lastStatus` 改为 `state.runtimeStatus`；`getStaleDismissKey()` 兼容回退旧后台 `build_id`。
+  - `src/core/runtime_manager.py`：新增 `is_already_exists_error()`；记录前置 `adopt_runtime` 异常；412 二次领养包 `try...except`；轮询接入 `is_session_gone_error` fail-fast；`generate_images` 设置 `retry_on_timeout=False`；步数失配告警覆盖 `img2img/inpaint/edit`。
+
+### 4. 云端优先无审查 LLM 提示词优化器预设 & 体验收敛（P2）
+- **大白话**：
+  - 「提示词优化器 LLM」新增 **OpenRouter (`Dolphin Mistral 24B Venice Edition`)** 与 **Venice.ai (`venice-uncensored`)** 云端一键预设（免本机显卡），同时保留 **Ollama (`huihui_ai/qwen3-abliterated:14b`) / LM Studio / llama-server** 本地离线预设与无缝离线兜底。
+  - 补齐 3 个密钥的「清除」按钮、排队间隔文案对齐 `25s`、画廊「复用参数」完整恢复宽高/采样器/模型/模式、「对比原图」支持按 `parent_id` 反查画廊原图。
+- **技术细节**：
+  - `src/core/engine_sdcpp.py`：补齐 LoRA 标签前置空格与双反斜杠正则（通过 `python -W error -m py_compile` 零警告）；`src/core/engine_comfy_diffusers.py` 更新改图报错引导。
+  - **测试验证**：新增 [tests/test_v120_behavioral_guards.py](tests/test_v120_behavioral_guards.py)（含后端接口/分类/状态机测试 + 真实 **Node.js VM** 前端行为测试），全量 **`64/64 PASS`**。
+
+---
+
 ## v1.1.9 (2026-12-20)
 
 ### 1. 模型场景卡片精简重构（11 张 → 6 主力 + 5 折叠旧版兼容）

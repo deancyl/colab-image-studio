@@ -23,6 +23,7 @@ try:
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
+        get_default_scenario_id,
         get_scenario,
         mib_to_gib,
         resolve_auto_offload,
@@ -37,6 +38,7 @@ except (ImportError, ValueError):
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
         SINGLE_SHAPE_GPUS,
+        get_default_scenario_id,
         get_scenario,
         mib_to_gib,
         resolve_auto_offload,
@@ -91,6 +93,12 @@ _PRO_REJECT_CLEAN_TOKENS = (
 def is_412_conflict_error(err_text: str) -> bool:
     low = str(err_text or "").lower()
     return "412" in low or "too many assignments" in low or "already has an active" in low
+
+
+def is_already_exists_error(err_text: str) -> bool:
+    """Detect Colab bridge error when a named session already exists on the account."""
+    low = str(err_text or "").lower()
+    return "already exists" in low and "session" in low
 
 
 def is_session_gone_error(err_text: str) -> bool:
@@ -220,7 +228,7 @@ class RuntimeManager:
         self._state: Dict[str, Any] = {
             "mode": str(cfg.get("preferred_mode") or "free"),
             "engine": str(cfg.get("default_engine") or "sd-cpp"),
-            "scenario_id": str(cfg.get("active_scenario") or "z-image-turbo"),
+            "scenario_id": str(cfg.get("active_scenario") or get_default_scenario_id()),
             "stage": "idle",
             "progress": 0,
             "ready": False,
@@ -290,15 +298,29 @@ class RuntimeManager:
         cooling = sorted([a for a in accounts if cd.get(a, 0.0) > now], key=lambda x: cd.get(x, 0.0))
         return ready + cooling
 
-    def _run_with_transient_retry(self, fn: Callable[[], Any], *, max_retries: int = 3, label: str = "RPC") -> Any:
+    def _run_with_transient_retry(
+        self,
+        fn: Callable[[], Any],
+        *,
+        max_retries: int = 3,
+        label: str = "RPC",
+        retry_on_timeout: bool = True,
+    ) -> Any:
         delay = 1.5
         for attempt in range(max(1, int(max_retries))):
             try:
                 return fn()
             except Exception as exc:
-                if attempt + 1 >= max_retries or not is_transport_error(str(exc)):
+                err_str = str(exc)
+                low = err_str.lower()
+                is_timeout = any(tok in low for tok in ("readtimeout", "read timed out", "connecttimeout", "rpc_timeout"))
+                if (
+                    attempt + 1 >= max_retries
+                    or (is_timeout and not retry_on_timeout)
+                    or not is_transport_error(err_str)
+                ):
                     raise
-                self.append_log(f"{label} 遇到瞬断，{delay:.1f}s 后原地重试 ({attempt + 1}/{max_retries})...", str(exc), level="warn")
+                self.append_log(f"{label} 遇到瞬断，{delay:.1f}s 后原地重试 ({attempt + 1}/{max_retries})...", err_str, level="warn")
                 time.sleep(delay)
                 delay = min(10.0, delay * 2.0)
 
@@ -355,6 +377,9 @@ class RuntimeManager:
             ]
             cooldowns.sort(key=lambda x: x["remaining_sec"])
             st["cooldown_accounts"] = cooldowns
+            plan_sc = str((self._active_plan or {}).get("scenario_id") or "")
+            if st.get("ready") and self._active_plan and (not plan_sc or plan_sc == str(st.get("scenario_id") or "")):
+                st["cache_mode"] = str(self._active_plan.get("cache_mode") or "")
             if st["ready"] and int(st.get("idle_stop_minutes") or 0) > 0:
                 limit_sec = int(st["idle_stop_minutes"]) * 60
                 rem = max(0, int(limit_sec - (now - float(st.get("last_activity_ts") or now))))
@@ -381,7 +406,7 @@ class RuntimeManager:
             gpu = "L4"
         high_mem = normalize_high_mem(gpu, bool(payload.get("high_mem", False)))
 
-        scenario = get_scenario(str(payload.get("scenario_id") or "z-image-turbo"))
+        scenario = get_scenario(str(payload.get("scenario_id") or self.cfg.get("active_scenario") or get_default_scenario_id()))
         warmup_mode = str(payload.get("warmup_mode") or self.cfg.get("warmup_mode") or "release_first").strip().lower()
         if warmup_mode not in {"release_first", "source_compile", "diffusers_zero_build"}:
             warmup_mode = "release_first"
@@ -494,7 +519,7 @@ class RuntimeManager:
             "force_takeover": bool(payload.get("force_takeover", False)),
             "race_stagger_sec": float(payload.get("race_stagger_sec", 1.5)),
             "queue_retry_on_no_gpu": bool(payload.get("queue_retry_on_no_gpu", self.cfg.get("queue_retry_on_no_gpu", True))),
-            "queue_retry_interval_sec": max(5, int(payload.get("queue_retry_interval_sec", self.cfg.get("queue_retry_interval_sec") or 60))),
+            "queue_retry_interval_sec": max(5, int(payload.get("queue_retry_interval_sec", self.cfg.get("queue_retry_interval_sec") or 25))),
             "queue_max_minutes": queue_max_minutes,
             "idle_stop_minutes": idle_minutes,
         }
@@ -571,7 +596,8 @@ class RuntimeManager:
                         self._mark_pro_active(acc, chosen_sess)
                     self.append_log(f"已领养账号 [{acc}] 在线 {gpu} 运行时（免重申防 412，保留云端缓存）")
                     return acc, chosen_sess
-            except Exception:
+            except Exception as exc:
+                self.append_log(f"前置领养账号 [{acc}] 运行时未成功（将继续尝试申请新实例）", str(exc), level="warn")
                 continue
 
         # Step 2: Acquire new runtime via sequential failover or 2-by-2 staggered race
@@ -599,14 +625,23 @@ class RuntimeManager:
                 last_err = str(exc)
                 if is_pro and is_pro_rejection_cleanable(last_err):
                     self._clear_pending_pro(acc, session_name)
-                if is_412_conflict_error(last_err):
-                    adopted = self.adapter.adopt_runtime(account=acc, session_name=session_name, gpu=gpu)
+                if is_412_conflict_error(last_err) or is_already_exists_error(last_err):
+                    adopted = None
+                    try:
+                        adopted = self.adapter.adopt_runtime(account=acc, session_name=session_name, gpu=gpu)
+                    except Exception as adopt_exc:
+                        self.append_log(f"账号 [{acc}] 尝试领养已有会话时失败: {adopt_exc}", level="warn")
                     if isinstance(adopted, dict) and adopted.get("adopted"):
                         chosen_sess = str(adopted.get("session_name") or session_name)
                         if is_pro:
                             self._register_pending_pro(acc, chosen_sess, gpu)
                             self._mark_pro_active(acc, chosen_sess)
+                        self.append_log(f"已接管账号 [{acc}] 现有 {gpu} 会话（免重申防冲突）")
                         return acc, chosen_sess
+                    if is_already_exists_error(last_err) and not force_takeover:
+                        conflict_412.append(acc)
+                        self.append_log(f"账号 [{acc}] 已存在同名会话 [{session_name}] 且未能自动领养，已停止空转重试（请在界面确认接管或先释放）。", last_err, level="warn")
+                        continue
                     conflict_412.append(acc)
                     self.append_log(f"账号 [{acc}] 返回 HTTP 412（疑似浏览器网页端占用了运行时，已保护不擅自强杀）", last_err, level="warn")
                     continue
@@ -936,6 +971,8 @@ class RuntimeManager:
             except _RemoteDeployFailedError as exc:
                 raise RuntimeError(str(exc)) from None
             except Exception as exc:
+                if is_session_gone_error(str(exc)):
+                    raise RuntimeError(f"远端部署内核已离线或被回收（SessionNotFound），已立即中止轮询: {exc}") from exc
                 consecutive_poll_errors += 1
                 self.append_log(
                     f"轮询部署进度暂遇内核响应超时/波动（第 {consecutive_poll_errors}/{max_consecutive_poll_errors} 次，后台部署仍在继续，自动重试）: {exc}",
@@ -1043,6 +1080,7 @@ class RuntimeManager:
                             ),
                             max_retries=3,
                             label=f"生图 #{idx + 1}",
+                            retry_on_timeout=False,
                         )
                     except Exception as exc:
                         if is_session_gone_error(str(exc)):
@@ -1079,7 +1117,7 @@ class RuntimeManager:
 
                     actual_steps = info.get("actual_steps")
                     ec_skipped = info.get("easycache_skipped")
-                    if isinstance(actual_steps, int) and cur_req.mode == "txt2img" and actual_steps != int(cur_req.steps):
+                    if isinstance(actual_steps, int) and cur_req.mode in {"txt2img", "img2img", "inpaint", "edit"} and actual_steps != int(cur_req.steps):
                         warn_msg = f"检测到服务端实际步数({actual_steps})与请求步数({cur_req.steps})不一致，请检查引擎参数映射！"
                         self.append_log(warn_msg, level="warn")
                         with self._lock:
