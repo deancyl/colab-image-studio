@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.1.8-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.9-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -18,22 +18,22 @@
 - **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务；T4 显存充足时默认全 GPU 常驻提速 2~3 倍，内置真实采样器切换（`Euler a` / `DPM++ 2M Karras` 等）、`clip_skip` 以及**突破 77-token 截断的分块长提示词与 `(词:1.3)` 加权解析**。
 - **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，零公网隧道风控，支持导入标准 `workflow_api.json` 执行复杂工作流。
 
-### 2. 全场景模型生态（Free T4 15.00 GiB 显存 / 12.67 GiB 内存精确核算）
-严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`），内置 8 套傻瓜式最优场景预设与自由自定义权重源（HuggingFace / Civitai），并按底座自动展示中英文语言提示：
+### 2. 全场景模型生态（6 主力推荐 + 5 折叠旧版兼容 · Free T4 精确核算）
+严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`）。界面默认展示 **6 张主力推荐卡片（3×2 整齐网格，唯一 `★` 首选）**，并将 5 套旧版/重叠预设收进可折叠的 **「更多 / 旧版兼容模型」** 抽屉，同时支持自由自定义权重源（HuggingFace / Civitai）：
 
-| 预设场景 | 推荐模型 | 语言能力 | 适用场景 | 推荐步数 |
+| 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 推荐步数 |
 | :--- | :--- | :--- | :--- | :--- |
-| **极速中文通用 · MOSS-Image Turbo（免 Key）★** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | 原生 4K 中英文 | **实测 ~21–23s/张（真 8 步，常驻 8.0 GiB）**；动物/风光/美食/极简中文海报 | 8 步（锁优） |
-| **极速无审查全能 · Qwen-Image-2.1 Turbo（免 Key）★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | 原生中英文 | **实测 ~32s 文生图 / ~49s 改图（常驻 9.66 GiB）**；写实肤质 `8.5`、`未来已来` `9.5`、零晶格噪点改图 `8.2` | 8 步 |
-| **写实成人 / 招牌 / 改图 · NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | 原生中英文 | **实测 ~174s 文生图 / ~185s 改图（需 CPU 卸载）**；免 LoRA 写实成人、高密度日英 UI 改图 `8.5` | 25 步 |
-| **极速中文 NSFW · PornMaster Moss Turbo V3 ★** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 原生 4K 中英文 | 8 步极速出图（CFG 1.0 · Shift 5 · 预计 ~25–35s）、专修 NSFW 解剖与原版画风 | 8 步 |
-| **中文长句全能 / 高自由度无审查 ★** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（8.24 GiB · 免 Key） | 原生 4K 中英文 | 中英文超长自然语言直懂、支持 EasyCache 提速、写实与动漫通吃 | 20 步 |
-| **MOSS 全能文生图 + 中文一句话改图** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 原生 4K 中英文 | 局部重绘蒙版外像素级无损回贴（MAD=0.00） | 20 步 |
-| **极速通用 / 中英海报** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 原生中英文 | 8 步极速通用出图、中英文文字排版海报 | 8 步 |
-| **写实摄影 / 人像写真** | `FLUX.2 Klein 4B / 9B (GGUF)` + LoRA | 原生中英文 | 真实感摄影、光影人像、商业视觉 | 4–20 步 |
-| **指令修图 / 图生图** | `Qwen-Image-Edit (GGUF)` | 原生中英文 | 自然语言指令改图、局部重绘（HTML5 画笔/橡皮擦蒙版） | 8–20 步 |
-| **真人写实 Cosplay / 成人写真（免编译）** | `CyberRealistic XL Play v10.0 (FP16)` | 英文标签（不限长度） | **实测 ~26–28s/张（896×1152，28步，峰值 12.35 GiB）**；≥1024px 自动开 VAE 分块 | 28 步 |
-| **二次元 / 成人向自由创作** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)` | 英文 / Danbooru 标签 | 精品二次元插画、高自由度 NSFW 角色创作（免编译可用） | 24 步 |
+| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 ~32s 文生图 / ~49s 改图（常驻 9.66 GiB）**；写实 `8.5`、`未来已来` `9.5`、零晶格噪点改图 `8.2` | 8 步 |
+| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 ~21–23s/张（常驻 8.0 GiB）**；动物/风光/美食/极简中文海报 | 8 步（锁优） |
+| **主力** | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | **实测 ~174s 文生图 / ~185s 改图（需 CPU 卸载）**；免 LoRA 写实成人、高密度日英 UI 改图 `8.5` | 25 步 |
+| **主力** | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 预计 ~25–35s/张（768×1024 · 8 步 CFG 1.0）；专修 NSFW 解剖与原版画风 | 8 步 |
+| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 ~26–28s/张（峰值 12.35 GiB）**；真人 Cosplay/人像，≥1024px 自动开 VAE 分块 | 28 步 |
+| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | 预计 ~12–18s/张（896×1152）；二次元 / 动漫 LoRA 精调 | 24 步 |
+| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | 实测 ~148s（896×1152）· 缓存预计 ~55–85s | 20 步 |
+| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 预计 ~65–95s（缓存）· 无缓存 ~155s；建议改用 Qwen 2.1 | 20 步 |
+| 折叠兼容 | **Z-Image-Turbo 6B** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 预计 ~12–20s/张（1024²） | 8 步 |
+| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (GGUF Q4_K_M)` | 预计 ~14–25s/张（1024²） | 12 步 |
+| 折叠兼容 | **Qwen-Image-Edit (旧版)** | `Qwen-Image-Edit (GGUF Q4_K_M)` | 预计 ~25–45s/张（1024² · 需 CPU 卸载） | 16 步 |
 
 ### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家
 - **严格单活跃 GPU 节点**：多账号池仅用于抢占 **1 张**在线 GPU 卡——支持顺序容灾或 2×2 交错 `1.5s` 并发竞速；一旦抢到首张卡立即唤醒释放信号，对冗余抢到的实例原子调用 `stop_runtime` 归还额度。

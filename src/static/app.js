@@ -294,51 +294,98 @@
     refreshVramAssessment();
   }
 
+  const PRIMARY_SCENARIO_ORDER = [
+    "qwen-image-21-turbo-uncensored",
+    "moss-image-sft-turbo",
+    "noctq-v4-qwen-image-21",
+    "pornmaster-moss-turbo-v3",
+    "cyberrealistic-xl-nsfw",
+    "illustrious-xl-uncensored",
+  ];
+
+  function splitScenariosByTier() {
+    const primary = [];
+    const legacy = [];
+    state.scenarios.forEach((sc) => {
+      if (sc.tier === "legacy") legacy.push(sc);
+      else primary.push(sc);
+    });
+    primary.sort((a, b) => {
+      const ia = PRIMARY_SCENARIO_ORDER.indexOf(a.id);
+      const ib = PRIMARY_SCENARIO_ORDER.indexOf(b.id);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+    return { primary, legacy };
+  }
+
   function renderScenarioSelectors() {
     const sel = $("quickScenarioSelect");
     sel.innerHTML = "";
-    state.scenarios.forEach((sc) => {
-      const opt = document.createElement("option");
-      opt.value = sc.id;
-      opt.textContent = `${sc.title} — ${sc.subtitle}`;
-      sel.appendChild(opt);
-    });
+    const { primary, legacy } = splitScenariosByTier();
+    const appendGroup = (label, list) => {
+      if (!list.length) return;
+      const og = document.createElement("optgroup");
+      og.label = label;
+      list.forEach((sc) => {
+        const opt = document.createElement("option");
+        opt.value = sc.id;
+        opt.textContent = `${sc.title}${sc.recommended ? " ★" : ""} — ${sc.subtitle}`;
+        og.appendChild(opt);
+      });
+      sel.appendChild(og);
+    };
+    appendGroup(`主力推荐 (${primary.length})`, primary);
+    appendGroup(`更多 / 旧版兼容 (${legacy.length})`, legacy);
     sel.value = state.selectedScenarioId;
     renderScenarioCards();
   }
 
+  function createScenarioCard(sc) {
+    const card = document.createElement("div");
+    card.className = "scenario-card" + (sc.id === state.selectedScenarioId ? " active" : "");
+    card.onclick = () => selectScenario(sc.id, true);
+
+    const title = document.createElement("div");
+    title.className = "scenario-title";
+    title.textContent = sc.title + (sc.recommended ? " ★" : "");
+
+    const sub = document.createElement("div");
+    sub.className = "scenario-sub";
+    sub.textContent = sc.subtitle;
+
+    const badges = document.createElement("div");
+    badges.className = "badge-row";
+    (sc.badges || []).forEach((b) => {
+      const sp = document.createElement("span");
+      sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
+      sp.textContent = b;
+      badges.appendChild(sp);
+    });
+
+    const eta = document.createElement("div");
+    eta.className = "scenario-eta";
+    const etaText = String(sc.t4_eta_text || "").trim();
+    eta.textContent = /GiB/i.test(etaText) ? etaText : `${etaText} · 预计 ${sc.estimated_vram_gib} GiB`;
+
+    card.append(title, sub, badges, eta);
+    return card;
+  }
+
   function renderScenarioCards() {
     const grid = $("scenarioGrid");
+    const moreGrid = $("moreScenarioGrid");
+    const moreDrawer = $("moreScenariosDrawer");
+    const moreSummary = $("moreScenariosSummary");
     grid.innerHTML = "";
-    state.scenarios.forEach((sc) => {
-      const card = document.createElement("div");
-      card.className = "scenario-card" + (sc.id === state.selectedScenarioId ? " active" : "");
-      card.onclick = () => selectScenario(sc.id, true);
-
-      const title = document.createElement("div");
-      title.className = "scenario-title";
-      title.textContent = sc.title + (sc.recommended ? " ★" : "");
-
-      const sub = document.createElement("div");
-      sub.className = "scenario-sub";
-      sub.textContent = sc.subtitle;
-
-      const badges = document.createElement("div");
-      badges.className = "badge-row";
-      (sc.badges || []).forEach((b) => {
-        const sp = document.createElement("span");
-        sp.className = "badge" + (b.includes("无审查") ? " uncensored" : "");
-        sp.textContent = b;
-        badges.appendChild(sp);
-      });
-
-      const eta = document.createElement("div");
-      eta.className = "scenario-eta";
-      eta.textContent = `${sc.t4_eta_text} · 预计 ${sc.estimated_vram_gib} GiB`;
-
-      card.append(title, sub, badges, eta);
-      grid.appendChild(card);
-    });
+    moreGrid.innerHTML = "";
+    const { primary, legacy } = splitScenariosByTier();
+    primary.forEach((sc) => grid.appendChild(createScenarioCard(sc)));
+    legacy.forEach((sc) => moreGrid.appendChild(createScenarioCard(sc)));
+    moreSummary.textContent = `更多 / 旧版兼容模型 (${legacy.length})`;
+    moreDrawer.style.display = legacy.length ? "" : "none";
+    if (legacy.some((sc) => sc.id === state.selectedScenarioId)) {
+      moreDrawer.open = true;
+    }
   }
 
   function syncHighMemOption() {
@@ -1457,7 +1504,7 @@
     renderMagicTags();
     renderTelemetry(boot.status || {});
     renderGallery();
-    if (state.gallery.length) showStageItem(state.gallery[0]);
+    // Privacy-first: keep preview stage empty on startup; do not auto-show the last generated image.
     refreshAccounts(false);
 
     // 导航与快捷交互绑定

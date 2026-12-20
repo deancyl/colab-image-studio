@@ -1,5 +1,16 @@
 # Iteration Log — Colab Image Studio
 
+## v1.1.9 (2026-12-20)
+
+- **模型场景卡片精简重构（6 主力 + 5 折叠旧版兼容）**：
+  - `src/core/model_catalog.py` 新增 `"tier": "primary" | "legacy"`，仅 `qwen-image-21-turbo-uncensored` 保留唯一 `recommended: True`；精简标题/副标题/标签文案；保留全部 11 个预设 ID 及 `ids[0] == "moss-image-sft-turbo"`。
+  - `src/static/index.html`、`src/static/app.js`、`src/static/styles.css` 新增 `#moreScenariosDrawer` 折叠区（选中旧版自动展开）、`<optgroup>` 下拉分组、`PRIMARY_SCENARIO_ORDER` 置顶 `Qwen-Image-2.1 Turbo`、`3×2` 响应式网格，并在 `t4_eta_text` 已含实测 `GiB` 时省略重复的 `· 预计 X GiB`。
+- **修复弹窗被基础 `.modal` 压扁为 420px**：
+  - `src/static/styles.css` 提升 `.modal.gallery-detail-dialog`（`min(1080px, 94vw)` 左图右栏）与 `.before-after-dialog`（`min(820px, 92vw)`）优先级。
+- **启动画布隐私优先**：
+  - `src/static/app.js` 移除启动时自动调用 `showStageItem(state.gallery[0])`，主画布默认保持空白。
+- **版本与验证**：版本升至 **`1.1.9`**；`node --check` + 全量单测 **`51/51 PASS`**。
+
 ## v1.1.8 (2026-12-20)
 
 - **接入 `Qwen-Image-2.1` 双预设并完成真机 T4 评测（零重编兼容现有预编译 `sd-server`）**：

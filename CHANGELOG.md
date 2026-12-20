@@ -4,6 +4,33 @@
 
 ---
 
+## v1.1.9 (2026-12-20)
+
+### 1. 模型场景卡片精简重构（11 张 → 6 主力 + 5 折叠旧版兼容）
+- **大白话**：
+  - 以前「云端算力与模型」页一口气铺开 11 张大卡片，最后一行还孤零零多出 1 张，而且 4 张卡都挂着推荐星标 `★`、显存数字还经常前后打架（比如同时写着 `常驻显存 8.0 GiB · 预计 9.5 GiB`）。
+  - 现在收拢成清爽整齐的 **3×2 主力网格（6 张）**，仅把综合表现最好的 **`Qwen-Image-2.1 Turbo`** 标为唯一 `★` 首选；其余 5 个旧版/重叠模型收进默认折叠的 **「更多 / 旧版兼容模型 (5)」** 抽屉里（保留全部预设 ID，旧配置照常可用；如果你当前正选中某张旧版卡，抽屉会自动展开）。
+  - 卡片标题、副标题和标签同步瘦身，高度减少约 30%，顶部下拉菜单也按「主力推荐 / 更多 / 旧版兼容」分组展示。
+- **技术细节**：
+  - `src/core/model_catalog.py`：为 11 个预设新增 `"tier": "primary" | "legacy"` 字段；仅 `qwen-image-21-turbo-uncensored` 保留 `recommended: True`；保持 `moss-image-sft-turbo` 在索引 0（兼容 `test_v116_moss_sft_turbo_and_auto_offload_policy`）。
+  - `src/static/index.html`、`src/static/app.js`、`src/static/styles.css`：新增 `#moreScenariosDrawer` / `#moreScenarioGrid` 与 `splitScenariosByTier()`、`PRIMARY_SCENARIO_ORDER`、`createScenarioCard()`；下拉 `#quickScenarioSelect` 使用 `<optgroup>` 分组；`.scenario-grid` 改为 `repeat(3, minmax(0, 1fr))`（`<=1100px` 2 列，`<=700px` 1 列）；当 `t4_eta_text` 已含实测 `GiB` 时不再拼接 `· 预计 ${estimated_vram_gib} GiB`，消除双显存冲突。
+
+### 2. 修复画廊详情弹窗与前后对比弹窗被压扁的问题
+- **大白话**：
+  - 之前点击画廊图片弹出的「详情检查弹窗」和「前后对比滑块弹窗」被基础样式强行限制在 420px 窄框里，变成挤成一团的竖条，左图右信息完全展开不了。
+  - 现在弹窗按屏幕自适应舒展：**左图大图预览 + 右侧 360px 信息与标签操作栏**（宽屏最大 `1080px / 94vw`，手机窄屏自动上下堆叠）。
+- **技术细节**：
+  - `src/static/styles.css`：提高选择器优先级为 `.modal.gallery-detail-dialog`（`width: min(1080px, 94vw); max-width: 94vw;`）与 `.before-after-dialog`（`width: min(820px, 92vw); max-width: 92vw;`），覆盖基础 `.modal { max-width: 420px; }` 规则；补齐 `grid-template-columns: minmax(0, 1fr) 360px` 与 `min-width: 0` 输入框自适应。
+
+### 3. 启动画布隐私优先（不再默认回显上次成图）
+- **大白话**：
+  - 每次重新打开工作台时，主画布默认保持干净空白，不再直接把上一次生成的图片摆在正中央（需要回看或继续改图时，直接去「历史画廊」点击即可）。
+- **技术细节**：
+  - `src/static/app.js`：移除初始化流程中自动调用 `showStageItem(state.gallery[0])` 的逻辑；静态资源查询串与 `src/main.py` 版本统一升至 **`1.1.9`**。
+  - **验证**：`node --check src/static/app.js` 与全量单测 **`51/51 PASS`**。
+
+---
+
 ## v1.1.8 (2026-12-20)
 
 ### 1. 正式接入 `Qwen-Image-2.1` 双预设（改图与文字质量历史性突破！）
