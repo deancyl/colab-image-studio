@@ -14,7 +14,7 @@ except (ImportError, ValueError):
     from core.remote_drive_helper import get_drive_rest_client_code  # type: ignore
 
 ALLOWED_SAMPLERS = frozenset({
-    "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "lcm", "ddim_trailing", "tcd"
+    "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "dpm++2m_sde", "dpm++2m_sde_bt", "res_2s", "res_multistep", "er_sde", "ipndm", "lcm", "ddim_trailing", "tcd"
 })
 
 
@@ -48,6 +48,9 @@ def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> L
     sched = str(plan.get("scheduler") or "").strip().lower()
     if sched:
         args.extend(["--scheduler", sched])
+    sigmas = str(plan.get("sigmas") or "").strip()
+    if sigmas:
+        args.extend(["--sigmas", sigmas])
     flow_shift = plan.get("flow_shift")
     if flow_shift is not None and float(flow_shift) > 0:
         fs_val = float(flow_shift)
@@ -81,6 +84,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "offload_to_cpu": bool(plan.get("offload_to_cpu", False)),
             "lora_dir": True,
             "scheduler": plan.get("scheduler") or "",
+            "sigmas": plan.get("sigmas") or "",
             "flow_shift": plan.get("flow_shift"),
             "cache_mode": plan.get("cache_mode") or "",
             "cache_option": plan.get("cache_option") or "",
@@ -599,6 +603,12 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 "guidance": {"txt_cfg": float(req.cfg_scale)},
             },
         }
+        req_sched = str(getattr(req, "scheduler", "") or "").strip().lower()
+        if req_sched:
+            extra_args["sample_params"]["scheduler"] = req_sched
+        req_clip_skip = getattr(req, "clip_skip", None)
+        if req_clip_skip is not None and int(req_clip_skip) >= 1:
+            extra_args["clip_skip"] = int(req_clip_skip)
         if use_edits:
             extra_args["strength"] = float(req.strength)
         prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"
@@ -670,6 +680,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     hb_stop.set()
                 actual_steps = None
                 ec_skipped = None
+                cache_mode_used = {str(plan.get("cache_mode") or "").lower()!r}
                 if log_file.is_file():
                     with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                         lf.seek(log_start)
@@ -680,6 +691,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
                     if me:
                         ec_skipped = int(me.group(1))
+                    else:
+                        mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
+                        if mspec:
+                            ec_skipped = int(mspec.group(1))
                 items = data.get("data") or []
                 if not items or not items[0].get("b64_json"):
                     raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
@@ -702,6 +717,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     "seed": items[0].get("seed", spec.get("seed", -1)),
                     "actual_steps": actual_steps,
                     "easycache_skipped": ec_skipped,
+                    "cache_mode": cache_mode_used,
                 }}, ensure_ascii=False))
             """)
 
@@ -740,6 +756,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 hb_stop.set()
             actual_steps = None
             ec_skipped = None
+            cache_mode_used = {str(plan.get("cache_mode") or "").lower()!r}
             if log_file.is_file():
                 with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
                     lf.seek(log_start)
@@ -750,6 +767,10 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
                 if me:
                     ec_skipped = int(me.group(1))
+                else:
+                    mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
+                    if mspec:
+                        ec_skipped = int(mspec.group(1))
             items = data.get("data") or []
             if not items or not items[0].get("b64_json"):
                 raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
@@ -772,6 +793,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                 "seed": items[0].get("seed", payload.get("seed", -1)),
                 "actual_steps": actual_steps,
                 "easycache_skipped": ec_skipped,
+                "cache_mode": cache_mode_used,
             }}, ensure_ascii=False))
         """)
 

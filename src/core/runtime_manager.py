@@ -502,6 +502,7 @@ class RuntimeManager:
             "offload_policy": offload_policy,
             "offload_to_cpu": resolved_offload,
             "scheduler": str(payload.get("scheduler") or scenario.get("default_scheduler") or "").strip(),
+            "sigmas": str(payload.get("sigmas") or scenario.get("default_sigmas") or "").strip(),
             "flow_shift": payload.get("flow_shift", scenario.get("default_flow_shift")),
             "enable_dit_cache": enable_dit_cache,
             "cache_mode": cache_mode,

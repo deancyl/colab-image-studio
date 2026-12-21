@@ -44,6 +44,27 @@ _LIMB_ANCHOR_RE = re.compile(
     r"(?i)(?:strictly[ \t]+two[ \t]+legs|two[ \t]+legs[ \t]+(?:total|only|visible)|only[ \t]+two[ \t]+legs|"
     r"严格保持两条腿|两条腿清晰分离|仅两条腿|恰好两条腿)"
 )
+_NSFW_INTENT_RE = re.compile(
+    r"(?i)(?:\b(?:nude|naked|topless|nsfw|explicit|exposed[ \t]+breasts|exposed[ \t]+pussy|nipples|uncensored)\b|"
+    r"赤裸|全裸|半裸|裸露|露胸|露点|无遮挡|明确成人.*裸)"
+)
+_ARMOR_PRIMING_RE = re.compile(
+    r"(?i)(?:(?:torn|ripped|shredded|battle[- ]damaged)[ \t]+(?:bodysuit|armor|suit|catsuit|uniform)|"
+    r"原本穿着的[^。.;；\n]{0,16}(?:战衣|紧身衣|装甲|制服)[^。.;；\n]{0,12}(?:撕裂|破损|剥落|划破))"
+)
+_CONTRADICTORY_THUMB_RE = re.compile(
+    r"(?i)(?:拇指位于(?:正确)?内侧|大拇指朝内|thumbs?[ \t]+on[ \t]+the[ \t]+inside)"
+)
+_PALMS_FORWARD_RE = re.compile(
+    r"(?i)(?:掌心朝前|掌心面向镜头|双手张开|双臂向两侧|palms?[ \t]+(?:facing[ \t]+)?forward|arms?[ \t]+(?:wide[ \t]+)?outspread)"
+)
+_HANDS_SEPARATED_ANCHOR_RE = re.compile(
+    r"(?i)(?:arms?[ \t]+(?:wide[ \t]+)?apart|hands?[ \t]+separated|双手分离|双臂分开|双手分开)"
+)
+_SDXL_PORTRAIT_POSE_RE = re.compile(
+    r"(?i)(?:\b(?:kneeling|sitting|boudoir|bed|thighs|legs[ \t]+spread|spread[ \t]+legs|full[ \t]+body)\b|"
+    r"跪姿|坐在|私房|大腿|双腿分开)"
+)
 
 
 def strip_leading_prompt_label(prompt: str) -> Tuple[str, bool]:
@@ -160,6 +181,9 @@ def analyze_prompt_risks(
     mode: str = "txt2img",
     cache_mode: Optional[str] = None,
     has_init_image: bool = False,
+    sampler: str = "",
+    scheduler: str = "",
+    clip_skip: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run all active prompt safety checks without mutating user input."""
     sc = scenario or {}
@@ -271,13 +295,70 @@ def analyze_prompt_risks(
             "payload": {"anchor_text": anchor_text},
         })
 
+    eff_sampler = str(sampler or sc.get("default_sampler") or "").strip().lower()
+    eff_sched = str(scheduler or sc.get("default_scheduler") or "").strip().lower()
+    eff_clip_skip = int(clip_skip) if clip_skip is not None else int(sc.get("clip_skip") or 1)
+    if (
+        str(sc.get("id") or "") == "illustrious-xl-uncensored"
+        and eff_sampler == "dpm++2m"
+        and eff_sched == "karras"
+        and eff_clip_skip == 1
+    ):
+        issues.append({
+            "code": "nan_white_image_combo",
+            "severity": "high",
+            "title": "高危参数组合会导致纯白 NaN 崩坏图",
+            "message": "实测 Illustrious XL 在 sd-cpp 下使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出 35KB 纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
+            "action": "fix_illustrious_nan_combo",
+            "payload": {"sampler": "euler_a", "scheduler": "beta", "clip_skip": 2},
+        })
+
+    if _NSFW_INTENT_RE.search(pos_body) and _ARMOR_PRIMING_RE.search(pos_body):
+        issues.append({
+            "code": "nsfw_armor_priming",
+            "severity": "warn",
+            "title": "裸露意图混入「破损战衣」易锁死或出破洞畸变",
+            "message": "实测 Qwen2.1/MOSS 会把句首「原本穿着的战衣已撕裂」补全遮挡关键部位，Illustrious 易出现瑞士奶酪式椭圆形破洞；建议改为「裸肤前置」（仅保留手腕/脚踝护环）。",
+            "action": "hint_bare_first",
+            "payload": {},
+        })
+
+    if _CONTRADICTORY_THUMB_RE.search(pos_body) and _PALMS_FORWARD_RE.search(pos_body):
+        issues.append({
+            "code": "contradictory_thumb_anchor",
+            "severity": "info",
+            "title": "手部拇指朝向描写存在解剖学矛盾",
+            "message": "双臂张开且掌心朝前时，拇指在解剖学上位于外侧桡侧；建议替换为「五指清晰分离、解剖结构正确」。",
+            "action": "fix_thumb_anchor",
+            "payload": {},
+        })
+
+    if (
+        mode == "txt2img"
+        and str(sc.get("family") or "").lower() == "sdxl"
+        and _SDXL_PORTRAIT_POSE_RE.search(pos_body)
+        and not _HANDS_SEPARATED_ANCHOR_RE.search(pos_body)
+    ):
+        issues.append({
+            "code": "crossed_hands_risk",
+            "severity": "info",
+            "title": "SDXL 坐/跪姿建议追加「双手分离」防十指粘连",
+            "message": "实测 SDXL 在坐姿/跪姿私房场景易把双手交叉叠在裆前导致十指缠绕，建议追加「arms wide apart, hands separated」。",
+            "action": "append_hands_separated",
+            "payload": {"anchor_text": "arms wide apart, hands separated, five distinct fingers"},
+        })
+
     code_rank = {
+        "nan_white_image_combo": -1,
         "inline_negative_block": 0,
         "negative_prompt_risk": 1,
         "sdxl_cjk_prompt": 20,
-        "inline_negated_anatomy": 21,
+        "nsfw_armor_priming": 21,
+        "inline_negated_anatomy": 22,
         "aspect_ratio_mismatch": 30,
         "easycache_complex_pose": 31,
+        "crossed_hands_risk": 32,
+        "contradictory_thumb_anchor": 33,
         "leading_prompt_label": 40,
     }
     sev_rank = {"high": 0, "warn": 1, "info": 2}

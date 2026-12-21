@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.3" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -177,6 +177,35 @@
                   <button class="btn xs ghost" id="btnClearMask" type="button">清空涂抹</button>
                 </div>
               </div>
+              <div id="pretintBar" class="mask-toolbar mt-8">
+                <span>🎨 智能色域蒙版 &amp; 预着色（实测换色 3→9/10）</span>
+                <div class="inline-actions">
+                  <select id="pretintSrcColor" title="原色">
+                    <option value="green">原色: 绿</option>
+                    <option value="blue">原色: 蓝</option>
+                    <option value="red">原色: 红</option>
+                    <option value="purple">原色: 紫</option>
+                    <option value="yellow">原色: 黄</option>
+                    <option value="pink">原色: 粉</option>
+                  </select>
+                  <select id="pretintDstColor" title="目标色">
+                    <option value="burgundy">→ 酒红</option>
+                    <option value="red">→ 正红</option>
+                    <option value="emerald">→ 翠绿</option>
+                    <option value="blue">→ 宝石蓝</option>
+                    <option value="purple">→ 紫色</option>
+                    <option value="pink">→ 粉色</option>
+                    <option value="gold">→ 金色</option>
+                    <option value="black">→ 黑色</option>
+                  </select>
+                  <select id="pretintRoi" title="区域范围">
+                    <option value="waist_to_hem">裙/下装</option>
+                    <option value="upper">上装</option>
+                    <option value="full">全图</option>
+                  </select>
+                  <button class="btn xs primary" id="btnAutoPretint" type="button">一键精确蒙版+预着色</button>
+                </div>
+              </div>
               <div class="canvas-stage">
                 <canvas id="baseCanvas"></canvas>
                 <canvas id="maskCanvas"></canvas>
@@ -258,19 +287,32 @@
                   <label>采样方法 (Sampler)</label>
                   <select id="samplerSelect">
                     <option value="euler">Euler（推荐）</option>
-                    <option value="euler_a">Euler a（动漫推荐）</option>
+                    <option value="euler_a">Euler a（SDXL 写实/动漫推荐）</option>
+                    <option value="res_2s">RES 2S（Qwen2.1 锐利质感）</option>
+                    <option value="dpm++2m_sde_bt">DPM++ 2M SDE BT（SDXL 动漫）</option>
                     <option value="dpm++2m">DPM++ 2M</option>
                     <option value="dpm++2s_a">DPM++ 2S a</option>
                     <option value="lcm">LCM</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label>随机种子 (Seed)</label>
-                  <div class="seed-group">
-                    <input type="number" id="seedInput" value="-1" />
-                    <button class="btn xs ghost" id="btnRandomSeed" title="设为随机 (-1)" type="button">🎲</button>
-                    <button class="btn xs ghost" id="btnReuseLastSeed" title="复用上一张种子" type="button">♻️</button>
-                  </div>
+                  <label>调度器 (Scheduler)</label>
+                  <select id="schedulerSelect">
+                    <option value="">跟随模型预设（推荐）</option>
+                    <option value="sgm_uniform">SGM Uniform（MOSS 推荐）</option>
+                    <option value="beta">Beta（Illustrious 推荐）</option>
+                    <option value="simple">Simple（Qwen2.1 推荐）</option>
+                    <option value="discrete">Discrete</option>
+                    <option value="karras">Karras（慎用于 Illustrious）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label>随机种子 (Seed)</label>
+                <div class="seed-group">
+                  <input type="number" id="seedInput" value="-1" />
+                  <button class="btn xs ghost" id="btnRandomSeed" title="设为随机 (-1)" type="button">🎲</button>
+                  <button class="btn xs ghost" id="btnReuseLastSeed" title="复用上一张种子" type="button">♻️</button>
                 </div>
               </div>
 
@@ -471,7 +513,7 @@
             <option value="cpu_offload">强制 CPU 卸载（最省显存，超大图防爆用）</option>
           </select>
         </div>
-        <label class="check-inline mt-8"><input type="checkbox" id="enableDitCacheCheck" checked /> 启用 DiT 特征缓存加速（EasyCache · 原版 MOSS SFT 预计提速 ~1.5×–1.8×；开启时请留空负向词防噪点崩坏）</label>
+        <label class="check-inline mt-8"><input type="checkbox" id="enableDitCacheCheck" checked /> 启用 DiT 推理加速缓存（MOSS SFT 默认 Spectrum，实测提速 31%–44% 且零降质；旧版 EasyCache 档仍建议留空负向词）</label>
         <label class="check-inline mt-8"><input type="checkbox" id="forceRebuildCheck" /> 强制忽略旧缓存并用最新源码重编</label>
         <input type="text" id="prebuiltUrlInput" placeholder="https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz" />
       </details>
@@ -777,8 +819,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.1"></script>
-  <script src="/static/poster_overlay.js?v=1.2.1"></script>
-  <script src="/static/app.js?v=1.2.1"></script>
+  <script src="/static/canvas_mask.js?v=1.2.3"></script>
+  <script src="/static/poster_overlay.js?v=1.2.3"></script>
+  <script src="/static/app.js?v=1.2.3"></script>
 </body>
 </html>

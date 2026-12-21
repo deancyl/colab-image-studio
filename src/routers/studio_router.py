@@ -31,6 +31,7 @@ try:
         list_scenarios,
     )
     from ..core.prompt_guard import analyze_prompt_risks
+    from ..core.image_edit_utils import generate_color_mask_and_pretint, recommend_edit_settings
     from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
@@ -47,6 +48,7 @@ except (ImportError, ValueError):
         list_scenarios,
     )
     from core.prompt_guard import analyze_prompt_risks  # type: ignore
+    from core.image_edit_utils import generate_color_mask_and_pretint, recommend_edit_settings  # type: ignore
     from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection  # type: ignore
     from core.storage_utils import atomic_write_json  # type: ignore
 
@@ -65,6 +67,8 @@ class GenerateBody(BaseModel):
     steps: int = Field(default=12, ge=1, le=80)
     cfg_scale: float = Field(default=1.0, ge=0.5, le=20.0)
     sampler: str = Field(default="euler")
+    scheduler: str = Field(default="")
+    clip_skip: Optional[int] = Field(default=None, ge=1, le=12)
     seed: int = Field(default=-1)
     batch_count: int = Field(default=1, ge=1, le=16)
     strength: float = Field(default=0.75, ge=0.05, le=1.0)
@@ -486,8 +490,29 @@ def build_studio_router(
             mode=str(body.get("mode") or "txt2img"),
             cache_mode=eff_cache,
             has_init_image=bool(body.get("has_init_image")),
+            sampler=str(body.get("sampler") or sc.get("default_sampler") or ""),
+            scheduler=str(body.get("scheduler") or sc.get("default_scheduler") or ""),
+            clip_skip=(int(body["clip_skip"]) if body.get("clip_skip") is not None else sc.get("clip_skip")),
         )
         return {"ok": True, **result}
+
+    @router.post("/api/edit/pretint")
+    def api_edit_pretint(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        st_cur = runtime_mgr.get_public_status()
+        sid = str(body.get("scenario_id") or (st_cur.get("scenario_id") if st_cur.get("ready") else "") or cfg.get("active_scenario") or get_default_scenario_id())
+        try:
+            res = generate_color_mask_and_pretint(
+                str(body.get("image_b64") or ""),
+                source_color=str(body.get("source_color") or "green"),
+                target_color=str(body.get("target_color") or "burgundy"),
+                roi=str(body.get("roi") or "waist_to_hem"),
+                min_sat=(float(body["min_sat"]) if body.get("min_sat") is not None else None),
+            )
+            rec = recommend_edit_settings(sid)
+            return {"ok": True, **res, "recommended": rec}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/generate")
     def api_generate(body: GenerateBody) -> Dict[str, Any]:
@@ -518,6 +543,9 @@ def build_studio_router(
                 mode=body.mode,
                 cache_mode=eff_cache_mode,
                 has_init_image=bool((body.init_image_b64 or "").strip()),
+                sampler=str(body.sampler or active_sc.get("default_sampler") or ""),
+                scheduler=str(body.scheduler or active_sc.get("default_scheduler") or ""),
+                clip_skip=(int(body.clip_skip) if body.clip_skip is not None else active_sc.get("clip_skip")),
             )
             for issue in risk_report["issues"]:
                 if issue["severity"] in {"high", "warn"}:
@@ -532,6 +560,8 @@ def build_studio_router(
             steps=body.steps,
             cfg_scale=body.cfg_scale,
             sampler=body.sampler,
+            scheduler=body.scheduler,
+            clip_skip=body.clip_skip,
             seed=body.seed,
             batch_count=body.batch_count,
             strength=body.strength,

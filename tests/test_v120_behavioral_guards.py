@@ -444,7 +444,10 @@ class TestV120BehavioralGuards(unittest.TestCase):
 
         # 2) Long 163-char English SDXL negative on MOSS must warn WITHOUT falsely calling it Chinese
         res_en_long = optimize_prompt("少女", scenario=moss_sft, mode="txt2img", current_negative=long_sdxl_en)
-        self.assertTrue(any("较长负向词" in w and "中文负向词" not in w and "EasyCache" in w for w in res_en_long["warnings"]))
+        self.assertTrue(any("较长负向词" in w and "中文负向词" not in w and "EasyCache" not in w for w in res_en_long["warnings"]))
+        moss_sft_ec = dict(moss_sft, cache_mode="easycache")
+        res_en_long_ec = optimize_prompt("少女", scenario=moss_sft_ec, mode="txt2img", current_negative=long_sdxl_en)
+        self.assertTrue(any("较长负向词" in w and "中文负向词" not in w and "EasyCache" in w for w in res_en_long_ec["warnings"]))
 
         # 3) moss-image-edit (cache_mode="") must NOT falsely mention EasyCache
         res_no_ec = optimize_prompt("少女", scenario=moss_edit, mode="txt2img", current_negative=long_zh_neg)

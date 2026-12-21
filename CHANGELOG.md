@@ -4,6 +4,43 @@
 
 ---
 
+## v1.2.3 (2026-12-21)
+
+> 本版汇总了 **5 大主力模型 × 5 轮防崩图实证优化（`v1.2.2`）** 与 **全模型通用改图闭环（`v1.2.3`）**：全部 4 台免费 Colab T4 并行验证（0 Pro CCU），将 5 大主力模型防崩图均分推升至 **`8.00–9.00/10`**，并落地零依赖纯 Pillow **「智能色域蒙版 & 预着色」** 改图工作流，让非原生改图模型也能把局部换色从 `2–3/10` 拉升至 **`7.0–9.0/10`**。
+
+### 1. 「智能色域蒙版 & 预着色」全模型通用改图（`v1.2.3`）
+- **大白话**：
+  - 以前在 `CyberRealistic XL`、`Illustrious XL`、`MOSS` 上用画笔涂个框换衣服颜色，很容易框到腿/椅子导致多长一只手、或者底色太强根本变不了色。
+  - 现在「局部重绘」页新增了 **「🎨 智能色域蒙版 & 预着色」** 工具栏：选好 `原色 → 目标色 → 区域` 点一下，0.2 秒就能自动抠出精确羽化蒙版、保留原图阴影和线稿预着色，并自动填入实测最稳的重绘幅度（`0.46` / `0.55`），**身份与手脚 10/10 保留，白衬衫不串色**。
+- **技术细节**：
+  - 新增纯 Pillow 零外部依赖模块 `src/core/image_edit_utils.py`：`generate_color_mask_and_pretint()`（支持 `green/blue/red/purple/yellow/pink` → `burgundy/red/emerald/blue/purple/pink/gold/black`，含 `MaxFilter` 膨胀 + `GaussianBlur` 羽化与暗部线稿保护）、`recommend_edit_settings()`。
+  - `src/routers/studio_router.py` 新增 `POST /api/edit/pretint`；`src/static/index.html` 与 `app.js` 接入 `#pretintBar` 与 `state.pretintMaskB64` 透传；`prompt_optimizer.py` `edit` 模式补充「换背景同步匹配边缘轮廓光」规则；`model_catalog.py` 为 `moss-image-edit` 标注 CPU 卸载下 >5 分钟耗时警告。
+  - **5 大主力模型实机改图盲测 QA（均分/代表成绩）**：
+    - `qwen-image-21-turbo-uncensored`（免蒙版中文指令 `edit`）：**`9.2/10`**（换裙，身份 `10/10`，~59s）
+    - `moss-image-sft-turbo`（HSV 预着色 `inpaint s=0.48`）：**`9.0/10`**（身份 `10/10`，实跑 5 步）
+    - `cyberrealistic-xl-nsfw`（HSV 预着色 `inpaint s=0.46`）：**`9.0/10`**（身份 `10/10`、解剖 `10/10`，~19.7s）
+    - `illustrious-xl-uncensored`（HSV 预着色 `inpaint s=0.55`）：**`7.0/10`**（身份 `10/10`、解剖 `10/10`，~34.5s）
+    - `moss-image-sft (Spectrum)`（HSV 预着色 `inpaint s=0.48`）：**`7.0/10`**（身份 `10/10`、解剖 `9.5/10`，实跑 10 步）
+
+### 2. 五大主力模型防崩图默认参数与 `Spectrum` 加速升级（`v1.2.2`）
+- **大白话**：
+  - 经过 25 轮固定种子闭环测试，把每个模型最不容易画崩、手脚最稳的组合直接设为默认：
+    - `MOSS-Image Turbo`（`7.00 → 9.00/10`）：10 步、`sgm_uniform`、`flow_shift 3.5`、`768×1280`（中文显式 NSFW 双手满分 `10/10`、双脚 5 趾全准）。
+    - `Illustrious XL`（`5.50 → 8.67/10`）：28 步、`euler_a + beta`、`CFG 4.5`、`clip_skip=2`、`832×1216`，**并自动拦截会导致纯白 NaN 坏图的 `DPM++ 2M + Karras + clip_skip=1` 组合**。
+    - `CyberRealistic XL`（`7.50 → 8.67/10`）：32 步、`euler_a`、`CFG 4.5`、`832×1216`（单程保留真实毛孔）。
+    - `Qwen-Image-2.1 Turbo`（`7.10 → 8.50/10`）：接入官方 `--sigmas qwen-image-2.1-turbo`（备选 `res_2s + fs=3.1`）。
+    - `MOSS-Image SFT`（`6.60 → 8.00/10`）：缓存从 `EasyCache 0.2` 升级为 **`Spectrum (warmup=4,stop=0.9)`**，**零质量损失实测提速 31%–44%**（83–103s/张）。
+- **技术细节**：
+  - `src/core/model_catalog.py`、`src/core/engine_base.py`、`src/core/engine_sdcpp.py`、`src/core/runtime_manager.py`、`src/routers/studio_router.py`：支持 `--sigmas` 启动参数、请求级透传 `scheduler`/`clip_skip`、扩充 `ALLOWED_SAMPLERS`（含 `res_2s` / `dpm++2m_sde_bt`）、兼容解析 `Spectrum` 日志并回传 `cache_mode`。
+  - `src/core/prompt_guard.py` 与 `src/static/app.js` 新增 4 条实证零误报规则：`nan_white_image_combo` (`high`)、`nsfw_armor_priming` (`warn`)、`crossed_hands_risk` (`info`)、`contradictory_thumb_anchor` (`info`)；`spectrum` 模式下不再误报 `easycache_complex_pose`。
+  - `src/core/prompt_optimizer.py` 同步升级离线与 LLM 规则：显式裸露场景采用「裸肤前置」、默认强化「双臂分开/双手分离不交叉」、写实模型加入乳头/乳晕对称保护与定向负面词。
+  - `src/static/index.html`、`app.js`：新增 `#schedulerSelect`、`res_2s`/`dpm++2m_sde_bt`、`Spectrum复用` 遥测标签与 `?v=1.2.3`；`src/main.py` `APP_VERSION = "1.2.3"`。
+
+### 3. 自动化与真实桌面 UI 验证
+- **技术细节**：新增 `tests/test_v122_remediation.py` 与 `tests/test_image_edit_closure.py`；全量单测 **`78/78 PASS`**、`python -W error -m py_compile` **0 警告**、`node --check src/static/app.js` **PASS**；本地桌面端 `127.0.0.1:18792` 真实浏览器烟测确认 `build_stale: false`、全交互链路正常、**0 控制台报错**。
+
+---
+
 ## v1.2.1 (2026-12-21)
 
 > 本版聚焦 **「提示词输入后主动防护」**：针对实测中把带 `NEGATIVE PROMPT:` 的长英文模板粘进正向框并搭配 `3:4` 画幅 + `EasyCache` 导致“3 条大腿收束成 2 只脚”的典型翻车链路，构建 **输入即检 → 实时提示条 → 一键修复（可撤销） → 仅高危项生成前弹窗拦截 → 后端日志/`warnings` 安全网** 五层防护，绝不静默篡改用户输入。

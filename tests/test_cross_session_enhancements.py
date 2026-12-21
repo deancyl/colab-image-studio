@@ -977,7 +977,7 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             self.assertEqual(plan_pm["flow_shift"], 5.0)
             self.assertEqual(plan_pm["cache_mode"], "")
 
-            # MOSS SFT propagates discrete + flow_shift=5.0 + easycache when enabled, disables cache when False
+            # MOSS SFT propagates sgm_uniform + flow_shift=4.0 + spectrum when enabled, disables cache when False
             plan_sft_on = mgr.build_deploy_plan({
                 "mode": "free",
                 "gpu": "T4",
@@ -985,10 +985,10 @@ class TestCrossSessionEnhancements(unittest.TestCase):
                 "accounts": ["acct_a"],
                 "enable_dit_cache": True,
             })
-            self.assertEqual(plan_sft_on["scheduler"], "discrete")
-            self.assertEqual(plan_sft_on["flow_shift"], 5.0)
-            self.assertEqual(plan_sft_on["cache_mode"], "easycache")
-            self.assertEqual(plan_sft_on["cache_option"], "threshold=0.2")
+            self.assertEqual(plan_sft_on["scheduler"], "sgm_uniform")
+            self.assertEqual(plan_sft_on["flow_shift"], 4.0)
+            self.assertEqual(plan_sft_on["cache_mode"], "spectrum")
+            self.assertEqual(plan_sft_on["cache_option"], "warmup=4,stop=0.9")
 
             plan_sft_off = mgr.build_deploy_plan({
                 "mode": "free",
@@ -1008,6 +1008,7 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             "diffusion_fa": True,
             "offload_to_cpu": True,
             "scheduler": "simple",
+            "sigmas": "qwen-image-2.1-turbo",
             "flow_shift": 5.0,
             "cache_mode": "easycache",
             "cache_option": "threshold=0.2",
@@ -1017,6 +1018,8 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         self.assertNotIn("--diffusion-fa", cli_args)
         self.assertIn("--scheduler", cli_args)
         self.assertIn("simple", cli_args)
+        self.assertIn("--sigmas", cli_args)
+        self.assertIn("qwen-image-2.1-turbo", cli_args)
         self.assertIn("--flow-shift", cli_args)
         self.assertIn("5", cli_args)
         self.assertIn("--cache-mode", cli_args)

@@ -157,6 +157,12 @@
   const ASPECT_CTX_AFTER_RE = new RegExp(`(?<![\\d:])${RATIO_TOKEN_SRC}(?![\\d:])[^\\n.;；。]{0,24}${RATIO_CTX_SRC}`, "i");
   const COMPLEX_POSE_RE = /one[ \t]+leg[\s\S]{0,120}(?:other|second)|crossed[ \t]+legs?|legs?[ \t]+crossed|thigh[ \t]+slit|high[ \t]+slit|asymmetric[ \t]+slit|高开衩|开衩|交叉腿|翘二郎腿|叠腿|双腿交叉|两腿交叠/i;
   const LIMB_ANCHOR_RE = /strictly[ \t]+two[ \t]+legs|two[ \t]+legs[ \t]+(?:total|only|visible)|only[ \t]+two[ \t]+legs|严格保持两条腿|两条腿清晰分离|仅两条腿|恰好两条腿/i;
+  const NSFW_INTENT_RE = /\b(?:nude|naked|topless|nsfw|explicit|exposed[ \t]+breasts|exposed[ \t]+pussy|nipples|uncensored)\b|赤裸|全裸|半裸|裸露|露胸|露点|无遮挡|明确成人.*裸/i;
+  const ARMOR_PRIMING_RE = /(?:torn|ripped|shredded|battle[- ]damaged)[ \t]+(?:bodysuit|armor|suit|catsuit|uniform)|原本穿着的[^。.;；\n]{0,16}(?:战衣|紧身衣|装甲|制服)[^。.;；\n]{0,12}(?:撕裂|破损|剥落|划破)/i;
+  const CONTRADICTORY_THUMB_RE = /拇指位于(?:正确)?内侧|大拇指朝内|thumbs?[ \t]+on[ \t]+the[ \t]+inside/i;
+  const PALMS_FORWARD_RE = /掌心朝前|掌心面向镜头|双手张开|双臂向两侧|palms?[ \t]+(?:facing[ \t]+)?forward|arms?[ \t]+(?:wide[ \t]+)?outspread/i;
+  const HANDS_SEPARATED_ANCHOR_RE = /arms?[ \t]+(?:wide[ \t]+)?apart|hands?[ \t]+separated|双手分离|双臂分开|双手分开/i;
+  const SDXL_PORTRAIT_POSE_RE = /\b(?:kneeling|sitting|boudoir|bed|thighs|legs[ \t]+spread|spread[ \t]+legs|full[ \t]+body)\b|跪姿|坐在|私房|大腿|双腿分开/i;
 
   function stripInlinePromptSections(rawPrompt) {
     const raw = String(rawPrompt || "");
@@ -326,14 +332,65 @@
       });
     }
 
+    const effSampler = String((ctx && ctx.sampler) || (sc && sc.default_sampler) || "").trim().toLowerCase();
+    const effSched = String((ctx && ctx.scheduler) || (sc && sc.default_scheduler) || "").trim().toLowerCase();
+    const effClipSkip = Number(ctx && ctx.clipSkip != null ? ctx.clipSkip : (sc && sc.clip_skip != null ? sc.clip_skip : 1));
+    if (sc && sc.id === "illustrious-xl-uncensored" && effSampler === "dpm++2m" && effSched === "karras" && effClipSkip === 1) {
+      issues.push({
+        code: "nan_white_image_combo",
+        severity: "high",
+        title: "高危参数组合会导致纯白 NaN 崩坏图",
+        message: "实测 Illustrious XL 在 sd-cpp 下使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出 35KB 纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
+        action: "fix_illustrious_nan_combo",
+        payload: { sampler: "euler_a", scheduler: "beta", clipSkip: 2 },
+      });
+    }
+
+    if (NSFW_INTENT_RE.test(posBody) && ARMOR_PRIMING_RE.test(posBody)) {
+      issues.push({
+        code: "nsfw_armor_priming",
+        severity: "warn",
+        title: "裸露意图混入「破损战衣」易锁死或出破洞畸变",
+        message: "实测 Qwen2.1/MOSS 会把句首「原本穿着的战衣已撕裂」补全遮挡关键部位，Illustrious 易出现瑞士奶酪式椭圆形破洞；建议改为「裸肤前置」（仅保留手腕/脚踝护环）。",
+        action: "hint_bare_first",
+        payload: {},
+      });
+    }
+
+    if (CONTRADICTORY_THUMB_RE.test(posBody) && PALMS_FORWARD_RE.test(posBody)) {
+      issues.push({
+        code: "contradictory_thumb_anchor",
+        severity: "info",
+        title: "手部拇指朝向描写存在解剖学矛盾",
+        message: "双臂张开且掌心朝前时，拇指在解剖学上位于外侧桡侧；建议替换为「五指清晰分离、解剖结构正确」。",
+        action: "fix_thumb_anchor",
+        payload: {},
+      });
+    }
+
+    if (mode === "txt2img" && sc && sc.family === "sdxl" && SDXL_PORTRAIT_POSE_RE.test(posBody) && !HANDS_SEPARATED_ANCHOR_RE.test(posBody)) {
+      issues.push({
+        code: "crossed_hands_risk",
+        severity: "info",
+        title: "SDXL 坐/跪姿建议追加「双手分离」防十指粘连",
+        message: "实测 SDXL 在坐姿/跪姿私房场景易把双手交叉叠在裆前导致十指缠绕，建议追加「arms wide apart, hands separated」。",
+        action: "append_hands_separated",
+        payload: { anchorText: "arms wide apart, hands separated, five distinct fingers" },
+      });
+    }
+
     const sevRank = { high: 0, warn: 1, info: 2 };
     const codeRank = {
+      nan_white_image_combo: -1,
       inline_negative_block: 0,
       negative_prompt_risk: 1,
       sdxl_cjk_prompt: 20,
-      inline_negated_anatomy: 21,
+      nsfw_armor_priming: 21,
+      inline_negated_anatomy: 22,
       aspect_ratio_mismatch: 30,
       easycache_complex_pose: 31,
+      crossed_hands_risk: 32,
+      contradictory_thumb_anchor: 33,
       leading_prompt_label: 40,
     };
     issues.sort((a, b) => ((sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9)) || ((codeRank[a.code] ?? 99) - (codeRank[b.code] ?? 99)));
@@ -367,6 +424,9 @@
       cfgScale: parseFloat(($("cfgSlider") && $("cfgSlider").value) || (sc && sc.default_cfg != null ? sc.default_cfg : "1.0")),
       mode: state.activeTab || "txt2img",
       hasInitImage: Boolean(state.initImageB64),
+      sampler: $("samplerSelect") ? $("samplerSelect").value : "",
+      scheduler: $("schedulerSelect") ? $("schedulerSelect").value : "",
+      clipSkip: sc && sc.clip_skip != null ? sc.clip_skip : 1,
     };
   }
 
@@ -444,6 +504,37 @@
       renderPromptGuard();
       if (!quiet) toast("已清空负向提示词（可撤销）。", "ok", 2600);
       return true;
+    }
+    if (action === "fix_illustrious_nan_combo") {
+      if ($("samplerSelect")) $("samplerSelect").value = (payload && payload.sampler) || "euler_a";
+      if ($("schedulerSelect")) $("schedulerSelect").value = (payload && payload.scheduler) || "beta";
+      renderPromptGuard();
+      if (!quiet) toast("已切回 Illustrious 实测稳定组合（Euler a + Beta）。", "ok", 2800);
+      return true;
+    }
+    if (action === "fix_thumb_anchor") {
+      const next = promptEl.value
+        .replace(/拇指位于(?:正确)?内侧|大拇指朝内/gi, "解剖结构正确、五指清晰分离")
+        .replace(/thumbs?[ \t]+on[ \t]+the[ \t]+inside/gi, "anatomically correct thumbs");
+      if (next === promptEl.value) return false;
+      captureGuardUndoSnapshot("已修正矛盾的拇指朝向描写");
+      promptEl.value = next;
+      renderPromptGuard();
+      if (!quiet) toast("已修正拇指朝向表述（可撤销）。", "ok", 2600);
+      return true;
+    }
+    if (action === "append_hands_separated" && payload && payload.anchorText) {
+      const cur = promptEl.value.trim();
+      if (!cur || HANDS_SEPARATED_ANCHOR_RE.test(cur)) return false;
+      captureGuardUndoSnapshot("已补充双手分离防粘连锚点");
+      promptEl.value = `${cur}, ${payload.anchorText}`;
+      renderPromptGuard();
+      if (!quiet) toast("已补充「双手分离」锚点（可撤销）。", "ok", 2600);
+      return true;
+    }
+    if (action === "hint_bare_first") {
+      if (!quiet) toast("提示：建议直接描述目标裸露肌肤与手腕/脚踝配饰，避免先写「原本穿着战衣已被撕裂」。", "info", 4200);
+      return false;
     }
     if (action === "replace_sdxl_negative" && negEl) {
       captureGuardUndoSnapshot("已替换为 SDXL 英文防崩词");
@@ -536,6 +627,10 @@
         optimize_to_english: "一键转英文",
         clear_negative: "一键清空",
         replace_sdxl_negative: "换英文防崩词",
+        fix_illustrious_nan_combo: "切回 Euler a + Beta",
+        fix_thumb_anchor: "修正表述",
+        append_hands_separated: "补双手分离",
+        hint_bare_first: "查看建议",
       };
       const fixBtn = document.createElement("button");
       fixBtn.type = "button";
@@ -975,6 +1070,7 @@
     if (!sc) return;
     setSize(sc.default_width, sc.default_height);
     $("samplerSelect").value = sc.default_sampler;
+    if ($("schedulerSelect")) $("schedulerSelect").value = sc.default_scheduler || "";
     applyQualityPreset(state.qualityPreset);
     const negEl = $("negPromptInput");
     if (negEl) {
@@ -1237,7 +1333,8 @@
     dl.classList.remove("hidden");
 
     const actualTxt = item.actual_steps != null ? ` (实跑${item.actual_steps})` : "";
-    const ecTxt = item.easycache_skipped ? ` | EC跳过:${item.easycache_skipped}` : "";
+    const cacheTag = String(item.cache_mode || "").toLowerCase() === "spectrum" ? "Spectrum复用" : "EC跳过";
+    const ecTxt = item.easycache_skipped ? ` | ${cacheTag}:${item.easycache_skipped}` : "";
     const mismatchWarn = (item.actual_steps != null && ["txt2img", "img2img", "inpaint", "edit"].includes(item.mode) && Number(item.actual_steps) !== Number(item.steps))
       ? ` ⚠️ 步数失配！` : "";
     const negStr = String(item.negative_prompt || "").trim();
@@ -1702,7 +1799,8 @@
     $("gdTitle").textContent = `${it.id} · ${it.scenario_id || "未知模型"}`;
     $("gdImg").src = it.url;
     const stepTxt = it.actual_steps != null ? `${it.steps}（实跑 ${it.actual_steps}）` : `${it.steps}`;
-    const ecTxt = it.easycache_skipped ? ` · EC跳过 ${it.easycache_skipped}` : "";
+    const cacheTag = String(it.cache_mode || "").toLowerCase() === "spectrum" ? "Spectrum复用" : "EC跳过";
+    const ecTxt = it.easycache_skipped ? ` · ${cacheTag} ${it.easycache_skipped}` : "";
     const samplerTxt = it.sampler ? ` · ${it.sampler}` : "";
     const modeTxt = it.mode ? ` · ${it.mode}` : "";
     const gpuTxt = it.gpu ? ` · ${it.gpu}` : "";
@@ -2051,6 +2149,7 @@
       steps: parseInt($("stepsSlider").value || "8", 10),
       cfg_scale: parseFloat($("cfgSlider").value || "1.0"),
       sampler: $("samplerSelect").value,
+      scheduler: $("schedulerSelect") ? $("schedulerSelect").value : "",
       seed: parseInt($("seedInput").value || "-1", 10),
       batch_count: parseInt($("batchSlider").value || "1", 10),
       strength: parseFloat($("strengthSlider").value || "0.75"),
@@ -2072,8 +2171,12 @@
       }
       body.init_image_b64 = state.initImageB64;
       if (state.parentItemId) body.parent_id = state.parentItemId;
-      if (mode === "inpaint" && state.maskPainter) {
-        body.mask_image_b64 = state.maskPainter.exportMaskBase64();
+      if (mode === "inpaint") {
+        if (state.pretintMaskB64) {
+          body.mask_image_b64 = state.pretintMaskB64;
+        } else if (state.maskPainter) {
+          body.mask_image_b64 = state.maskPainter.exportMaskBase64();
+        }
       }
     }
 
@@ -2361,6 +2464,8 @@
     $("heightSlider").oninput = (e) => setSize(parseInt($("widthSlider").value, 10), parseInt(e.target.value, 10));
     $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); };
     $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); schedulePromptGuard(120); };
+    if ($("samplerSelect")) $("samplerSelect").onchange = () => renderPromptGuard();
+    if ($("schedulerSelect")) $("schedulerSelect").onchange = () => renderPromptGuard();
     $("batchSlider").oninput = (e) => { $("batchVal").textContent = `${e.target.value} 张`; };
     $("strengthSlider").oninput = (e) => { $("strengthVal").textContent = Number(e.target.value).toFixed(2); };
 
@@ -2442,7 +2547,7 @@
           negEl.value = DEFAULT_MOSS_NEG_PRESET;
           updateNegPromptLabel();
           renderPromptGuard();
-          toast("提醒：MOSS 实测留空负向词画质最稳！长中文负向词叠加 EasyCache 易炸图；已改填官方精简 4 词英文版，再点一次即可清空。", "warn", 6000);
+          toast("提醒：MOSS 实测留空负向词画质最稳！长中文负向词易引发噪点崩坏；已改填官方精简 4 词英文版，再点一次即可清空。", "warn", 6000);
         }
         return;
       }
@@ -2602,7 +2707,54 @@
       state.maskPainter.eraser = !state.maskPainter.eraser;
       $("btnMaskEraser").textContent = `橡皮擦: ${state.maskPainter.eraser ? "开" : "关"}`;
     };
-    $("btnClearMask").onclick = () => state.maskPainter && state.maskPainter.clearMask();
+    $("btnClearMask").onclick = () => {
+      state.pretintMaskB64 = null;
+      if (state.maskPainter) state.maskPainter.clearMask();
+    };
+    if ($("btnAutoPretint")) {
+      $("btnAutoPretint").onclick = async () => {
+        if (!state.initImageB64) {
+          toast("请先上传参考底图后再生成智能色域蒙版。", "warn");
+          return;
+        }
+        const btn = $("btnAutoPretint");
+        btn.disabled = true;
+        try {
+          const sc = getActiveRuntimeScenario();
+          const res = await apiJson("/api/edit/pretint", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              image_b64: state.initImageB64,
+              source_color: $("pretintSrcColor") ? $("pretintSrcColor").value : "green",
+              target_color: $("pretintDstColor") ? $("pretintDstColor").value : "burgundy",
+              roi: $("pretintRoi") ? $("pretintRoi").value : "waist_to_hem",
+              scenario_id: sc ? sc.id : "",
+            }),
+          });
+          if (!res.matched_pixels) {
+            toast("未检测到匹配色域像素，请调整原色或区域范围。", "warn", 4000);
+            return;
+          }
+          state.initImageB64 = res.pretinted_image_b64;
+          state.pretintMaskB64 = res.mask_image_b64;
+          if ($("initImgPreview")) $("initImgPreview").src = `data:image/png;base64,${res.pretinted_image_b64}`;
+          if (state.maskPainter && typeof state.maskPainter.loadBaseImage === "function") {
+            state.maskPainter.loadBaseImage(`data:image/png;base64,${res.pretinted_image_b64}`);
+          }
+          const recStr = res.recommended && res.recommended.recommended_strength ? res.recommended.recommended_strength : 0.48;
+          if ($("strengthSlider")) {
+            $("strengthSlider").value = String(recStr);
+            if ($("strengthVal")) $("strengthVal").textContent = Number(recStr).toFixed(2);
+          }
+          toast(`已命中 ${res.matched_pixels} 像素！已自动填入精确蒙版与预着色底图（推荐强度 ${recStr}）。`, "ok", 5000);
+        } catch (err) {
+          toast(`智能预着色失败：${err.message}`, "error", 5000);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
 
     // 大图灯箱 & 一键流转
     $("stageMainImg").onclick = () => {

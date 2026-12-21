@@ -1,5 +1,18 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.3 (2026-12-21)
+
+- **全模型通用改图闭环（「智能色域蒙版 & 预着色」+ 5 主力模型实机验证）**：
+  - 新增纯 Pillow 零依赖 `src/core/image_edit_utils.py`（`generate_color_mask_and_pretint`、`recommend_edit_settings`）与 `POST /api/edit/pretint`。
+  - `src/static/index.html` & `app.js` 在 `inpaint` 页新增 `#pretintBar`（原色/目标色/区域/一键生成精确蒙版+预着色并填入推荐 `strength`），资源版本升至 `?v=1.2.3`，`APP_VERSION = "1.2.3"`。
+  - `prompt_optimizer.py` 新增换背景边缘轮廓光规则；`model_catalog.py` 标注 `moss-image-edit` T4 CPU 卸载慢速警示。
+  - 实机 QA：`qwen-image-21-turbo` `9.2/10`、`moss-image-sft-turbo` `9.0/10`、`cyberrealistic-xl` `9.0/10`、`illustrious-xl` `7.0/10`、`moss-image-sft (Spectrum)` `7.0/10`（全 0 Pro CCU）。
+- **五大主力模型防崩图实证固化（原 `v1.2.2`）**：
+  - `model_catalog.py` 更新 5 主力模型 R5 最优默认值（`moss-image-sft` 改用 `spectrum warmup=4,stop=0.9` 提速 31%–44% 零降质；`qwen-image-21-turbo` 接入 `--sigmas qwen-image-2.1-turbo`；`moss-image-sft-turbo` 升至 `10步 / sgm_uniform / fs=3.5 / 768×1280`；`illustrious-xl` 升至 `28步 / euler_a / beta / CFG 4.5 / 832×1216`；`cyberrealistic-xl` 升至 `32步 / euler_a / CFG 4.5 / 832×1216`）。
+  - `engine_base.py` / `engine_sdcpp.py` / `runtime_manager.py` / `studio_router.py` 补齐 `--sigmas`、请求级 `scheduler`/`clip_skip`、`res_2s`/`dpm++2m_sde_bt` 及 `Spectrum` 日志遥测。
+  - `prompt_guard.py` & `app.js` 新增 `nan_white_image_combo`、`nsfw_armor_priming`、`crossed_hands_risk`、`contradictory_thumb_anchor` 4 条规则；`prompt_optimizer.py` 落地裸肤前置与双手分离锚点。
+- **验证**：`tests/test_v122_remediation.py` + `tests/test_image_edit_closure.py`；全量单测 **`78/78 PASS`**、`py_compile -W error` 0 警告、`node --check` PASS、桌面端真实浏览器 UI 烟测全绿（`build_stale: false`，0 JS 报错）。
+
 ## v1.2.1 (2026-12-21)
 
 - **提示词输入后主动防护体系（5 层防护，零静默篡改）**：

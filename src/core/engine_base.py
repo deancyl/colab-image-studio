@@ -25,6 +25,8 @@ class GenerateRequest:
     steps: int = 12
     cfg_scale: float = 1.0
     sampler: str = "euler"
+    scheduler: str = ""
+    clip_skip: Optional[int] = None
     seed: int = -1
     batch_count: int = 1
     strength: float = 0.75

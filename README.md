@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.2.1-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.2.3-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -23,14 +23,14 @@
 
 | 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 推荐步数 |
 | :--- | :--- | :--- | :--- | :--- |
-| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 ~32s 文生图 / ~49s 改图（常驻 9.66 GiB）**；写实 `8.5`、`未来已来` `9.5`、零晶格噪点改图 `8.2` | 8 步 |
-| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 ~21–23s/张（常驻 8.0 GiB）**；动物/风光/美食/极简中文海报 | 8 步（锁优） |
+| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 8.50/10（文生图）· 9.2/10（免蒙版改图 ~59s）**；官方 `--sigmas qwen-image-2.1-turbo`（备选 `res_2s`） | 8 步 |
+| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 9.00/10（~40s，hands 10/10）· 9.0/10（HSV 预着色重绘）**；`sgm_uniform / fs=3.5` | 10 步 |
 | **主力** | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | **实测 ~174s 文生图 / ~185s 改图（需 CPU 卸载）**；免 LoRA 写实成人、高密度日英 UI 改图 `8.5` | 25 步 |
 | **主力** | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 预计 ~25–35s/张（768×1024 · 8 步 CFG 1.0）；专修 NSFW 解剖与原版画风 | 8 步 |
-| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 ~26–28s/张（峰值 12.35 GiB）**；真人 Cosplay/人像，≥1024px 自动开 VAE 分块 | 28 步 |
-| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | 预计 ~12–18s/张（896×1152）；二次元 / 动漫 LoRA 精调 | 24 步 |
-| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | 实测 ~148s（896×1152）· 缓存预计 ~55–85s | 20 步 |
-| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 预计 ~65–95s（缓存）· 无缓存 ~155s；建议改用 Qwen 2.1 | 20 步 |
+| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 8.67/10（~33s）· 9.0/10（HSV 预着色重绘 ~19.7s）**；`euler_a / CFG 4.5` 单程保留毛孔 | 32 步 |
+| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **实测 8.67/10（~45s，hands 10/10）· 7.0/10（HSV 预着色重绘）**；`euler_a + beta / CFG 4.5 / clip_skip=2` | 28 步 |
+| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测 8.00/10（Spectrum 加速 ~83s，提速 31%–44%）**；`sgm_uniform / fs=4.0 / CFG 2.5` | 20 步 |
+| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | T4 CPU 卸载下极慢（>5m/张）；日常改图强烈建议改用 `Qwen-Image-2.1 Turbo` | 20 步 |
 | 折叠兼容 | **Z-Image-Turbo 6B** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 预计 ~12–20s/张（1024²） | 8 步 |
 | 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (GGUF Q4_K_M)` | 预计 ~14–25s/张（1024²） | 12 步 |
 | 折叠兼容 | **Qwen-Image-Edit (旧版)** | `Qwen-Image-Edit (GGUF Q4_K_M)` | 预计 ~25–45s/张（1024² · 需 CPU 卸载） | 16 步 |
