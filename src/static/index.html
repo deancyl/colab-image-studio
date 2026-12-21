@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.3" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.4" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -178,7 +178,7 @@
                 </div>
               </div>
               <div id="pretintBar" class="mask-toolbar mt-8">
-                <span>🎨 智能色域蒙版 &amp; 预着色（实测换色 3→9/10）</span>
+                <span>🎨 一键衣服/物品换色（自动抠图）</span>
                 <div class="inline-actions">
                   <select id="pretintSrcColor" title="原色">
                     <option value="green">原色: 绿</option>
@@ -203,9 +203,11 @@
                     <option value="upper">上装</option>
                     <option value="full">全图</option>
                   </select>
-                  <button class="btn xs primary" id="btnAutoPretint" type="button">一键精确蒙版+预着色</button>
+                  <button class="btn xs primary" id="btnAutoPretint" type="button">一键换色预览</button>
+                  <button class="btn xs ghost hidden" id="btnRestoreOrigImg" type="button">↩ 还原原图</button>
                 </div>
               </div>
+              <div id="pretintStatusBar" class="opt-note hidden mt-8" role="status" aria-live="polite"></div>
               <div class="canvas-stage">
                 <canvas id="baseCanvas"></canvas>
                 <canvas id="maskCanvas"></canvas>
@@ -215,7 +217,7 @@
 
           <div id="strengthRow" class="slider-row mt-8">
             <div class="slider-label">
-              <span>重绘幅度 (Denoising Strength)</span>
+              <span>重绘幅度（越高改动越大，换色推荐 0.45~0.55）</span>
               <strong id="strengthVal">0.75</strong>
             </div>
             <input type="range" id="strengthSlider" min="0.05" max="1.0" step="0.05" value="0.75" />
@@ -286,10 +288,10 @@
                 <div class="field">
                   <label>采样方法 (Sampler)</label>
                   <select id="samplerSelect">
-                    <option value="euler">Euler（推荐）</option>
-                    <option value="euler_a">Euler a（SDXL 写实/动漫推荐）</option>
-                    <option value="res_2s">RES 2S（Qwen2.1 锐利质感）</option>
-                    <option value="dpm++2m_sde_bt">DPM++ 2M SDE BT（SDXL 动漫）</option>
+                    <option value="euler">Euler（通用推荐）</option>
+                    <option value="euler_a">Euler a（写实/动漫通用推荐）</option>
+                    <option value="res_2s">RES 2S（Qwen2.1 布料/皮肤更锐利）</option>
+                    <option value="dpm++2m_sde_bt">DPM++ 2M SDE BT（动漫线条细腻）</option>
                     <option value="dpm++2m">DPM++ 2M</option>
                     <option value="dpm++2s_a">DPM++ 2S a</option>
                     <option value="lcm">LCM</option>
@@ -299,11 +301,11 @@
                   <label>调度器 (Scheduler)</label>
                   <select id="schedulerSelect">
                     <option value="">跟随模型预设（推荐）</option>
-                    <option value="sgm_uniform">SGM Uniform（MOSS 推荐）</option>
-                    <option value="beta">Beta（Illustrious 推荐）</option>
+                    <option value="sgm_uniform">SGM Uniform（MOSS 默认防崩）</option>
+                    <option value="beta">Beta（二次元 Illustrious 推荐）</option>
                     <option value="simple">Simple（Qwen2.1 推荐）</option>
                     <option value="discrete">Discrete</option>
-                    <option value="karras">Karras（慎用于 Illustrious）</option>
+                    <option value="karras">Karras（⚠️ 动漫模型易出白图）</option>
                   </select>
                 </div>
               </div>
@@ -819,8 +821,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.3"></script>
-  <script src="/static/poster_overlay.js?v=1.2.3"></script>
-  <script src="/static/app.js?v=1.2.3"></script>
+  <script src="/static/canvas_mask.js?v=1.2.4"></script>
+  <script src="/static/poster_overlay.js?v=1.2.4"></script>
+  <script src="/static/app.js?v=1.2.4"></script>
 </body>
 </html>

@@ -55,6 +55,9 @@
     activeTagCat: "画质增强",
     initImageB64: null,
     initImageDataUrl: null,
+    origInitImageB64: null,
+    origInitImageDataUrl: null,
+    pretintMaskB64: null,
     lastLogSeq: 0,
     logEntries: [],
     serverPid: null,
@@ -816,11 +819,11 @@
 
     if (rtSc && !rtCanEdit) {
       banner.classList.remove("hidden");
-      textEl.textContent = `当前在线模型 [${rtSc.title}] 不支持指令改图（capabilities.edit=false）！请先切换为「Qwen-Image-2.1 Turbo」或「NoctQ V4」并在「云端算力与模型」页重新部署。`;
+      textEl.textContent = `当前在线模型 [${rtSc.title}] 只会画新图，不支持一句话改图。只想给衣服/物品换色？请去上方「局部重绘」点一键换色；想改姿势/表情/背景？请一键切换到 Qwen-Image-2.1 Turbo。`;
       if (switchBtn) switchBtn.classList.remove("hidden");
     } else if (!selCanEdit) {
       banner.classList.remove("hidden");
-      textEl.textContent = `当前选中模型 [${selSc ? selSc.title : state.selectedScenarioId}] 不支持指令改图，建议切换至「Qwen-Image-2.1 Turbo」（T4 实测 ~49s/张）。`;
+      textEl.textContent = `当前选中模型 [${selSc ? selSc.title : state.selectedScenarioId}] 不支持一句话改图。只想换色请去「局部重绘」点一键换色；想改内容建议切换至「Qwen-Image-2.1 Turbo」（T4 实测 ~49s/张）。`;
       if (switchBtn) switchBtn.classList.remove("hidden");
     } else if (rtSc && selSc && rtSc.id !== selSc.id) {
       banner.classList.remove("hidden");
@@ -930,6 +933,12 @@
         edit: `待修改原图（指令改图 · 推荐 ${editModelName}）`,
       };
       if (titles[tab]) $("imgInputTitle").textContent = titles[tab];
+      const phMap = {
+        inpaint: "拖入或选择图片 → 想换颜色直接点下面「一键换色」，想局部重画就用画笔涂白",
+        edit: "拖入或选择图片，用中文直接说想怎么改（如“把裙子改成酒红色，背景换成夜晚雨街”）",
+        img2img: "拖入或选择参考图，调低「重绘幅度」保留原构图，调高则更自由发挥",
+      };
+      if (phMap[tab] && $("dropPlaceholder")) $("dropPlaceholder").textContent = phMap[tab];
       if (tab === "inpaint" && state.initImageDataUrl && state.maskPainter && !state.maskPainter.hasImage) {
         state.maskPainter.loadDataUrl(state.initImageDataUrl);
       }
@@ -991,7 +1000,12 @@
     const h = $("heightSlider").value;
     const steps = $("stepsSlider").value;
     const cfg = Number($("cfgSlider").value || 1).toFixed(1);
-    el.textContent = `（${w}×${h} · ${steps}步 · CFG ${cfg}）`;
+    const sc = getSelectedScenario();
+    const cacheEnabled = !$("enableDitCacheCheck") || $("enableDitCacheCheck").checked;
+    const speedTag = cacheEnabled && sc && String(sc.cache_mode || "").toLowerCase() === "spectrum"
+      ? " · 已开Spectrum提速"
+      : "";
+    el.textContent = `（${w}×${h} · ${steps}步 · CFG ${cfg}${speedTag}）`;
   }
 
   function applyQualityPreset(presetKey) {
@@ -1267,11 +1281,29 @@
     renderPromptGuard();
   }
 
+  function setPretintUiState(active, statusText) {
+    if ($("btnRestoreOrigImg")) $("btnRestoreOrigImg").classList.toggle("hidden", !active);
+    const bar = $("pretintStatusBar");
+    if (!bar) return;
+    if (active && statusText) {
+      bar.textContent = statusText;
+      bar.classList.remove("hidden");
+    } else {
+      bar.textContent = "";
+      bar.classList.add("hidden");
+    }
+  }
+
   // ==================== 底图加载与一键流转 ====================
   async function loadInitImageFromDataUrl(dataUrl) {
     state.initImageDataUrl = dataUrl;
+    state.origInitImageDataUrl = dataUrl;
     state.lastUploadDataUrl = dataUrl;
-    state.initImageB64 = dataUrl.split(",")[1] || null;
+    const b64 = dataUrl.split(",")[1] || null;
+    state.initImageB64 = b64;
+    state.origInitImageB64 = b64;
+    state.pretintMaskB64 = null;
+    setPretintUiState(false, "");
     $("initImgPreview").src = dataUrl;
     $("dropPlaceholder").classList.add("hidden");
     $("initImgPreview").classList.toggle("hidden", state.activeTab === "inpaint");
@@ -2693,8 +2725,12 @@
     $("btnClearInitImg").onclick = () => {
       state.initImageB64 = null;
       state.initImageDataUrl = null;
+      state.origInitImageB64 = null;
+      state.origInitImageDataUrl = null;
+      state.pretintMaskB64 = null;
       state.lastUploadDataUrl = null;
       state.parentItemId = "";
+      setPretintUiState(false, "");
       $("initImgPreview").classList.add("hidden");
       $("dropPlaceholder").classList.remove("hidden");
       if (state.maskPainter) { state.maskPainter.clearMask(); state.maskPainter.hasImage = false; }
@@ -2711,21 +2747,36 @@
       state.pretintMaskB64 = null;
       if (state.maskPainter) state.maskPainter.clearMask();
     };
+    if ($("btnRestoreOrigImg")) {
+      $("btnRestoreOrigImg").onclick = async () => {
+        if (!state.origInitImageDataUrl || !state.origInitImageB64) return;
+        state.initImageDataUrl = state.origInitImageDataUrl;
+        state.initImageB64 = state.origInitImageB64;
+        state.pretintMaskB64 = null;
+        if ($("initImgPreview")) $("initImgPreview").src = state.origInitImageDataUrl;
+        if (state.maskPainter && typeof state.maskPainter.loadDataUrl === "function") {
+          await state.maskPainter.loadDataUrl(state.origInitImageDataUrl);
+        }
+        setPretintUiState(false, "");
+        toast("已还原为原图并清空选区。", "info", 2400);
+      };
+    }
     if ($("btnAutoPretint")) {
       $("btnAutoPretint").onclick = async () => {
-        if (!state.initImageB64) {
-          toast("请先上传参考底图后再生成智能色域蒙版。", "warn");
+        const srcB64 = state.origInitImageB64 || state.initImageB64;
+        if (!srcB64) {
+          toast("请先上传参考底图后再一键换色。", "warn");
           return;
         }
         const btn = $("btnAutoPretint");
         btn.disabled = true;
         try {
           const sc = getActiveRuntimeScenario();
-          const res = await apiJson("/api/edit/pretint", {
+          const res = await api("/api/edit/pretint", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              image_b64: state.initImageB64,
+              image_b64: srcB64,
               source_color: $("pretintSrcColor") ? $("pretintSrcColor").value : "green",
               target_color: $("pretintDstColor") ? $("pretintDstColor").value : "burgundy",
               roi: $("pretintRoi") ? $("pretintRoi").value : "waist_to_hem",
@@ -2736,20 +2787,34 @@
             toast("未检测到匹配色域像素，请调整原色或区域范围。", "warn", 4000);
             return;
           }
+          const pretintUrl = `data:image/png;base64,${res.pretinted_image_b64}`;
+          const maskUrl = `data:image/png;base64,${res.mask_image_b64}`;
           state.initImageB64 = res.pretinted_image_b64;
+          state.initImageDataUrl = pretintUrl;
           state.pretintMaskB64 = res.mask_image_b64;
-          if ($("initImgPreview")) $("initImgPreview").src = `data:image/png;base64,${res.pretinted_image_b64}`;
-          if (state.maskPainter && typeof state.maskPainter.loadBaseImage === "function") {
-            state.maskPainter.loadBaseImage(`data:image/png;base64,${res.pretinted_image_b64}`);
+          if ($("initImgPreview")) $("initImgPreview").src = pretintUrl;
+          if (state.maskPainter) {
+            if (typeof state.maskPainter.setBaseDataUrl === "function") {
+              await state.maskPainter.setBaseDataUrl(pretintUrl);
+            } else if (typeof state.maskPainter.loadDataUrl === "function") {
+              await state.maskPainter.loadDataUrl(pretintUrl);
+            }
+            if (typeof state.maskPainter.loadMaskDataUrl === "function") {
+              await state.maskPainter.loadMaskDataUrl(maskUrl);
+            }
           }
           const recStr = res.recommended && res.recommended.recommended_strength ? res.recommended.recommended_strength : 0.48;
           if ($("strengthSlider")) {
             $("strengthSlider").value = String(recStr);
             if ($("strengthVal")) $("strengthVal").textContent = Number(recStr).toFixed(2);
           }
-          toast(`已命中 ${res.matched_pixels} 像素！已自动填入精确蒙版与预着色底图（推荐强度 ${recStr}）。`, "ok", 5000);
+          setPretintUiState(
+            true,
+            `✓ 已自动抠出 ${res.matched_pixels} 像素并调好重绘幅度 ${Number(recStr).toFixed(2)}。可直接点右上角「开始生成图像」；如需重选颜色，直接再点一次预览即可（始终基于原图重算）。`
+          );
+          toast(`已命中 ${res.matched_pixels} 像素！可直接点开始生成（推荐强度 ${recStr}）。`, "ok", 4500);
         } catch (err) {
-          toast(`智能预着色失败：${err.message}`, "error", 5000);
+          toast(`一键换色预览失败：${err.message}`, "error", 5000);
         } finally {
           btn.disabled = false;
         }

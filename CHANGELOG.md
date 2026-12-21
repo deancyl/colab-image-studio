@@ -4,6 +4,32 @@
 
 ---
 
+## v1.2.4 (2026-12-21)
+
+> 本版聚焦 **前端感知度与小白可用性打磨**，并在真实浏览器点击冒烟中抓出并彻底修复了两个隐藏在 `v1.2.3` 中的致命交互 Bug（「一键换色」按钮报错 `apiJson is not defined` 与预着色后画布不刷新 / 不可撤销）。
+
+### 1. 修复「一键换色」两个致命 Bug + 支持原图快照重算与一键还原
+- **大白话**：
+  - 以前点「一键精确蒙版+预着色」要么直接报错不动，要么即使成功了画布也没有变化，而且选错颜色点一次就把原图覆盖掉了，只能重新上传。
+  - 现在改名为 **「🎨 一键衣服/物品换色（自动抠图）」**：点 **「一键换色预览」** 后，画布会立刻显示换色预览和白色抠图选区，下方出现持久提示条告诉你“已抠出多少像素、强度已调到多少、直接点右上角开始生成即可”；选错颜色可以随时换色重新预览（永远基于原图重算，不会越染越脏），也能点 **「↩ 还原原图」** 一键复原。
+- **技术细节**：
+  - `src/static/app.js`：修复 `btnAutoPretint` 调用不存在的 `apiJson(...)`（改为 `api(...)`）以及调用不存在的 `state.maskPainter.loadBaseImage(...)`（改为 `setBaseDataUrl(...)` + `loadMaskDataUrl(...)`）。
+  - `src/static/canvas_mask.js`：新增 `setBaseDataUrl(dataUrl)`（仅刷新底图不清空蒙版）与 `loadMaskDataUrl(dataUrl)`（将后端黑白掩码渲染到 `maskCanvas` 供可视化预览）。
+  - `src/static/app.js`：新增 `state.origInitImageB64` / `state.origInitImageDataUrl` 原图快照、`setPretintUiState()` 与 `#btnRestoreOrigImg` 绑定；每次请求 `/api/edit/pretint` 均使用原图快照 `state.origInitImageB64 || state.initImageB64`。
+
+### 2. 全面大白话化、「换色 vs 改图」清晰分流与提速透出
+- **大白话**：
+  - 以前切到「指令改图」如果模型不支持，会弹出 `capabilities.edit=false` 这种研发报错；参数下拉框里也满是英文缩写，小白不敢点。
+  - 现在横幅会直接用人话指路：**“只想换色请去『局部重绘』点一键换色；想改姿势/表情/背景请一键切 Qwen-Image-2.1 Turbo”**；空底图区按当前模式给出操作引导；采样器/调度器补充中文效果与避坑提示（如 `Karras（⚠️ 动漫模型易出白图）`），重绘幅度标注推荐区间 `0.45~0.55`；参数摘要栏在 MOSS SFT 开启加速时轻量透出 `· 已开Spectrum提速`，同时保持高级抽屉默认折叠不把主界面搞乱。
+- **技术细节**：
+  - `src/static/index.html`、`src/static/app.js`：更新 `#editCompatText`、`#dropPlaceholder`（按 `inpaint` / `edit` / `img2img` 动态提示）、`#samplerSelect` / `#schedulerSelect` 标签与 `#paramSummaryText`；新增 `#pretintStatusBar` 与 `#btnRestoreOrigImg`；静态资源升至 `?v=1.2.4`，`src/main.py` `APP_VERSION = "1.2.4"`。
+
+### 3. 自动化与浏览器真机冒烟验证
+- **技术细节**：新增回归契约测试 `tests/test_v124_ux_clarity.py`（锁住禁调 `apiJson`/`loadBaseImage`、原图快照、大白话文案与版本同步），更新 `tests/test_image_edit_closure.py`；全量单测 **`82/82 PASS`**、`py_compile -W error` **0 警告**、`node --check` **PASS**。
+- 本地桌面端 `127.0.0.1:18792` 真实浏览器冒烟全绿（**0 控制台报错、0 HTTP ≥400 失败请求**）：`green → burgundy` 返回 `200 OK`（命中 `33371` 像素），切 `blue` 再次预览仍精确命中 **`33371`** 像素（实证基于原图重算无二次染色），点击「↩ 还原原图」完整恢复。
+
+---
+
 ## v1.2.3 (2026-12-21)
 
 > 本版汇总了 **5 大主力模型 × 5 轮防崩图实证优化（`v1.2.2`）** 与 **全模型通用改图闭环（`v1.2.3`）**：全部 4 台免费 Colab T4 并行验证（0 Pro CCU），将 5 大主力模型防崩图均分推升至 **`8.00–9.00/10`**，并落地零依赖纯 Pillow **「智能色域蒙版 & 预着色」** 改图工作流，让非原生改图模型也能把局部换色从 `2–3/10` 拉升至 **`7.0–9.0/10`**。

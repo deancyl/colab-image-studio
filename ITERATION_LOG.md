@@ -1,5 +1,13 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.4 (2026-12-21)
+
+- **前端感知度与小白可用性打磨（含修复 2 个「一键换色」致命 Bug）**：
+  - `src/static/canvas_mask.js`：新增 `setBaseDataUrl()`（仅刷底图不冲选区）与 `loadMaskDataUrl()`（在 `maskCanvas` 渲染选区预览）。
+  - `src/static/app.js`：修复 `btnAutoPretint` 调用不存在的 `apiJson()`（→ `api()`）与 `loadBaseImage()`（→ `setBaseDataUrl()` + `loadMaskDataUrl()`）；新增 `state.origInitImageB64` / `state.origInitImageDataUrl` 原图快照、`setPretintUiState()` 与 `#btnRestoreOrigImg` 一键还原；`updateEditCompatibilityBanner()` 移除 `capabilities.edit=false` 并指路「局部重绘」一键换色；`switchTab()` 动态设置 `#dropPlaceholder` 分流文案；`updateParamSummary()` 透出 ` · 已开Spectrum提速`。
+  - `src/static/index.html`：重命名「🎨 一键衣服/物品换色（自动抠图）」，新增 `#btnRestoreOrigImg` 与持久提示条 `#pretintStatusBar`，采样器/调度器补充中文效果与避坑提示，重绘幅度标注推荐 `0.45~0.55`，静态资源升至 `?v=1.2.4`；`src/main.py` `APP_VERSION = "1.2.4"`。
+- **验证**：新增 `tests/test_v124_ux_clarity.py`，更新 `tests/test_image_edit_closure.py`；全量单测 **`82/82 PASS`**、`py_compile -W error` 0 警告、`node --check` PASS；浏览器真机冒烟 `http://127.0.0.1:18792` 全绿（`green → burgundy` 与切 `blue` 均返回 `200 OK` 并精确命中 `33371` 像素，一键还原正常，0 JS 报错、0 HTTP ≥400 请求）。
+
 ## v1.2.3 (2026-12-21)
 
 - **全模型通用改图闭环（「智能色域蒙版 & 预着色」+ 5 主力模型实机验证）**：

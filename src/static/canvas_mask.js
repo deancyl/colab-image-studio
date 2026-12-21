@@ -63,6 +63,40 @@
       });
     }
 
+    setBaseDataUrl(dataUrl) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          if (this.baseCanvas.width !== img.width || this.baseCanvas.height !== img.height) {
+            this.baseCanvas.width = img.width;
+            this.baseCanvas.height = img.height;
+            this.maskCanvas.width = img.width;
+            this.maskCanvas.height = img.height;
+          }
+          this.baseCtx.clearRect(0, 0, img.width, img.height);
+          this.baseCtx.drawImage(img, 0, 0);
+          this.hasImage = true;
+          resolve({ width: img.width, height: img.height });
+        };
+        img.onerror = reject;
+        img.src = dataUrl;
+      });
+    }
+
+    loadMaskDataUrl(dataUrl) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          this.maskCtx.clearRect(0, 0, this.maskCanvas.width, this.maskCanvas.height);
+          this.maskCtx.drawImage(img, 0, 0, this.maskCanvas.width, this.maskCanvas.height);
+          this.hasImage = true;
+          resolve({ width: img.width, height: img.height });
+        };
+        img.onerror = reject;
+        img.src = dataUrl;
+      });
+    }
+
     clearMask() {
       this.maskCtx.fillStyle = "#000000";
       this.maskCtx.fillRect(0, 0, this.maskCanvas.width, this.maskCanvas.height);
