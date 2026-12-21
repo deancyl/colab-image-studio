@@ -4,6 +4,31 @@
 
 ---
 
+## v1.2.5 (2026-12-21)
+
+> 本版按 **5 轮防崩图盲测与全模型改图闭环实测数据**，全面校准「选择默认模型场景」全部 **11 张模型卡片**的标题、副标题、徽章与耗时/显存说明，彻底消除「卡片写保守了 / 耗时还是旧数据 / 未实测项没标注」的误导。
+
+### 1. 全部 11 张模型场景卡片文案与实测能力对齐
+- **大白话**：
+  - 以前 `MOSS-Image Turbo` 卡片只写了「动物/风光/美食」，不少用户以为它不能做 NSFW 或只有 8 步，实际它在 5 轮盲测里是 **综合分最高（`9.00/10`）** 的无审查模型；`Illustrious XL` 卡片还写着旧的 `12–18s`，实际默认 `832×1216 · 28步` 是 `~45–54s`；`Z-Image-Turbo`、`FLUX.2 Klein`、`PornMaster Moss V3` 等未实测项也没有显式标明「未实测」。
+  - 现在 11 张卡片全部如实标清：**能不能做 NSFW、盲测/改图实测几分、T4 实测到底要几秒、哪些只是预计值、哪些旧版太慢不推荐**，小白一眼就能选对模型。
+- **技术细节**：
+  - `src/core/model_catalog.py`：更新全部 11 个预设的 `subtitle`、`badges` 与 `t4_eta_text`：
+    - `qwen-image-21-turbo-uncensored`：标明 `盲测 8.5/10`、`改图王者 9.2`、`实测 ~32–41s 文生图 / ~59s 改图`。
+    - `moss-image-sft-turbo`：补齐 `10步最优`、`无审查 NSFW`，副标题对齐 `5B 10步极速省显存 · 全能含 NSFW（盲测 9.0/10）`，耗时更新为 `实测 ~27–40s / 张 (768×1280 · 10步) · 常驻 8.0 GiB`。
+    - `noctq-v4-qwen-image-21`：补充 `非商业` 徽章与 `需卸载（慢）` 提示。
+    - `pornmaster-moss-turbo-v3`：补充 `原生中文` 徽章并注明 `预计 ~25–35s / 张 ... · 未实测`。
+    - `cyberrealistic-xl-nsfw`：补充 `换色 9.0`、`盲测 8.67/10` 与 `实测 ~33–36s / 张 (832×1216 · 32步) / 换色 ~20s`。
+    - `illustrious-xl-uncensored`：补充 `换色 7.0`、`盲测 8.67/10`，将旧 `预计 ~12–18s` 修正为 `实测 ~45–54s / 张 (832×1216 · 28步) / 换色 ~35s`。
+    - `moss-image-sft`：副标题从底层模型名改为 `20步非蒸馏中文长句 · 可用负向词（盲测 8.0/10）`，补齐 `Spectrum加速` 徽章。
+    - `moss-image-edit` / `z-image-turbo` / `flux2-klein-photo` / `qwen-image-edit`：分别标注 `T4 极慢`、`非 NSFW 专用`、`未实测`、`旧版`。
+  - 版本同步：`src/main.py` `APP_VERSION = "1.2.5"`、`src/static/index.html` 静态资源升至 `?v=1.2.5`、同步更新 `tests/test_image_edit_closure.py` 与 `tests/test_v124_ux_clarity.py`。
+
+### 2. 验证结果
+- `py -3 -W error -m py_compile`：0 警告；`py -3 -m unittest discover -s tests`：**`82/82 PASS`**。
+
+---
+
 ## v1.2.4 (2026-12-21)
 
 > 本版聚焦 **前端感知度与小白可用性打磨**，并在真实浏览器点击冒烟中抓出并彻底修复了两个隐藏在 `v1.2.3` 中的致命交互 Bug（「一键换色」按钮报错 `apiJson is not defined` 与预着色后画布不刷新 / 不可撤销）。

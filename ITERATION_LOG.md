@@ -1,5 +1,12 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.5 (2026-12-21)
+
+- **全部 11 张模型场景卡片文案与实测能力对齐**：
+  - `src/core/model_catalog.py`：依据 5 轮防崩图盲测与改图闭环报告，校准全部 11 个预设的 `subtitle`、`badges`、`t4_eta_text`（补齐 `MOSS-Image Turbo` 的 `无审查 NSFW`/`10步最优`/`9.0/10`，修正 `Illustrious XL` 与 `CyberRealistic XL` 实测耗时及换色评分，标注 `MOSS-Image SFT` 的 `Spectrum加速` 与非蒸馏负向词能力，显式区分 `实测` 与 `未实测` 预计值）。
+  - 版本号同步：`src/main.py` `APP_VERSION = "1.2.5"`、`src/static/index.html` `?v=1.2.5`、更新 `tests/test_image_edit_closure.py` 与 `tests/test_v124_ux_clarity.py`。
+- **验证**：`py -3 -W error -m py_compile` 0 警告；`py -3 -m unittest discover -s tests` `82/82 PASS`。
+
 ## v1.2.4 (2026-12-21)
 
 - **前端感知度与小白可用性打磨（含修复 2 个「一键换色」致命 Bug）**：

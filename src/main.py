@@ -24,7 +24,7 @@ from routers.openai_images_router import build_openai_images_router
 from routers.studio_router import build_studio_router
 
 APP_ID = "colab-image-studio"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 18792,
     "preferred_mode": "free",
