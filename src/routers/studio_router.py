@@ -74,6 +74,10 @@ class GenerateBody(BaseModel):
     strength: float = Field(default=0.75, ge=0.05, le=1.0)
     init_image_b64: Optional[str] = None
     mask_image_b64: Optional[str] = None
+    mask_dilate_px: int = Field(default=4, ge=0, le=24)
+    mask_blur_px: int = Field(default=10, ge=0, le=32)
+    inpaint_only_masked: bool = Field(default=True)
+    inpaint_padding_px: int = Field(default=48, ge=0, le=128)
     loras: List[LoraItemIn] = Field(default_factory=list)
     mode: str = Field(default="txt2img")
     parent_id: str = Field(default="")
@@ -567,6 +571,10 @@ def build_studio_router(
             strength=body.strength,
             init_image_b64=body.init_image_b64,
             mask_image_b64=body.mask_image_b64,
+            mask_dilate_px=body.mask_dilate_px,
+            mask_blur_px=body.mask_blur_px,
+            inpaint_only_masked=body.inpaint_only_masked,
+            inpaint_padding_px=body.inpaint_padding_px,
             loras=[LoraSpec(name=x.name, weight=x.weight, url=x.url) for x in body.loras if x.name.strip()],
             mode=body.mode,
             comfy_workflow=body.comfy_workflow,

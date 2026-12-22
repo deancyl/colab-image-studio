@@ -19,6 +19,7 @@ try:
     from .bridge_adapter import is_transport_error
     from .engine_base import GenerateRequest, GeneratedImage
     from .engine_comfy_diffusers import get_engine_adapter
+    from .image_edit_utils import align_inpaint_inputs, prepare_inpaint_crop, soften_mask_image, stitch_inpaint_crop
     from .model_catalog import (
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
@@ -34,6 +35,7 @@ except (ImportError, ValueError):
     from core.bridge_adapter import is_transport_error  # type: ignore
     from core.engine_base import GenerateRequest, GeneratedImage  # type: ignore
     from core.engine_comfy_diffusers import get_engine_adapter  # type: ignore
+    from core.image_edit_utils import align_inpaint_inputs, prepare_inpaint_crop, soften_mask_image, stitch_inpaint_crop  # type: ignore
     from core.model_catalog import (  # type: ignore
         FREE_ALLOWED_GPUS,
         PRO_ALLOWED_GPUS,
@@ -111,7 +113,14 @@ def is_session_gone_error(err_text: str) -> bool:
     )
 
 
-def composite_masked_inpaint_png(orig_b64: str, mask_b64: str, gen_png_bytes: bytes) -> bytes:
+def composite_masked_inpaint_png(
+    orig_b64: str,
+    mask_b64: str,
+    gen_png_bytes: bytes,
+    *,
+    dilate_px: int = 0,
+    feather_px: int = 0,
+) -> bytes:
     """Pixel-exact alpha-blend composite so outside-mask UI/text stays 100% lossless (MAD = 0.00)."""
     import base64
     import io
@@ -126,6 +135,8 @@ def composite_masked_inpaint_png(orig_b64: str, mask_b64: str, gen_png_bytes: by
         target_size = gen_rgb.size
         orig_rgb = orig_im.convert("RGB").resize(target_size, Image.Resampling.LANCZOS) if orig_im.size != target_size else orig_im.convert("RGB")
         mask_l = mask_im.convert("L").resize(target_size, Image.Resampling.BILINEAR) if mask_im.size != target_size else mask_im.convert("L")
+        if dilate_px > 0 or feather_px > 0:
+            mask_l = soften_mask_image(mask_l, dilate_px=dilate_px, feather_px=feather_px)
         comp = Image.composite(gen_rgb, orig_rgb, mask_l)
         out = io.BytesIO()
         comp.save(out, format="PNG")
@@ -1067,9 +1078,47 @@ class RuntimeManager:
                     cur_req = GenerateRequest(**req.__dict__)
                     if cur_req.seed >= 0 and idx > 0:
                         cur_req.seed = cur_req.seed + idx
+                    send_req = GenerateRequest(**cur_req.__dict__)
+                    crop_meta: Optional[Dict[str, Any]] = None
+                    if cur_req.mode == "inpaint" and cur_req.init_image_b64 and cur_req.mask_image_b64:
+                        dpx = max(0, int(getattr(cur_req, "mask_dilate_px", 4)))
+                        bpx = max(0, int(getattr(cur_req, "mask_blur_px", 10)))
+                        ppx = max(0, int(getattr(cur_req, "inpaint_padding_px", 48)))
+                        if bool(getattr(cur_req, "inpaint_only_masked", True)):
+                            with contextlib.suppress(Exception):
+                                crop_meta = prepare_inpaint_crop(
+                                    cur_req.init_image_b64,
+                                    cur_req.mask_image_b64,
+                                    padding_px=ppx,
+                                    dilate_px=dpx,
+                                    feather_px=bpx,
+                                )
+                        if crop_meta:
+                            send_req.init_image_b64 = crop_meta["init_crop_b64"]
+                            send_req.mask_image_b64 = crop_meta["mask_crop_b64"]
+                            send_req.width = int(crop_meta["crop_width"])
+                            send_req.height = int(crop_meta["crop_height"])
+                            self.append_log(
+                                f"已启用局部裁切重绘: bbox={crop_meta['bbox']} → {send_req.width}×{send_req.height}（羽化 {bpx}px / 扩张 {dpx}px）"
+                            )
+                        else:
+                            with contextlib.suppress(Exception):
+                                aligned = align_inpaint_inputs(
+                                    cur_req.init_image_b64,
+                                    cur_req.mask_image_b64,
+                                    width=cur_req.width,
+                                    height=cur_req.height,
+                                    dilate_px=dpx,
+                                    feather_px=bpx,
+                                )
+                                send_req.init_image_b64 = aligned["init_image_b64"]
+                                send_req.mask_image_b64 = aligned["mask_image_b64"]
+                                send_req.width = int(aligned["width"])
+                                send_req.height = int(aligned["height"])
+
                     remote_path = f"/content/colab_image_studio/out_{int(time.time())}_{idx}_{secrets.token_hex(3)}.png"
-                    code = engine.build_generate_code(cur_req, self._active_plan, remote_path)
-                    self.append_log(f"正在生成第 {idx + 1}/{count} 张 ({cur_req.width}×{cur_req.height}, {cur_req.steps}步)...")
+                    code = engine.build_generate_code(send_req, self._active_plan, remote_path)
+                    self.append_log(f"正在生成第 {idx + 1}/{count} 张 ({send_req.width}×{send_req.height}, {send_req.steps}步)...")
                     try:
                         res = self._run_with_transient_retry(
                             lambda: self.adapter.exec_code(
@@ -1114,7 +1163,23 @@ class RuntimeManager:
 
                     if cur_req.mode == "inpaint" and cur_req.init_image_b64 and cur_req.mask_image_b64:
                         with contextlib.suppress(Exception):
-                            png_bytes = composite_masked_inpaint_png(cur_req.init_image_b64, cur_req.mask_image_b64, png_bytes)
+                            if crop_meta:
+                                png_bytes = stitch_inpaint_crop(cur_req.init_image_b64, png_bytes, crop_meta)
+                            else:
+                                png_bytes = composite_masked_inpaint_png(
+                                    cur_req.init_image_b64,
+                                    cur_req.mask_image_b64,
+                                    png_bytes,
+                                    dilate_px=max(0, int(getattr(cur_req, "mask_dilate_px", 4))),
+                                    feather_px=max(0, int(getattr(cur_req, "mask_blur_px", 10))),
+                                )
+
+                    out_w, out_h = int(cur_req.width), int(cur_req.height)
+                    with contextlib.suppress(Exception):
+                        import io as _io
+                        from PIL import Image as _Image
+                        with _Image.open(_io.BytesIO(png_bytes)) as _pim:
+                            out_w, out_h = _pim.size
 
                     actual_steps = info.get("actual_steps")
                     ec_skipped = info.get("easycache_skipped")
@@ -1128,8 +1193,8 @@ class RuntimeManager:
                     item = GeneratedImage(
                         png_bytes=png_bytes,
                         seed=int(info.get("seed", cur_req.seed)),
-                        width=int(cur_req.width),
-                        height=int(cur_req.height),
+                        width=out_w,
+                        height=out_h,
                         elapsed_sec=float(info.get("elapsed_sec") or 0.0),
                         metadata={
                             "prompt": cur_req.prompt,

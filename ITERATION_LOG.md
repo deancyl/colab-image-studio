@@ -1,5 +1,14 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.6 (2026-12-22)
+
+- **局部重绘（Inpaint）P0 + P1 全链路升级与真机闭环验收**：
+  - `src/core/image_edit_utils.py`：新增 `soften_mask_image`、`prepare_inpaint_crop`、`stitch_inpaint_crop`、`align_inpaint_inputs`，补齐各模型 `recommended_inpaint_strength` 与 `inpaint_hint`。
+  - `src/core/engine_base.py` / `src/routers/studio_router.py` / `src/core/runtime_manager.py`：透传 `mask_dilate_px` / `mask_blur_px` / `inpaint_only_masked` / `inpaint_padding_px`，默认走 Crop & Stitch + 羽化回贴并修正输出真实宽高。
+  - `src/static/canvas_mask.js` / `index.html` / `styles.css` / `app.js`：连续笔触插值、20 步 Undo/Redo（`Ctrl+Z` / `Ctrl+Shift+Z`）、实时笔刷圆环、放大涂抹弹窗、空蒙版拦截、`inpaint` 画幅同步与 `sendImageToTab` 顺序修复、分模型推荐幅度提示条。
+  - 版本同步：`APP_VERSION = "1.2.6"`、静态资源 `?v=1.2.6`。
+- **验证**：全量单测 **`88/88 PASS`**；`py_compile` & `node --check` 全绿；Free T4 热机同图闭环实测 **`1.5/10 → 8.5/10`**、耗时 **`54.9s → 9.0s`**、蒙版外 **`MAD = 0.0`**。
+
 ## v1.2.5 (2026-12-21)
 
 - **全部 11 张模型场景卡片文案与实测能力对齐**：

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.5" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.6" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -174,8 +174,26 @@
                 <div class="inline-actions">
                   <label class="mini-slider">笔刷 <input type="range" id="brushSize" min="8" max="96" value="32" /></label>
                   <button class="btn xs ghost" id="btnMaskEraser" type="button">橡皮擦: 关</button>
+                  <button class="btn xs ghost" id="btnMaskUndo" type="button" title="Ctrl+Z" disabled>撤销</button>
+                  <button class="btn xs ghost" id="btnMaskRedo" type="button" title="Ctrl+Shift+Z" disabled>重做</button>
+                  <button class="btn xs ghost" id="btnMaskZoom" type="button">放大涂抹</button>
                   <button class="btn xs ghost" id="btnClearMask" type="button">清空涂抹</button>
                 </div>
+              </div>
+              <div class="mask-toolbar inpaint-opts-bar mt-8">
+                <label class="inline-check" title="只裁切蒙版周围区域重绘后再羽化贴回原图，细节更清晰且不易错位">
+                  <input type="checkbox" id="chkInpaintOnlyMasked" checked />
+                  <span>仅重绘蒙版区域（防错位·推荐）</span>
+                </label>
+                <div class="inline-actions">
+                  <label class="mini-slider" title="蒙版边缘柔和过渡，消除硬接缝">羽化 <input type="range" id="inpaintBlurSlider" min="0" max="24" value="10" /> <span id="inpaintBlurVal">10px</span></label>
+                  <label class="mini-slider" title="略微向外扩展选区，避免残留原轮廓边">扩张 <input type="range" id="inpaintDilateSlider" min="0" max="16" value="4" /> <span id="inpaintDilateVal">4px</span></label>
+                </div>
+              </div>
+              <div id="inpaintHintBar" class="opt-note hidden mt-8" role="status" aria-live="polite">
+                <span id="inpaintHintText"></span>
+                <button class="btn xs primary hidden" id="btnApplyInpaintStrength" type="button">设为推荐幅度</button>
+                <button class="btn xs ghost hidden" id="btnInpaintSwitchEdit" type="button">切到指令改图</button>
               </div>
               <div id="pretintBar" class="mask-toolbar mt-8">
                 <span>🎨 一键衣服/物品换色（自动抠图）</span>
@@ -208,9 +226,10 @@
                 </div>
               </div>
               <div id="pretintStatusBar" class="opt-note hidden mt-8" role="status" aria-live="polite"></div>
-              <div class="canvas-stage">
+              <div class="canvas-stage" id="mainCanvasStage">
                 <canvas id="baseCanvas"></canvas>
                 <canvas id="maskCanvas"></canvas>
+                <div id="brushCursor" class="brush-cursor"></div>
               </div>
             </div>
           </div>
@@ -819,10 +838,29 @@
     </div>
   </dialog>
 
+  <dialog id="maskZoomDialog" class="modal mask-zoom-dialog">
+    <div class="mask-toolbar mb-8">
+      <strong>放大精准涂抹蒙版</strong>
+      <div class="inline-actions">
+        <label class="mini-slider">笔刷 <input type="range" id="zoomBrushSize" min="8" max="96" value="32" /></label>
+        <button class="btn xs ghost" id="btnZoomEraser" type="button">橡皮擦: 关</button>
+        <button class="btn xs ghost" id="btnZoomUndo" type="button" disabled>撤销</button>
+        <button class="btn xs ghost" id="btnZoomRedo" type="button" disabled>重做</button>
+        <button class="btn xs ghost" id="btnZoomClear" type="button">清空</button>
+        <button class="btn xs primary" id="btnZoomDone" type="button">完成并同步</button>
+      </div>
+    </div>
+    <div class="canvas-stage zoom-stage">
+      <canvas id="zoomBaseCanvas"></canvas>
+      <canvas id="zoomMaskCanvas"></canvas>
+      <div id="zoomBrushCursor" class="brush-cursor"></div>
+    </div>
+  </dialog>
+
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.5"></script>
-  <script src="/static/poster_overlay.js?v=1.2.5"></script>
-  <script src="/static/app.js?v=1.2.5"></script>
+  <script src="/static/canvas_mask.js?v=1.2.6"></script>
+  <script src="/static/poster_overlay.js?v=1.2.6"></script>
+  <script src="/static/app.js?v=1.2.6"></script>
 </body>
 </html>

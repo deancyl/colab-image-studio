@@ -183,11 +183,22 @@ input[type="range"] { width: 100%; accent-color: var(--primary); cursor: pointer
 .mini-slider { display: inline-flex; align-items: center; gap: 6px; }
 .mini-slider input { width: 80px; }
 .canvas-stage {
-  position: relative; width: 100%; max-height: 320px; overflow: auto;
+  position: relative; width: fit-content; max-width: 100%; max-height: 440px; overflow: auto; margin: 0 auto;
   border: 1px solid var(--border); border-radius: 6px; background: #000;
 }
 .canvas-stage canvas { display: block; max-width: 100%; }
-#maskCanvas { position: absolute; left: 0; top: 0; opacity: 0.55; cursor: crosshair; }
+#maskCanvas, #zoomMaskCanvas { position: absolute; left: 0; top: 0; opacity: 0.55; cursor: none; touch-action: none; }
+.brush-cursor {
+  position: absolute; pointer-events: none; display: none; border-radius: 50%;
+  border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75);
+  transform: translate(-50%, -50%); z-index: 5;
+}
+.brush-cursor.is-eraser { border-style: dashed; border-color: #f87171; }
+.inpaint-opts-bar { padding: 6px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); }
+.inline-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 11.5px; color: var(--text); }
+.mask-zoom-dialog { width: min(92vw, 960px); max-width: 960px; }
+.mask-zoom-dialog .zoom-stage { max-height: 74vh; }
+.mb-8 { margin-bottom: 8px; }
 
 /* 右侧：大号暖橙生成按钮 + 大图预览舞台 */
 .generate-btn {

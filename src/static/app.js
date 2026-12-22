@@ -75,6 +75,8 @@
     currentStageItem: null,
     lastSeed: -1,
     maskPainter: null,
+    zoomMaskPainter: null,
+    inpaintRecStrength: null,
     qualityPreset: "balanced",
     loginFlowId: "",
     loginAuthUrl: "",
@@ -802,6 +804,48 @@
     }
   }
 
+  function getRecommendedInpaintStrength(sc) {
+    const sid = String((sc && sc.id) || "").toLowerCase();
+    if (sid === "cyberrealistic-xl-nsfw") return 0.48;
+    if (sid === "moss-image-sft-turbo") return 0.50;
+    if (sid === "illustrious-xl-uncensored") return 0.55;
+    if (sid === "moss-image-sft") return 0.55;
+    if (sid === "qwen-image-21-turbo-uncensored") return 0.55;
+    return 0.50;
+  }
+
+  function updateInpaintHintBar() {
+    const bar = $("inpaintHintBar");
+    const txt = $("inpaintHintText");
+    const btnStr = $("btnApplyInpaintStrength");
+    const btnEdit = $("btnInpaintSwitchEdit");
+    if (!bar || !txt) return;
+    if (state.activeTab !== "inpaint") {
+      bar.classList.add("hidden");
+      return;
+    }
+    const sc = getActiveRuntimeScenario();
+    const recStr = getRecommendedInpaintStrength(sc);
+    state.inpaintRecStrength = recStr;
+    const canEdit = Boolean(sc && sc.capabilities && sc.capabilities.edit);
+    const sid = String((sc && sc.id) || "");
+    bar.classList.remove("hidden");
+    if (canEdit) {
+      txt.textContent = `💡 当前 [${sc.title}] 支持免蒙版「指令改图」，改形态/姿势/衣物更稳不易错位；若坚持涂抹重绘，推荐幅度 ${recStr.toFixed(2)}。`;
+      if (btnEdit) btnEdit.classList.remove("hidden");
+    } else if (sid === "moss-image-sft-turbo") {
+      txt.textContent = `💡 MOSS Turbo 为蒸馏模型（CFG 1.0），高幅度易出接缝或重复五官：推荐幅度 ${recStr.toFixed(2)}，提示词请说明保留周边物体不变；大改形态建议切到「指令改图」。`;
+      if (btnEdit) btnEdit.classList.remove("hidden");
+    } else {
+      txt.textContent = `💡 当前 [${sc ? sc.title : "模型"}] 局部重绘推荐幅度 ${recStr.toFixed(2)}（已默认开启局部裁切 + 羽化融合，防接缝与错位）。`;
+      if (btnEdit) btnEdit.classList.toggle("hidden", false);
+    }
+    if (btnStr) {
+      btnStr.classList.remove("hidden");
+      btnStr.textContent = `设为推荐幅度 (${recStr.toFixed(2)})`;
+    }
+  }
+
   function updateEditCompatibilityBanner() {
     const banner = $("editCompatBanner");
     const textEl = $("editCompatText");
@@ -809,8 +853,10 @@
     if (!banner || !textEl) return;
     if (state.activeTab !== "edit") {
       banner.classList.add("hidden");
+      updateInpaintHintBar();
       return;
     }
+    updateInpaintHintBar();
     const selSc = getSelectedScenario();
     const rt = state.runtimeStatus || {};
     const rtSc = rt.ready && rt.scenario_id ? state.scenarios.find((s) => s.id === rt.scenario_id) : null;
@@ -1122,6 +1168,7 @@
       toast(`已自动切换为「极速预编译（方案 1）」以运行 GGUF 场景 [${sc.title}]。`, "info", 3800);
     }
     refreshVramAssessment();
+    updateInpaintHintBar();
   }
 
   const PRIMARY_SCENARIO_ORDER = [
@@ -1307,7 +1354,7 @@
     $("initImgPreview").src = dataUrl;
     $("dropPlaceholder").classList.add("hidden");
     $("initImgPreview").classList.toggle("hidden", state.activeTab === "inpaint");
-    if (["edit", "img2img"].includes(state.activeTab)) {
+    if (["edit", "img2img", "inpaint"].includes(state.activeTab)) {
       const probeImg = new Image();
       probeImg.onload = () => {
         if (probeImg.naturalWidth > 0 && probeImg.naturalHeight > 0) {
@@ -1339,8 +1386,8 @@
 
   async function sendImageToTab(url, targetTab, parentId = "") {
     state.parentItemId = parentId || (state.currentStageItem && state.currentStageItem.url === url ? state.currentStageItem.id : "");
-    await loadInitImageFromUrl(url);
     switchTab(targetTab);
+    await loadInitImageFromUrl(url);
   }
 
   // ==================== 右侧实时大图舞台 ====================
@@ -2204,11 +2251,20 @@
       body.init_image_b64 = state.initImageB64;
       if (state.parentItemId) body.parent_id = state.parentItemId;
       if (mode === "inpaint") {
+        const hasMask = Boolean(state.pretintMaskB64) || (state.maskPainter && state.maskPainter.hasMaskPixels());
+        if (!hasMask) {
+          toast("请先用画笔涂抹要重绘的区域，或点击「一键换色预览」。", "warn", 4200);
+          return;
+        }
         if (state.pretintMaskB64) {
           body.mask_image_b64 = state.pretintMaskB64;
         } else if (state.maskPainter) {
           body.mask_image_b64 = state.maskPainter.exportMaskBase64();
         }
+        body.inpaint_only_masked = $("chkInpaintOnlyMasked") ? Boolean($("chkInpaintOnlyMasked").checked) : true;
+        body.mask_blur_px = $("inpaintBlurSlider") ? parseInt($("inpaintBlurSlider").value || "10", 10) : 10;
+        body.mask_dilate_px = $("inpaintDilateSlider") ? parseInt($("inpaintDilateSlider").value || "4", 10) : 4;
+        body.inpaint_padding_px = 48;
       }
     }
 
@@ -2409,7 +2465,25 @@
 
   // ==================== 初始化 ====================
   async function init() {
-    state.maskPainter = new window.MaskPainter($("baseCanvas"), $("maskCanvas"));
+    state.maskPainter = new window.MaskPainter($("baseCanvas"), $("maskCanvas"), {
+      cursorEl: $("brushCursor"),
+      onHistoryChange: (canU, canR) => {
+        if ($("btnMaskUndo")) $("btnMaskUndo").disabled = !canU;
+        if ($("btnMaskRedo")) $("btnMaskRedo").disabled = !canR;
+      },
+      onMaskChange: () => {
+        state.pretintMaskB64 = null;
+      },
+    });
+    if ($("zoomBaseCanvas") && $("zoomMaskCanvas")) {
+      state.zoomMaskPainter = new window.MaskPainter($("zoomBaseCanvas"), $("zoomMaskCanvas"), {
+        cursorEl: $("zoomBrushCursor"),
+        onHistoryChange: (canU, canR) => {
+          if ($("btnZoomUndo")) $("btnZoomUndo").disabled = !canU;
+          if ($("btnZoomRedo")) $("btnZoomRedo").disabled = !canR;
+        },
+      });
+    }
 
     const boot = await api("/api/bootstrap");
     state.config = boot.config || {};
@@ -2736,13 +2810,93 @@
       if (state.maskPainter) { state.maskPainter.clearMask(); state.maskPainter.hasImage = false; }
     };
 
-    // 蒙版画笔
-    $("brushSize").oninput = (e) => { if (state.maskPainter) state.maskPainter.brushSize = parseInt(e.target.value, 10); };
+    // 蒙版画笔与局部重绘选项
+    $("brushSize").oninput = (e) => {
+      const sz = parseInt(e.target.value, 10);
+      if (state.maskPainter) state.maskPainter.brushSize = sz;
+      if (state.zoomMaskPainter) state.zoomMaskPainter.brushSize = sz;
+      if ($("zoomBrushSize")) $("zoomBrushSize").value = String(sz);
+    };
     $("btnMaskEraser").onclick = () => {
       if (!state.maskPainter) return;
       state.maskPainter.eraser = !state.maskPainter.eraser;
       $("btnMaskEraser").textContent = `橡皮擦: ${state.maskPainter.eraser ? "开" : "关"}`;
     };
+    if ($("btnMaskUndo")) $("btnMaskUndo").onclick = () => state.maskPainter && state.maskPainter.undo();
+    if ($("btnMaskRedo")) $("btnMaskRedo").onclick = () => state.maskPainter && state.maskPainter.redo();
+    if ($("inpaintBlurSlider")) {
+      $("inpaintBlurSlider").oninput = (e) => { if ($("inpaintBlurVal")) $("inpaintBlurVal").textContent = `${e.target.value}px`; };
+    }
+    if ($("inpaintDilateSlider")) {
+      $("inpaintDilateSlider").oninput = (e) => { if ($("inpaintDilateVal")) $("inpaintDilateVal").textContent = `${e.target.value}px`; };
+    }
+    if ($("btnApplyInpaintStrength")) {
+      $("btnApplyInpaintStrength").onclick = () => {
+        const val = state.inpaintRecStrength != null ? state.inpaintRecStrength : 0.50;
+        if ($("strengthSlider")) $("strengthSlider").value = String(val);
+        if ($("strengthVal")) $("strengthVal").textContent = Number(val).toFixed(2);
+        toast(`已将重绘幅度设为推荐值 ${Number(val).toFixed(2)}。`, "ok", 2200);
+      };
+    }
+    if ($("btnInpaintSwitchEdit")) {
+      $("btnInpaintSwitchEdit").onclick = () => switchTab("edit");
+    }
+    if ($("btnMaskZoom") && $("maskZoomDialog") && state.zoomMaskPainter) {
+      $("btnMaskZoom").onclick = async () => {
+        if (!state.initImageDataUrl || !state.maskPainter) {
+          toast("请先上传底图后再放大涂抹。", "warn", 2400);
+          return;
+        }
+        await state.zoomMaskPainter.loadDataUrl(state.initImageDataUrl);
+        const curMaskUrl = state.maskPainter.exportMaskDataUrl();
+        if (curMaskUrl) await state.zoomMaskPainter.loadMaskDataUrl(curMaskUrl);
+        state.zoomMaskPainter.brushSize = state.maskPainter.brushSize;
+        state.zoomMaskPainter.eraser = state.maskPainter.eraser;
+        if ($("zoomBrushSize")) $("zoomBrushSize").value = String(state.maskPainter.brushSize);
+        if ($("btnZoomEraser")) $("btnZoomEraser").textContent = `橡皮擦: ${state.zoomMaskPainter.eraser ? "开" : "关"}`;
+        $("maskZoomDialog").showModal();
+      };
+      if ($("zoomBrushSize")) {
+        $("zoomBrushSize").oninput = (e) => {
+          const sz = parseInt(e.target.value, 10);
+          state.zoomMaskPainter.brushSize = sz;
+          if (state.maskPainter) state.maskPainter.brushSize = sz;
+          if ($("brushSize")) $("brushSize").value = String(sz);
+        };
+      }
+      if ($("btnZoomEraser")) {
+        $("btnZoomEraser").onclick = () => {
+          state.zoomMaskPainter.eraser = !state.zoomMaskPainter.eraser;
+          $("btnZoomEraser").textContent = `橡皮擦: ${state.zoomMaskPainter.eraser ? "开" : "关"}`;
+        };
+      }
+      if ($("btnZoomUndo")) $("btnZoomUndo").onclick = () => state.zoomMaskPainter.undo();
+      if ($("btnZoomRedo")) $("btnZoomRedo").onclick = () => state.zoomMaskPainter.redo();
+      if ($("btnZoomClear")) $("btnZoomClear").onclick = () => state.zoomMaskPainter.clearMask();
+      if ($("btnZoomDone")) {
+        $("btnZoomDone").onclick = async () => {
+          const zUrl = state.zoomMaskPainter.exportMaskDataUrl();
+          if (zUrl && state.maskPainter) {
+            state.pretintMaskB64 = null;
+            await state.maskPainter.loadMaskDataUrl(zUrl);
+          }
+          $("maskZoomDialog").close();
+        };
+      }
+    }
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (e) => {
+        if (state.activeTab !== "inpaint") return;
+        if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
+        const tag = (e.target && e.target.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea") return;
+        const activePainter = ($("maskZoomDialog") && $("maskZoomDialog").open && state.zoomMaskPainter) ? state.zoomMaskPainter : state.maskPainter;
+        if (!activePainter) return;
+        e.preventDefault();
+        if (e.shiftKey) activePainter.redo();
+        else activePainter.undo();
+      });
+    }
     $("btnClearMask").onclick = () => {
       state.pretintMaskB64 = null;
       if (state.maskPainter) state.maskPainter.clearMask();
@@ -2800,7 +2954,7 @@
               await state.maskPainter.loadDataUrl(pretintUrl);
             }
             if (typeof state.maskPainter.loadMaskDataUrl === "function") {
-              await state.maskPainter.loadMaskDataUrl(maskUrl);
+              await state.maskPainter.loadMaskDataUrl(maskUrl, false);
             }
           }
           const recStr = res.recommended && res.recommended.recommended_strength ? res.recommended.recommended_strength : 0.48;

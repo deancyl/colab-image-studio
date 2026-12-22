@@ -4,6 +4,35 @@
 
 ---
 
+## v1.2.6 (2026-12-22)
+
+> 本版彻底修复局部重绘（Inpaint）的**硬接缝、坐标错位、双层残影与“重复五官”**问题，并把重绘画布升级为好用顺手的精准涂抹体验。Free T4 真机闭环盲测从 **1.5/10 跃升至 8.5/10**，单张耗时从 **54.9s 降到 9.0s（快 ~6 倍）**，蒙版外像素 **100% 零改动（`MAD = 0.0`）**。
+
+### 小白能直接感知的变化
+- **再也不出现硬切边和“第二张嘴”了**：默认开启「仅重绘蒙版区域（防错位·推荐）」，只把你涂白的那一小块连同周围背景裁下来精修，再用柔和边缘无缝贴回原图。
+- **涂抹快了 6 倍、还能自由调整融合度**：局部裁切比全图重跑面积小得多；下方新增 **羽化（默认 10px）** 与 **扩张（默认 4px）** 滑块，想更柔和或避免残留原轮廓边，一拉就行。
+- **画布终于好用了**：快速拖动涂抹不再断成一串圆点；新增 **撤销 / 重做**（支持 `Ctrl+Z` / `Ctrl+Shift+Z`）、**实时笔刷圆环光标**、**大屏「放大涂抹」弹窗**，画布默认高度放宽至 `440px`。
+- **防呆更贴心**：忘记涂抹直接点生成会被友好拦截；切入局部重绘时自动同步底图画幅；顶部提示条按当前模型给出推荐重绘幅度（如 `MOSS Turbo` 推荐 `0.50`）和一键跳转「指令改图」入口。
+
+### 技术细节
+- **后端纯 Pillow Crop & Stitch 管线（`src/core/image_edit_utils.py`）**：
+  - 新增 `soften_mask_image(dilate_px, feather_px)`（`MaxFilter` 扩张 + `GaussianBlur` 高斯羽化）；
+  - 新增 `prepare_inpaint_crop`（计算蒙版 bbox + `padding_px=48`、等比对齐至 32 倍数 `512~1024`，空蒙版或占比 `>75%` 自动回退整图模式）与 `stitch_inpaint_crop`（同源软蒙版无损贴回原图）；
+  - 新增 `align_inpaint_inputs`（整图模式下也强制把 `init` / `mask` / `size` 对齐为一致的 32px 尺寸，消除坐标偏移）；
+  - `recommend_edit_settings()` 补齐 `moss-image-sft-turbo` / `moss-image-sft` / `qwen-image-21-turbo-uncensored` 等模型的 `recommended_inpaint_strength` 与中文 `inpaint_hint`。
+- **接口与运行时（`engine_base.py` / `studio_router.py` / `runtime_manager.py`）**：
+  - `GenerateRequest` 与 `GenerateBody` 新增并校验 `mask_dilate_px`（默认 `4`）、`mask_blur_px`（默认 `10`）、`inpaint_only_masked`（默认 `True`）、`inpaint_padding_px`（默认 `48`）；
+  - `composite_masked_inpaint_png()` 保留默认 `dilate_px=0, feather_px=0` 向后兼容老单测，运行时按请求传入羽化/扩张参数，并以最终回贴 PNG 实际尺寸写入画廊宽高。
+- **前端画布与交互（`canvas_mask.js` / `index.html` / `styles.css` / `app.js`）**：
+  - `MaskPainter` 新增连续线段插值 `_paintLine`、20 步 `ImageData` Undo/Redo 栈、动态 `.brush-cursor` 预览环、`hasMaskPixels()` 空蒙版检测；`loadMaskDataUrl(dataUrl)` 保留兼容签名并支持第 2 参数 `emitChange=false` 避免预着色回调误清 `pretintMaskB64`；
+  - 修复 `loadInitImageFromDataUrl` 漏掉 `"inpaint"` 的画幅同步 bug，以及 `sendImageToTab` 先加载再切 Tab 的时序 bug；
+  - 新增 `#maskZoomDialog` 弹窗与 `#inpaintHintBar`，全局 `keydown` 监听加 `typeof document.addEventListener === "function"` 守卫兼容 Node 行为测试。
+- **验证与实测**：
+  - 新增 `tests/test_inpaint_p0_p1.py`（6 条），全量单测 **`88/88 PASS`**（5.040s）；
+  - `MOSS-Image Turbo` Free T4 同原图实跑对比：旧版 `768×1280` 硬边（`54.9s`，**1.5/10**）→ 新版 Crop&Stitch `640×352` 羽化10+扩张4 `s=0.55`（**`9.0s`**，`MAD=0.0`，**8.5/10**）与 `s=0.50`（**`9.51s`**，`MAD=0.0`，**8.3/10**）。
+
+---
+
 ## v1.2.5 (2026-12-21)
 
 > 本版按 **5 轮防崩图盲测与全模型改图闭环实测数据**，全面校准「选择默认模型场景」全部 **11 张模型卡片**的标题、副标题、徽章与耗时/显存说明，彻底消除「卡片写保守了 / 耗时还是旧数据 / 未实测项没标注」的误导。

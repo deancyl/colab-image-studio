@@ -32,6 +32,10 @@ class GenerateRequest:
     strength: float = 0.75
     init_image_b64: Optional[str] = None
     mask_image_b64: Optional[str] = None
+    mask_dilate_px: int = 4
+    mask_blur_px: int = 10
+    inpaint_only_masked: bool = True
+    inpaint_padding_px: int = 48
     loras: List[LoraSpec] = field(default_factory=list)
     mode: str = "txt2img"  # txt2img | img2img | inpaint | edit | comfy_workflow
     comfy_workflow: Optional[Dict[str, Any]] = None
