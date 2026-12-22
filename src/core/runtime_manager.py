@@ -10,6 +10,7 @@ import json
 import random
 import secrets
 import tempfile
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -198,6 +199,103 @@ def _extract_marked_json(stdout_text: str, marker: str) -> Optional[Dict[str, An
                 if isinstance(parsed, dict):
                     return parsed
     return None
+
+
+def build_lora_ensure_script(loras: List[Any], *, port: int = 8088) -> str:
+    """Build remote Python script to safely download HuggingFace LoRAs and restart sd-server if new."""
+    from urllib.parse import urlparse as _urlparse
+    try:
+        from .engine_base import sanitize_lora_filename as _sanitize
+    except (ImportError, ValueError):
+        from core.engine_base import sanitize_lora_filename as _sanitize  # type: ignore
+
+    safe_port = max(1, min(int(port or 8088), 65535))
+    safe_entries: List[Dict[str, str]] = []
+    for item in loras or []:
+        url = str(getattr(item, "url", "") or "").strip()
+        raw_name = str(getattr(item, "name", "") or "").strip()
+        if not url or not raw_name:
+            continue
+        parsed = _urlparse(url)
+        if parsed.scheme != "https" or (parsed.netloc or "").lower() != "huggingface.co":
+            continue
+        safe_name = _sanitize(raw_name)
+        if not safe_name:
+            continue
+        safe_entries.append({"filename": safe_name, "url": url})
+    if not safe_entries:
+        return ""
+    entries_json = json.dumps(safe_entries, ensure_ascii=False)
+    return textwrap.dedent(f"""\
+        import json, os, shutil, subprocess, time, urllib.request
+        from pathlib import Path
+
+        ldir = Path("/content/colab_image_studio/loras")
+        ldir.mkdir(parents=True, exist_ok=True)
+        entries = json.loads({entries_json!r})
+        downloaded = []
+        for e in entries:
+            dst = (ldir / e["filename"]).resolve()
+            if not dst.is_relative_to(ldir.resolve()):
+                continue
+            if not dst.exists() or dst.stat().st_size < 100000:
+                req = urllib.request.Request(e["url"], headers={{"User-Agent": "Mozilla/5.0"}})
+                tmp = dst.with_suffix(".tmp")
+                with urllib.request.urlopen(req, timeout=240) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f, length=1024 * 1024)
+                tmp.replace(dst)
+                downloaded.append(dst.name)
+        restarted = True
+        log_tail = ""
+        if downloaded:
+            restarted = False
+            print("NEEDS_RESTART", downloaded, flush=True)
+            pid, cmd, env = None, None, None
+            proc_root = Path("/proc")
+            if proc_root.is_dir():
+                for pdir in proc_root.iterdir():
+                    if not pdir.name.isdigit():
+                        continue
+                    try:
+                        raw_cmd = (pdir / "cmdline").read_bytes()
+                        parts = [x.decode("utf-8", errors="surrogateescape") for x in raw_cmd.split(b"\\x00") if x]
+                        if parts and any(Path(tok).name == "sd-server" for tok in parts[:2]):
+                            pid, cmd = pdir.name, parts
+                            try:
+                                raw_env = (pdir / "environ").read_bytes()
+                                env = {{}}
+                                for entry in raw_env.split(b"\\x00"):
+                                    if b"=" in entry:
+                                        k, v = entry.split(b"=", 1)
+                                        env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
+                            except Exception:
+                                env = dict(os.environ)
+                            break
+                    except Exception:
+                        continue
+            if pid and cmd:
+                subprocess.run(["kill", pid])
+                for _ in range(10):
+                    if not Path(f"/proc/{{pid}}").exists():
+                        break
+                    time.sleep(0.5)
+                log_f = open("/content/colab_image_studio/sd_server.log", "a")
+                subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+                for _ in range(45):
+                    time.sleep(2)
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:{safe_port}/v1/models", timeout=3) as hr:
+                            if hr.status == 200:
+                                restarted = True
+                                break
+                    except Exception:
+                        pass
+            if not restarted:
+                lp = Path("/content/colab_image_studio/sd_server.log")
+                if lp.is_file():
+                    log_tail = "\\n".join(lp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+        print("LORA_ENSURE_RESULT:" + json.dumps({{"ok": bool(restarted), "downloaded": downloaded, "restarted": bool(restarted), "log_tail": log_tail}}, ensure_ascii=False))
+    """)
 
 
 class RuntimeManager:
@@ -1074,6 +1172,22 @@ class RuntimeManager:
             self._generating = True
             self.mark_activity()
             try:
+                if (st.get("engine") or "sd-cpp") == "sd-cpp" and getattr(req, "loras", None):
+                    lora_script = build_lora_ensure_script(req.loras, port=int(self.cfg.get("sd_server_port") or 8088))
+                    if lora_script:
+                        try:
+                            self.append_log("正在校验/按需下载 LoRA 权重（新增文件会自动重启 sd-server 索引）...")
+                            lr = self.adapter.exec_code(
+                                account=str(st.get("account")),
+                                session_name=str(st.get("session_name") or "image-studio"),
+                                code=lora_script,
+                                timeout_sec=300,
+                            )
+                            lout = str(lr.get("stdout") or "")
+                            if "NEEDS_RESTART" in lout:
+                                self.append_log("已下载新 LoRA 并完成 sd-server 索引重启。")
+                        except Exception as exc:
+                            self.append_log(f"警告：自动下载 LoRA 失败，将继续尝试生成：{exc}")
                 for idx in range(count):
                     cur_req = GenerateRequest(**req.__dict__)
                     if cur_req.seed >= 0 and idx > 0:

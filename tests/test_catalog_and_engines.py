@@ -53,8 +53,9 @@ class TestCatalogAndEngines(unittest.TestCase):
             steps=20,
         )
         code = engine.build_generate_code(req, {"sd_server_port": 8088}, "/tmp/out.png")
-        self.assertIn("<lora:detail_xl:0.75>", code)
-        self.assertIn("http://127.0.0.1:8088/v1/images/generations", code)
+        self.assertIn('"path": "detail_xl.safetensors"', code)
+        self.assertIn('"multiplier": 0.75', code)
+        self.assertIn("http://127.0.0.1:8088/sdcpp/v1/img_gen", code)
 
     def test_comfy_workflow_validation(self) -> None:
         with self.assertRaises(ValueError):

@@ -167,7 +167,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.9"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"

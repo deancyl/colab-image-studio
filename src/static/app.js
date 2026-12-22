@@ -492,6 +492,13 @@
       if (!quiet) toast(`已切换至 ${payload.ratio}（${payload.width}×${payload.height}）。`, "ok", 2600);
       return true;
     }
+    if (action === "expand_ahegao_safe" && payload && payload.needle && payload.replacement) {
+      captureGuardUndoSnapshot("已展开「阿黑颜」为具体五官描写（防涂黑）");
+      promptEl.value = String(promptEl.value || "").replaceAll(String(payload.needle), String(payload.replacement));
+      renderPromptGuard();
+      if (!quiet) toast("已展开「阿黑颜」为具体五官描写，避免全身涂黑（可撤销）。", "ok", 3200);
+      return true;
+    }
     if (action === "append_limb_anchor" && payload && payload.anchorText) {
       const cur = promptEl.value.trim();
       if (!cur || LIMB_ANCHOR_RE.test(cur)) return false;
@@ -629,6 +636,7 @@
         remove_negated_anatomy: "一键移除",
         apply_aspect_ratio: it.payload && it.payload.ratio ? `切至 ${it.payload.ratio}` : "切画幅",
         append_limb_anchor: "补防多肢句",
+        expand_ahegao_safe: "一键展开防涂黑",
         optimize_to_english: "一键转英文",
         clear_negative: "一键清空",
         replace_sdxl_negative: "换英文防崩词",
@@ -980,9 +988,9 @@
       };
       if (titles[tab]) $("imgInputTitle").textContent = titles[tab];
       const phMap = {
-        inpaint: "拖入或选择图片 → 想换颜色直接点下面「一键换色」，想局部重画就用画笔涂白",
-        edit: "拖入或选择图片，用中文直接说想怎么改（如“把裙子改成酒红色，背景换成夜晚雨街”）",
-        img2img: "拖入或选择参考图，调低「重绘幅度」保留原构图，调高则更自由发挥",
+        inpaint: "拖入、选择或直接 Ctrl+V 粘贴图片 → 想换颜色直接点下面「一键换色」，想局部重画就用画笔涂白",
+        edit: "拖入、选择或直接 Ctrl+V 粘贴图片，用中文直接说想怎么改（如“把裙子改成酒红色，背景换成夜晚雨街”）",
+        img2img: "拖入、选择或直接 Ctrl+V 粘贴参考图，调低「重绘幅度」保留原构图，调高则更自由发挥",
       };
       if (phMap[tab] && $("dropPlaceholder")) $("dropPlaceholder").textContent = phMap[tab];
       if (tab === "inpaint" && state.initImageDataUrl && state.maskPainter && !state.maskPainter.hasImage) {
@@ -2059,9 +2067,10 @@
   }
 
   // ==================== LoRA ====================
-  function addLoraRow(name = "", weight = 0.8) {
+  function addLoraRow(name = "", weight = 0.8, url = "") {
     const row = document.createElement("div");
     row.className = "lora-row";
+    if (url) row.dataset.url = String(url);
     const inpName = document.createElement("input");
     inpName.type = "text";
     inpName.placeholder = "LoRA 文件名（不含 .safetensors）";
@@ -2085,9 +2094,28 @@
     return [...document.querySelectorAll("#loraList .lora-row")]
       .map((row) => {
         const inputs = row.querySelectorAll("input");
-        return { name: inputs[0].value.trim(), weight: parseFloat(inputs[1].value || "0.8") };
+        const item = { name: inputs[0].value.trim(), weight: parseFloat(inputs[1].value || "0.8") };
+        if (row.dataset && row.dataset.url) item.url = row.dataset.url;
+        return item;
       })
       .filter((x) => x.name);
+  }
+
+  function populateCuratedLoras(list) {
+    state.curatedLoras = Array.isArray(list) ? list : [];
+    const sel = $("curatedLoraSelect");
+    if (!sel) return;
+    sel.innerHTML = "";
+    const ph = document.createElement("option");
+    ph.value = "";
+    ph.textContent = "选择精选免 Key NSFW / 姿势 LoRA...";
+    sel.appendChild(ph);
+    state.curatedLoras.forEach((item, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `${item.title} (推荐权重 ${item.weight})`;
+      sel.appendChild(opt);
+    });
   }
 
   // ==================== 部署与生图操作 ====================
@@ -2488,6 +2516,7 @@
     const boot = await api("/api/bootstrap");
     state.config = boot.config || {};
     state.scenarios = boot.scenarios || [];
+    populateCuratedLoras(boot.curated_loras || []);
     state.defaultScenarioId = boot.default_scenario_id || "qwen-image-21-turbo-uncensored";
     state.freeGpus = boot.free_gpus || ["T4"];
     state.proGpus = boot.pro_gpus || ["L4", "T4", "G4", "A100", "H100"];
@@ -2796,6 +2825,37 @@
         handleFile(e.dataTransfer.files[0]);
       }
     };
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("paste", (e) => {
+        const cd = e && e.clipboardData;
+        if (!cd) return;
+        let imgFile = null;
+        if (cd.items && cd.items.length) {
+          for (let i = 0; i < cd.items.length; i++) {
+            const it = cd.items[i];
+            if (it && it.kind === "file" && String(it.type || "").startsWith("image/")) {
+              imgFile = typeof it.getAsFile === "function" ? it.getAsFile() : null;
+              if (imgFile) break;
+            }
+          }
+        }
+        if (!imgFile && cd.files && cd.files.length) {
+          for (let i = 0; i < cd.files.length; i++) {
+            const f = cd.files[i];
+            if (f && String(f.type || "").startsWith("image/")) {
+              imgFile = f;
+              break;
+            }
+          }
+        }
+        if (!imgFile) return;
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        const isEditTab = ["img2img", "inpaint", "edit"].includes(state.activeTab);
+        if (!isEditTab) switchTab("edit");
+        handleFile(imgFile);
+        toast(isEditTab ? "已从剪贴板载入底图。" : "已从剪贴板载入图片并切换至「指令改图」。", "ok", 2600);
+      });
+    }
     $("btnClearInitImg").onclick = () => {
       state.initImageB64 = null;
       state.initImageDataUrl = null;
@@ -3086,6 +3146,22 @@
     $("btnGenerate").onclick = () => handleGenerate();
     $("btnRunComfyJson").onclick = () => handleGenerate("comfy_workflow");
     $("btnAddLora").onclick = () => addLoraRow();
+    if ($("btnAddCuratedLora")) {
+      $("btnAddCuratedLora").onclick = () => {
+        const sel = $("curatedLoraSelect");
+        const idx = sel && sel.value !== "" ? parseInt(sel.value, 10) : -1;
+        const item = (state.curatedLoras || [])[idx];
+        if (!item) return toast("请先在下拉框选择一个精选 LoRA。", "warn", 2400);
+        addLoraRow(item.name, item.weight, item.url || "");
+        const negEl = $("negPromptInput");
+        if (item.recommended_negative && negEl && !negEl.value.includes("hair ornament")) {
+          negEl.value = negEl.value.trim()
+            ? `${negEl.value.trim()}, ${item.recommended_negative}`
+            : item.recommended_negative;
+        }
+        toast(`已填入 ${item.title}（权重 ${item.weight}，生图时将自动下载并重启索引）。`, "ok", 3600);
+      };
+    }
     $("btnRefreshAccounts").onclick = () => refreshAccounts(true);
     $("btnRefreshGallery").onclick = () => fetchFilteredGallery();
     if ($("gallerySearchInput")) {

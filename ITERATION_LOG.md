@@ -1,5 +1,15 @@
 # Iteration Log — Colab Image Studio
 
+## v1.2.9 (2026-12-23)
+
+- **剪贴板 `Ctrl+V` 贴图改图 + 真 `img2img` 解锁 + 全路径结构化 LoRA + `RouWei 0.8 Epsilon` + 12 模型全量闭环审计**：
+  - `src/static/app.js` / `index.html`：新增全局 `paste` 监听（纯文本不拦截、非改图页自动切 `edit`、改图页原地载入），更新占位提示；新增 `#curatedLoraSelect` 与 `#btnAddCuratedLora` 一键填入；接入 `expand_ahegao_safe` 安全展开按钮。
+  - `src/core/engine_base.py` / `engine_sdcpp.py`：新增 `sanitize_lora_filename()`；统一无 mask `img2img`（非 `qwen-image-2.1`）与带 LoRA 的 `txt2img` 走异步 `POST /sdcpp/v1/img_gen` + 嵌套 `sample_params` + 结构化 `lora`；修复 `IMAGE_GEN_RESULT:`/`remote_path`/纯字符串 `AttributeError`，对齐 `EasyCache`/`Spectrum` 正则并显式输出 `SD_SERVER_LOG_TAIL`。
+  - `src/core/runtime_manager.py` / `studio_router.py`：新增 `build_lora_ensure_script(port=...)`（HF 白名单、防穿越、流式下载、`/proc` 枚举保留环境变量安全重启 `sd-server`、失败必返 `ok: false`）；暴露 `GET /api/loras/curated` 与 `bootstrap.curated_loras`。
+  - `src/core/model_catalog.py` / `prompt_guard.py` / `prompt_optimizer.py`：新增 `rouwei-08-epsilon`（修复 `dpmpp2m -> dpm++2m` 静默降级、移除弃用 `lowres`）与 `CURATED_LORAS`（补正向 `uncensored` 与去码/去污染负向词）；新增 `ahegao_black_char_risk` 与 `code_rank` 排序；同步 `APP_VERSION = "1.2.9"` / `?v=1.2.9`。
+  - `scripts/eval_bench.py`：新增纯 Pillow 量化评测 CLI（两两 `MAD`、锐度/下半锐度、肤色亮度偏移、裁切率与 `--assert-min-mad` 硬门禁）。
+- **验证**：全量单测 **`100/100 PASS`**；`node --check` PASS；Free T4 5 项闭环探针全绿（`restarted: true`、`s=0.45/0.68/0.75 → 13/20/22` 步、`MAD(s45,s75)=29.46`、`MAD(s75,s68_lora)=17.13`）；完成全部 12 模型预设（9 个成功、2 个 Gated VAE 部署失败、1 个缺 Civitai Key 阻塞）23 张高清原图预审与量化评测。
+
 ## v1.2.6 (2026-12-22)
 
 - **局部重绘（Inpaint）P0 + P1 全链路升级与真机闭环验收**：

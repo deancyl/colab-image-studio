@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.6" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.9" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -165,7 +165,7 @@
 
           <div id="dropZone" class="drop-zone">
             <div id="dropPlaceholder" class="drop-placeholder">
-              点击右上角选择图片，或直接将图片拖到此处（也可从右侧生成图一键「发送」过来）
+              点击右上角选择图片、直接拖到此处，或按 Ctrl+V 粘贴剪贴板图片（也可从右侧生成图一键「发送」过来）
             </div>
             <img id="initImgPreview" class="init-preview hidden" alt="参考底图" />
             <div id="maskCanvasWrap" class="mask-wrap hidden">
@@ -338,8 +338,14 @@
               </div>
 
               <div class="card-head mt-8">
-                <span class="muted-text">LoRA 权重挂载（存放于 Drive `ColabImageStudio/loras/`）</span>
+                <span class="muted-text">LoRA 权重挂载（存放于 Drive `ColabImageStudio/loras/`，支持 HuggingFace 免 Key 自动拉取）</span>
                 <button class="btn xs ghost" id="btnAddLora" type="button">+ 添加 LoRA</button>
+              </div>
+              <div class="inline-actions mt-4">
+                <select id="curatedLoraSelect" class="select-sm">
+                  <option value="">选择精选免 Key NSFW / 姿势 LoRA...</option>
+                </select>
+                <button class="btn xs ghost" id="btnAddCuratedLora" type="button">一键填入</button>
               </div>
               <div id="loraList" class="lora-list"></div>
             </div>
@@ -859,8 +865,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.6"></script>
-  <script src="/static/poster_overlay.js?v=1.2.6"></script>
-  <script src="/static/app.js?v=1.2.6"></script>
+  <script src="/static/canvas_mask.js?v=1.2.9"></script>
+  <script src="/static/poster_overlay.js?v=1.2.9"></script>
+  <script src="/static/app.js?v=1.2.9"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.2.6-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.2.9-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -18,21 +18,22 @@
 - **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务；T4 显存充足时默认全 GPU 常驻提速 2~3 倍，内置真实采样器切换（`Euler a` / `DPM++ 2M Karras` 等）、`clip_skip` 以及**突破 77-token 截断的分块长提示词与 `(词:1.3)` 加权解析**。
 - **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，零公网隧道风控，支持导入标准 `workflow_api.json` 执行复杂工作流。
 
-### 2. 全场景模型生态（6 主力推荐 + 5 折叠旧版兼容 · Free T4 精确核算）
-严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`）。界面默认展示 **6 张主力推荐卡片（3×2 整齐网格，唯一 `★` 首选）**，并将 5 套旧版/重叠预设收进可折叠的 **「更多 / 旧版兼容模型」** 抽屉，同时支持自由自定义权重源（HuggingFace / Civitai）：
+### 2. 全场景模型生态（7 主力推荐 + 5 折叠旧版兼容 · Free T4 精确核算）
+严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`）。界面默认展示 **7 张主力推荐卡片**，并将 5 套旧版/重叠预设收进可折叠的 **「更多 / 旧版兼容模型」** 抽屉，同时支持自由自定义权重源（HuggingFace / Civitai）及精选免 Key LoRA 一键挂载：
 
 | 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 推荐步数 |
 | :--- | :--- | :--- | :--- | :--- |
-| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 8.50/10（文生图）· 9.2/10（免蒙版改图 ~59s）**；官方 `--sigmas qwen-image-2.1-turbo`（备选 `res_2s`） | 8 步 |
-| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 9.00/10（~40s，hands 10/10）· 9.0/10（HSV 预着色重绘）**；`sgm_uniform / fs=3.5` | 10 步 |
-| **主力** | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | **实测 ~174s 文生图 / ~185s 改图（需 CPU 卸载）**；免 LoRA 写实成人、高密度日英 UI 改图 `8.5` | 25 步 |
-| **主力** | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 预计 ~25–35s/张（768×1024 · 8 步 CFG 1.0）；专修 NSFW 解剖与原版画风 | 8 步 |
-| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 8.67/10（~33s）· 9.0/10（HSV 预着色重绘 ~19.7s）**；`euler_a / CFG 4.5` 单程保留毛孔 | 32 步 |
-| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **实测 8.67/10（~45s，hands 10/10）· 7.0/10（HSV 预着色重绘）**；`euler_a + beta / CFG 4.5 / clip_skip=2` | 28 步 |
-| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测 8.00/10（Spectrum 加速 ~83s，提速 31%–44%）**；`sgm_uniform / fs=4.0 / CFG 2.5` | 20 步 |
-| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | T4 CPU 卸载下极慢（>5m/张）；日常改图强烈建议改用 `Qwen-Image-2.1 Turbo` | 20 步 |
-| 折叠兼容 | **Z-Image-Turbo 6B** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | 预计 ~12–20s/张（1024²） | 8 步 |
-| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (GGUF Q4_K_M)` | 预计 ~14–25s/张（1024²） | 12 步 |
+| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 8.50/10（文生图）· 9.2/10（改图 ~59–71s）· 局部改表情最无痕（`~56s`）** | 8 步 |
+| **主力** | **RouWei 0.8 Epsilon** | `Minthy/RouWei-0.8`（`rouwei_080_epsilon_fp16.safetensors`，免 Key） | **实测锐度第一（`50.75`）· `~63s`（`i2i s=0.80`）/ `~96s`（`t2i`）**；`dpm++2m + karras / CFG 5.5` | 32 步 |
+| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 9.00/10（~40–69s）· 9.0/10（HSV 预着色重绘）**；`sgm_uniform / fs=3.5` | 10 步 |
+| **主力** | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | **实测 2.5D 质感巅峰（~180s 文生图/改图，需 CPU 卸载）**；高保真写实成人与日英 UI 改图 | 25 步 |
+| **主力** | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 预计 ~25–35s/张（768×1024 · 8 步 CFG 1.0）；专修 NSFW 解剖（缺 Key 暂未实测） | 8 步 |
+| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 8.67/10（~33s）· 9.0/10（HSV 预着色重绘 ~19.7s）**；偏欧美真人摄影风格 | 32 步 |
+| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **实测 8.67/10（~45–71s）· 纯 2D 显式动作首选（`s=0.80 dpm++2m/karras`）** | 28 步 |
+| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测 `t2i` 细腻但慢（`~167s`）· Spectrum 加速 `~83s`** | 20 步 |
+| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 实测 `282s` 且易退化为噪点素描；改图请改用 `Qwen-Image-2.1 Turbo` | 20 步 |
+| 折叠兼容 | **Z-Image-Turbo 6B** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | ⚠️ 依赖 HF Gated `FLUX.1-schnell/ae.safetensors`（无 `HF_TOKEN` 部署失败） | 8 步 |
+| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (GGUF Q4_K_M)` | ⚠️ 依赖 HF Gated `FLUX.1-schnell/ae.safetensors`（无 `HF_TOKEN` 部署失败） | 12 步 |
 | 折叠兼容 | **Qwen-Image-Edit (旧版)** | `Qwen-Image-Edit (GGUF Q4_K_M)` | 预计 ~25–45s/张（1024² · 需 CPU 卸载） | 16 步 |
 
 ### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家

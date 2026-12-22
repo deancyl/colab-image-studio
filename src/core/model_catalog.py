@@ -428,7 +428,73 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "default_negative": "worst quality, low quality, normal quality, lowres, bad anatomy, bad hands, missing fingers, extra digits, fewer digits, fused fingers, cropped hand, bent wrist, extra limbs, comic panel, 4koma, blurry, watermark, text, signature, jpeg artifacts",
         "capabilities": {"txt2img": True, "img2img": True, "inpaint": True, "edit": False, "lora": True},
     },
+    {
+        "id": "rouwei-08-epsilon",
+        "tier": "primary",
+        "title": "RouWei 0.8 Epsilon",
+        "subtitle": "2.5D 细腻插画 · 零水印 · 无审查 NSFW",
+        "family": "sdxl",
+        "engine": "sd-cpp",
+        "prompt_lang": "english_clip",
+        "recommended": False,
+        "uncensored": True,
+        "badges": ["2.5D 细腻", "无审查 NSFW", "零水印", "免 Key"],
+        "estimated_vram_gib": 7.2,
+        "t4_eta_text": "实测 ~70–95s / 张 (832×1472 dpm++2m 32步) / ~45s (768×1344)",
+        "default_width": 832,
+        "default_height": 1472,
+        "default_steps": 32,
+        "default_cfg": 5.5,
+        "default_sampler": "dpm++2m",
+        "default_scheduler": "karras",
+        "clip_skip": 2,
+        "offload_to_cpu": False,
+        "diffusion_fa": True,
+        "model_spec": {
+            "mode": "checkpoint",
+            "checkpoint_repo": "Minthy/RouWei-0.8",
+            "checkpoint_file": "rouwei_080_epsilon_fp16.safetensors",
+            "checkpoint_url": "",
+        },
+        "default_negative": "bad anatomy, bad hands, extra digits, blurry, flat color, flat shading, plastic skin, watermark, text, monochrome, hair ornament, cross, flower hair ornament, hairclip, censored, mosaic censoring, bar censor, pixelated, blurry genitals, jpeg artifacts",
+        "capabilities": {"txt2img": True, "img2img": True, "inpaint": True, "edit": False, "lora": True},
+    },
 ]
+
+
+CURATED_LORAS: List[Dict[str, Any]] = [
+    {
+        "name": "tentacle_pit_restrained_v2_Illustrious",
+        "title": "触手坑紧缚 v2 (Illustrious / RouWei)",
+        "family": "sdxl",
+        "weight": 0.68,
+        "url": "https://huggingface.co/nashikone/iroiroLoRA/resolve/main/Illustrious-XL-v0.1/T/tentacle_pit_restrained_v2_Illustrious.safetensors",
+        "trigger_tags": "uncensored, tentacles, tentacle pit, restrained, bondage",
+        "recommended_negative": "hair ornament, cross, flower hair ornament, hairclip, censored, mosaic censoring, bar censor, pixelated, blurry genitals",
+    },
+    {
+        "name": "breast_squeeze_tentacles_v2_Illustrious",
+        "title": "触手挤压胸部 v2 (Illustrious / RouWei)",
+        "family": "sdxl",
+        "weight": 0.60,
+        "url": "https://huggingface.co/nashikone/iroiroLoRA/resolve/main/Illustrious-XL-v0.1/B/breast_squeeze_tentacles_v2_Illustrious.safetensors",
+        "trigger_tags": "uncensored, tentacles, breast squeeze",
+        "recommended_negative": "censored, mosaic censoring, bar censor, pixelated, blurry genitals",
+    },
+    {
+        "name": "female_orgasm_outstretched_legs_v1_Illustrious",
+        "title": "高潮伸腿姿态 v1 (Illustrious / RouWei)",
+        "family": "sdxl",
+        "weight": 0.65,
+        "url": "https://huggingface.co/nashikone/iroiroLoRA/resolve/main/Illustrious-XL-v0.1/F/female_orgasm_outstretched_legs_v1_Illustrious.safetensors",
+        "trigger_tags": "uncensored, orgasm, outstretched legs, trembling",
+        "recommended_negative": "censored, mosaic censoring, bar censor, pixelated, blurry genitals",
+    },
+]
+
+
+def list_curated_loras() -> List[Dict[str, Any]]:
+    return [dict(item) for item in CURATED_LORAS]
 
 
 DEFAULT_SCENARIO_ID = "qwen-image-21-turbo-uncensored"

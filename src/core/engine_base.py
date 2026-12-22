@@ -3,8 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 import textwrap
 from typing import Any, Dict, List, Optional
+
+
+def sanitize_lora_filename(raw_name: str) -> str:
+    """Return a safe `<name>.safetensors` basename or empty string if unsafe."""
+    name = str(raw_name or "").strip()
+    if not name or ".." in name or "/" in name or "\\" in name:
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    if not cleaned:
+        return ""
+    if not cleaned.lower().endswith(".safetensors"):
+        cleaned = f"{cleaned}.safetensors"
+    return cleaned
 
 
 @dataclass

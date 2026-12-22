@@ -7,10 +7,10 @@ import textwrap
 from typing import Any, Dict, List
 
 try:
-    from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code
+    from .engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code, sanitize_lora_filename
     from .remote_drive_helper import get_drive_rest_client_code
 except (ImportError, ValueError):
-    from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code  # type: ignore
+    from core.engine_base import GenerateRequest, ImageEngineAdapter, build_common_health_probe_code, sanitize_lora_filename  # type: ignore
     from core.remote_drive_helper import get_drive_rest_client_code  # type: ignore
 
 ALLOWED_SAMPLERS = frozenset({
@@ -584,12 +584,25 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
         port = int(plan.get("sd_server_port") or 8088)
         sampler = req.sampler if req.sampler in ALLOWED_SAMPLERS else "euler"
-        prompt_text = req.prompt
-        for lora in req.loras:
-            tag = f"<lora:{lora.name}:{lora.weight:.2f}>"
-            if tag not in prompt_text:
-                prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
         use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
+        use_native_img_gen = (
+            req.mode in {"txt2img", "img2img"}
+            and not req.mask_image_b64
+            and (
+                (req.mode == "img2img" and bool(req.init_image_b64) and str(plan.get("family") or "").strip().lower() not in {"qwen-image-2.1"})
+                or (req.mode == "txt2img" and bool(req.loras))
+            )
+        )
+        prompt_text = req.prompt
+        structured_loras: List[Dict[str, Any]] = []
+        for lora in req.loras:
+            safe_fn = sanitize_lora_filename(lora.name)
+            if safe_fn:
+                structured_loras.append({"path": safe_fn, "multiplier": float(lora.weight)})
+            if not use_native_img_gen:
+                tag = f"<lora:{lora.name}:{lora.weight:.2f}>"
+                if tag not in prompt_text:
+                    prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
         edit_lora_name = str((plan.get("model_spec") or {}).get("edit_lora_name") or "").strip()
         if req.mode == "edit" and use_edits and edit_lora_name and f"<lora:{edit_lora_name}:" not in prompt_text:
             prompt_text = f"{prompt_text} <lora:{edit_lora_name}:1.0>" if prompt_text else f"<lora:{edit_lora_name}:1.0>"
@@ -612,6 +625,127 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         if use_edits:
             extra_args["strength"] = float(req.strength)
         prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"
+
+        if use_native_img_gen:
+            req_w = max(32, (int(req.width) // 32) * 32)
+            req_h = max(32, (int(req.height) // 32) * 32)
+            sample_params: Dict[str, Any] = {
+                "sample_steps": int(req.steps),
+                "sample_method": sampler,
+                "guidance": {"txt_cfg": float(req.cfg_scale)},
+            }
+            if req_sched:
+                sample_params["scheduler"] = req_sched
+            native_payload: Dict[str, Any] = {
+                "prompt": prompt_text,
+                "negative_prompt": req.negative_prompt or "",
+                "width": req_w,
+                "height": req_h,
+                "seed": int(req.seed),
+                "output_format": "png",
+                "sample_params": sample_params,
+            }
+            if req.mode == "img2img" and req.init_image_b64:
+                native_payload["init_image"] = req.init_image_b64
+                native_payload["strength"] = float(req.strength)
+            if req_clip_skip is not None and int(req_clip_skip) >= 1:
+                native_payload["clip_skip"] = int(req_clip_skip)
+            if structured_loras:
+                native_payload["lora"] = structured_loras
+            payload_json = json.dumps(native_payload, ensure_ascii=False)
+            return textwrap.dedent(f"""\
+                import base64, json, re, time, urllib.error, urllib.request
+                from pathlib import Path
+
+                t0 = time.time()
+                out = Path({remote_out_path!r})
+                out.parent.mkdir(parents=True, exist_ok=True)
+                for _old in out.parent.glob("out_*.png"):
+                    try:
+                        if time.time() - _old.stat().st_mtime > 180:
+                            _old.unlink()
+                    except Exception:
+                        pass
+                log_file = Path("/content/colab_image_studio/sd_server.log")
+                log_start = log_file.stat().st_size if log_file.is_file() else 0
+
+                def _tail_log(n=40):
+                    if not log_file.is_file():
+                        return "(sd_server.log missing)"
+                    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                    return "\\n".join(lines[-n:])
+
+                payload = json.loads({payload_json!r})
+                url = "http://127.0.0.1:{port}/sdcpp/v1/img_gen"
+                http_req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={{"Content-Type": "application/json"}},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(http_req, timeout=120) as resp:
+                        init_data = json.loads(resp.read().decode("utf-8"))
+                except Exception as exc:
+                    print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                    raise RuntimeError(f"sdcpp img_gen submit failed: {{exc}}")
+                b64_img = ""
+                if isinstance(init_data, dict) and init_data.get("poll_url"):
+                    poll_url = "http://127.0.0.1:{port}" + str(init_data["poll_url"])
+                    deadline = time.time() + 600
+                    while time.time() < deadline:
+                        time.sleep(2.0)
+                        print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
+                        with urllib.request.urlopen(poll_url, timeout=30) as pr:
+                            pdata = json.loads(pr.read().decode("utf-8"))
+                        st = str(pdata.get("status") or "").lower()
+                        if st in {{"done", "completed", "succeeded"}}:
+                            imgs = (pdata.get("result") or {{}}).get("images") or pdata.get("images") or []
+                            if imgs:
+                                item = imgs[0]
+                                b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
+                            break
+                        if st in {{"failed", "error", "cancelled"}}:
+                            print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                            raise RuntimeError(f"sdcpp img_gen failed: {{pdata}}")
+                elif isinstance(init_data, dict):
+                    imgs = init_data.get("images") or init_data.get("data") or []
+                    if imgs:
+                        item = imgs[0]
+                        b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
+                if not b64_img:
+                    print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                    raise RuntimeError(f"sdcpp img_gen returned no image: {{str(init_data)[:400]}}")
+                if b64_img.startswith("data:"):
+                    b64_img = b64_img.split(",", 1)[1]
+                out.write_bytes(base64.b64decode(b64_img))
+                actual_steps = None
+                ec_skipped = None
+                if log_file.is_file():
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                        lf.seek(log_start)
+                        delta = lf.read()
+                    ms = re.findall(r"\\|\\s*(\\d+)/(\\d+)\\s*-\\s*[\\d.]+\\s*(?:s/it|it/s)", delta)
+                    if ms:
+                        actual_steps = int(ms[-1][1])
+                    me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
+                    if me:
+                        ec_skipped = int(me.group(1))
+                    else:
+                        mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
+                        if mspec:
+                            ec_skipped = int(mspec.group(1))
+                print("IMAGE_GEN_RESULT:" + json.dumps({{
+                    "ok": True,
+                    "seed": int(payload.get("seed", -1)),
+                    "elapsed_sec": round(time.time() - t0, 2),
+                    "remote_path": str(out),
+                    "bytes": out.stat().st_size,
+                    "actual_steps": actual_steps,
+                    "easycache_skipped": ec_skipped,
+                    "endpoint": "/sdcpp/v1/img_gen",
+                }}, ensure_ascii=False))
+            """)
 
         if use_edits:
             req_w = max(32, (int(req.width) // 32) * 32)

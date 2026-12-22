@@ -4,6 +4,43 @@
 
 ---
 
+## v1.2.9 (2026-12-23)
+
+> 本版一次性打通了 **`Ctrl+V` 直接粘贴图片改图、真正的潜空间 `img2img`（解锁 `strength` 滑块）、全路径结构化 LoRA + 自动下载重启索引、「阿黑颜」防涂黑语义展开、全新 `RouWei 0.8 Epsilon` 主力预设，以及纯 Pillow 客观量化评测脚本 `scripts/eval_bench.py`**。
+> 并在 4 台免费 Colab T4 上完成了 **全部 12 个模型预设 × 全模式（`txt2img` / `img2img` / `inpaint` / `edit` / 结构化 `LoRA`）共 23 张高清原图的闭环实测**（零 Pro CCU 消耗，全量单测 **`100/100 PASS`**）。
+
+### 小白能直接感知的变化
+- **截图/复制图片后直接 `Ctrl+V` 粘贴就能改图**：无需先保存到桌面再拖进来；在「文生图 / 画廊 / 算力」页粘贴会自动跳到「指令改图」，已经在改图页则原地加载底图（纯文本粘贴完全不受影响）。
+- **重绘幅度滑块（`strength`）真正管用了**：以前 `img2img` 被底层接口强行塞成参考图，拉高幅度也没啥变化；现在接入了 `sd-server` 原生异步接口，实测 `s=0.45 / 0.68 / 0.75` 精确对应 `13 / 20 / 22` 步（`MAD(s45, s75) = 29.46`），`s=0.80` 终于能打破原图站姿。
+- **彻底解决「阿黑颜」把白皮女神涂黑毁容的问题**：实测 `Qwen-Image-2.1` / `NoctQ V4` / `MOSS` 会把「阿黑颜」里的「黑」字误解成全身涂黑。现在输入框会主动弹出高危提示，**一键展开为具体五官描写**（翻白眼、张嘴吐舌、双颊潮红、细密汗珠、迷离失神），冷白皮原图直接逆转为 2.5D CG 大片质感！
+- **新增主力模型 `RouWei 0.8 Epsilon` + 精选免 Key NSFW/姿势 LoRA 一键菜单**：
+  - `RouWei 0.8 Epsilon`（`832×1472`, `dpm++2m + karras`, `32 步`, `CFG 5.5`）在全部实测中拿下 **最高锐度（`50.75`）**，皮肤渐变细腻、零水印、零打码；
+  - LoRA 区新增 3 款已核验免 Key HuggingFace LoRA（一键填入权重、正向 `uncensored` 触发词与去码/去十字发饰负向词），生图时后台会自动下载并重启 `sd-server` 索引生效。
+- **模型实测避坑提醒更诚实**：全部 12 个模型真机跑完后，实锤 `z-image-turbo` 与 `flux2-klein-photo` 在无 `HF_TOKEN` 下因依赖 Gated VAE 会部署失败，`moss-image-edit` 慢且退化，`cyberrealistic-xl` 不适合二次元/动作改图。
+
+### 技术细节
+- **统一原生异步 `/sdcpp/v1/img_gen` 与结构化 LoRA（`src/core/engine_sdcpp.py` / `src/core/engine_base.py`）**：
+  - 新增共享 `sanitize_lora_filename()`，确保下载落盘文件名与请求 `lora[].path` 完全一致；
+  - 无 mask `img2img`（非 `qwen-image-2.1`）以及带 LoRA 的 `txt2img` 统一改走 `POST /sdcpp/v1/img_gen` + `poll_url` 轮询，按上游 `api.md` 传递嵌套 `sample_params: { sample_steps, sample_method, guidance: { txt_cfg }, scheduler }` 与结构化 `"lora": [{"path": ..., "multiplier": ...}]`，不再依赖被 Server API 忽略的 `<lora:...>` 内联文本；
+  - 修复 `IMAGE_GEN_RESULT:` 输出标记缺失、`remote_path` 字段名不一致、纯 base64 字符串触发 `item.get()` `AttributeError` 三个阻断 Bug；对齐 `EasyCache skipped` / `Spectrum` 日志正则，并在异常/超时时显式打印 `sd_server.log` 最近 40 行。
+- **LoRA 安全自动下载与 `/proc` 重启索引（`src/core/runtime_manager.py` / `src/routers/studio_router.py`）**：
+  - 新增 `build_lora_ensure_script(loras, port=...)`：严格限定 `https://huggingface.co/` 白名单与路径防穿越校验、流式分块写 `.tmp` 后原子 `replace`；
+  - 放弃脆弱的 `ps aux` 字符串切分，改为枚举 `/proc/*/cmdline` 与 `/proc/*/environ`（完整保留参数与 CUDA `LD_LIBRARY_PATH`）重启 `sd-server` 并按传入端口探活 `/v1/models`；失败时显式返回 `ok: false` + `log_tail`；
+  - 新增 `GET /api/loras/curated` 并在 `GET /api/bootstrap` 返回 `curated_loras`。
+- **模型目录与提示词守卫（`src/core/model_catalog.py` / `src/core/prompt_guard.py` / `src/core/prompt_optimizer.py`）**：
+  - 新增 `rouwei-08-epsilon`（修复此前 `default_sampler: "dpmpp2m"` 非法值静默降级为 `"euler"` 的 Bug，改为 `"dpm++2m"`，并按官方说明移除弃用词 `"lowres"`）；
+  - 新增 `CURATED_LORAS`（`tentacle_pit_restrained_v2_Illustrious` 等 3 项，均含正向 `uncensored` 与细化去码/去污染负向词）；
+  - `prompt_guard.py` 新增 `ahegao_black_char_risk`（含 `code_rank` 排序与 `expand_ahegao_safe` 前端一键展开），`prompt_optimizer.py` 同步 fallback 版本至 `1.2.9`。
+- **前端粘贴改图与 LoRA 快捷 UI（`src/static/app.js` / `src/static/index.html`）**：
+  - `document.addEventListener("paste", ...)` 智能识别剪贴板 `image/*` 文件（纯文本粘贴不受影响，非改图页自动切换至「指令改图」，改图页原地载入）；
+  - LoRA 区新增 `#curatedLoraSelect` 与 `#btnAddCuratedLora` 一键填入；静态资源版本与 `APP_VERSION` 同步升至 **`1.2.9`**。
+- **纯 Pillow 量化评测工具与闭环验证（`scripts/eval_bench.py` / `tests/`）**：
+  - 新增零 numpy 依赖的 `scripts/eval_bench.py`（输出两两 `MAD` 矩阵、`sharpness`、`bottom_center_sharpness`、`skin_luma_delta_pct`、高光/暗部裁切率与 `--assert-min-mad` 硬门禁退出码）；
+  - 新增 `tests/test_v128_img_gen_and_lora.py`、`tests/test_v129_contract_and_eval.py` 与 `test_clipboard_paste_image_handler_via_node`；全量回归 **`100/100 PASS`**；
+  - Free T4 活体闭环探针实测：`restarted: true`、`MAD(s45, s75) = 29.46`、`MAD(s75, s68_lora) = 17.13`；全 12 模型 23 张图完成预审归档（`hard_fails = []`；实锤 `z-image-turbo` / `flux2-klein-photo` 依赖 gated `black-forest-labs/FLUX.1-schnell/ae.safetensors`）。
+
+---
+
 ## v1.2.6 (2026-12-22)
 
 > 本版彻底修复局部重绘（Inpaint）的**硬接缝、坐标错位、双层残影与“重复五官”**问题，并把重绘画布升级为好用顺手的精准涂抹体验。Free T4 真机闭环盲测从 **1.5/10 跃升至 8.5/10**，单张耗时从 **54.9s 降到 9.0s（快 ~6 倍）**，蒙版外像素 **100% 零改动（`MAD = 0.0`）**。

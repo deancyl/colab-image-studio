@@ -28,6 +28,7 @@ try:
         assess_vram_fit,
         get_default_scenario_id,
         get_scenario,
+        list_curated_loras,
         list_scenarios,
     )
     from ..core.prompt_guard import analyze_prompt_risks
@@ -45,6 +46,7 @@ except (ImportError, ValueError):
         assess_vram_fit,
         get_default_scenario_id,
         get_scenario,
+        list_curated_loras,
         list_scenarios,
     )
     from core.prompt_guard import analyze_prompt_risks  # type: ignore
@@ -157,6 +159,7 @@ def build_studio_router(
             "ok": True,
             "config": _sanitize_config_for_ui(cfg),
             "scenarios": list_scenarios(),
+            "curated_loras": list_curated_loras(),
             "default_scenario_id": get_default_scenario_id(),
             "free_gpus": list(FREE_ALLOWED_GPUS),
             "pro_gpus": list(PRO_ALLOWED_GPUS),
@@ -167,6 +170,10 @@ def build_studio_router(
             "optimizer_styles": [{"id": k, "label": v["label"]} for k, v in STYLE_PRESETS.items()],
             "optimizer_shots": [{"id": k, "label": v["label"]} for k, v in SHOT_PRESETS.items()],
         }
+
+    @router.get("/api/loras/curated")
+    async def api_curated_loras() -> Dict[str, Any]:
+        return {"ok": True, "loras": list_curated_loras()}
 
     @router.get("/api/vram-assess")
     def api_vram_assess(estimated_gib: float = 7.8, gpu: str = "T4") -> Dict[str, Any]:

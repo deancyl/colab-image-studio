@@ -257,6 +257,21 @@ def analyze_prompt_risks(
             "payload": {},
         })
 
+    sc_family = str(sc.get("family") or "").lower()
+    if sc_family in {"qwen-image-2.1", "moss", "qwen"} and "阿黑颜" in pos_body:
+        safe_expr = "翻白眼、张嘴吐舌、双颊潮红、细密汗珠、迷离失神"
+        issues.append({
+            "code": "ahegao_black_char_risk",
+            "severity": "high",
+            "title": "「阿黑颜」含「黑」字易导致全身涂黑毁容",
+            "message": (
+                f"实测中文模型 [{sc.get('title') or sc.get('id') or sc_family}] 会把「阿黑颜」的「黑」字误解为皮肤/装甲涂黑。"
+                f"建议展开为具体五官描写：{safe_expr}"
+            ),
+            "action": "expand_ahegao_safe",
+            "payload": {"needle": "阿黑颜", "replacement": safe_expr},
+        })
+
     neg_risk = get_negative_risk(
         scenario=sc,
         negative_prompt=negative_prompt,
@@ -352,6 +367,7 @@ def analyze_prompt_risks(
         "nan_white_image_combo": -1,
         "inline_negative_block": 0,
         "negative_prompt_risk": 1,
+        "ahegao_black_char_risk": 2,
         "sdxl_cjk_prompt": 20,
         "nsfw_armor_priming": 21,
         "inline_negated_anatomy": 22,
