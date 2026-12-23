@@ -224,6 +224,8 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
         acct = str(params.get("account") or "").strip()
         sess_name = str(params.get("session_name") or f"image-studio-{_uuid.uuid4().hex[:6]}").strip()
         target_gpu = str(params.get("gpu") or "T4").strip().upper()
+        req_sess = str(params.get("require_session_name") or "").strip()
+        excl_sess = {str(x).strip() for x in (params.get("exclude_session_names") or []) if str(x).strip()}
         if not acct:
             return {"ok": True, "adopted": False}
 
@@ -237,10 +239,19 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
             hw = "CPU" if acc_val == "NONE" else acc_val.upper()
             if target_gpu and target_gpu not in hw and hw != "GPU":
                 continue
+            existing = by_ep.get(remote.endpoint)
+            if existing is not None:
+                ex_name = str(existing.session_name or "")
+                if ex_name in excl_sess:
+                    continue
+                if req_sess and ex_name != req_sess:
+                    continue
+            elif req_sess:
+                # Strict role isolation: never hijack an unrecognized/external assignment when requiring a named session
+                continue
             proxy = remote.runtime_proxy_info
             exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
-            if remote.endpoint in by_ep:
-                existing = by_ep[remote.endpoint]
+            if existing is not None:
                 existing.url = proxy.url
                 existing.token = proxy.token
                 existing.token_expires_at = exp_at

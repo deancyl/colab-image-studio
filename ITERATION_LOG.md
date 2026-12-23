@@ -1,5 +1,14 @@
 # Iteration Log — Colab Image Studio
 
+## v1.3.2 (2026-12-24)
+
+- **Flow 离线止血 + Free/Pro 分组常显修复 + 内置双卡无审查 LLM 导演（`Qwen4-35B-A3B Unbound v1.2`）**：
+  - **桥接隔离与扩容**（`bridge_worker_cli.py` / `bridge_adapter.py` / `main.py`）：`adopt_runtime()` 增加 `require_session_name` / `exclude_session_names`；`is_transport_error()` 补齐 `socket is already closed` 等断线重试；`max_workers` 4→6。
+  - **内置 LLM 副卡管理器**（`llm_sidecar_manager.py`）：动态复用同级 `colab-qwen4-gui` 的 `build_remote_worker_script()`（便携包优雅降级）；补齐精确 `download_patterns`（修复 `IQ2_M-Paired/` 误匹配，`47.84 → 23.77 GB`）；修复多行 `status.json` 解析静默吞错并放宽冷启通信重试；独立 `image-studio-llm` / `pending_pro_llm_sessions.json` / 忙态保护 / 主副卡账号互斥 / `shutdown()` 先于 `adapter.close()` 级联释放；关思考直连容器内 `8081` + 400 去字段重试。
+  - **离线止血与三源编译器**（`prompt_optimizer.py` / `runtime_manager.py` / `studio_router.py` / `gallery_store.py`）：修复 `_STRIKE_ACTION_RE` 误伤 `抽插/抽搐/抽泣`，拦截 `_EXPLICIT_NON_COMBAT_NSFW_RE` 打架模板与站桩锁，清理 CFG 1.0 正向否定废话，替换裸 `女奥特曼` 防双头；接入 `allow_llm`/`llm_source`/`sidecar_call_fn` 与 `flow_engine` 落盘；新增 `/api/llm-sidecar/*` 4 路由及 `probe_local` 并发探测 `18795`/`11434`/`1234`/`8080` + 同号冲突检测。
+  - **WebUI & 版本同步**（`index.html` / `app.js` / `styles.css` / `main.py` / `README.md`）：顶栏 `#topModeBadge` 与 `#llmSidecarPill`、账号池 Free/Pro 分组常显与独立勾选 `selected_accounts_free`/`selected_accounts_pro`、诚实 `#flowModeBadge` 与 `#btnFlowGotoLlm` / `#btnFlowLlmPreview`、默认展开 `#promptLlmDrawer`；`APP_VERSION = "1.3.2"` / `?v=1.3.2`。
+- **验证**：`py_compile` & `node --check` PASS；全量单测 **`143/143 PASS`**（`6.886s`，含新增 `test_flow_offline_and_llm_sidecar.py`）；1280×800 WebUI E2E **6/6 PASS**（0 错误）；双 Free T4 真机闭环（Free 副卡账号 `Qwen4 Unbound IQ2_M` 实测 **`22.9–25.6 tok/s`**、5/5 零拒答、`13737/15360 MiB`、`2.6/12.7 GB` RAM）：`p1` **`2.0 → 2.5 → 5.0/10`**（首次画出现实炮机互动）、`p2` **`1.5 → 6.5/10`**（消除双头+真翻白眼+吐血）、`p5` 橘猫 **`8.5/10`**（零人像串染）；Pro `L4`/`A100` 当时返回 `503` 无库存（0 CCU 消耗）；收尾 `FINAL ACTIVE RUNTIMES: count: 0`。
+
 ## v1.3.1 (2026-12-23)
 
 - **Flow 级全模型智能生图重构（对标 Google Flow / Nano Banana Pro）**：

@@ -96,9 +96,9 @@ class TestFlowPresetsMatrix(unittest.TestCase):
                     if raw == "女奥特曼被怪兽揍到翻白眼":
                         if lang == "bilingual_llm":
                             self.assertRegex(p, r"女|女性|女人", f"{sid} dropped female gender")
-                            self.assertRegex(p, r"无文字|无.*水印|无.*字幕|不出现文字|无乱码|无多余文字|无.*文字", f"{sid} missing anti-text")
+                            self.assertNotIn("避免出现无意义", p, f"{sid} leaked CFG1.0 negative prose")
                             self.assertRegex(p, r"单幅|完整画面|完整构图", f"{sid} missing single-frame")
-                            self.assertRegex(p, r"速度线|放射", f"{sid} missing anti-speedlines")
+                            self.assertNotIn("非漫画分镜", p, f"{sid} leaked CFG1.0 negative framing")
                             self.assertRegex(p, r"翻起|眼白|翻白眼", f"{sid} missing rolled-eyes detail")
                             self.assertRegex(p, r"接触|击打|重击|命中|击中", f"{sid} missing impact contact")
                         else:
@@ -123,7 +123,7 @@ class TestFlowPresetsMatrix(unittest.TestCase):
                         if raw == "赛博朋克黑猫在东京雨夜":
                             if lang == "bilingual_llm":
                                 self.assertIn("猫", p)
-                                self.assertRegex(p, r"无文字|无对话框与文字|无.*水印|乱码字母|无.*字幕|无多余文字|不出现")
+                                self.assertNotIn("避免出现无意义", p)
                             else:
                                 self.assertIn("cat", low_p)
                         else:

@@ -58,10 +58,10 @@ class TestFlowPromptCompiler(unittest.TestCase):
             if sc.get("prompt_lang") == "bilingual_llm":
                 self.assertEqual(res["negative_prompt"], "", f"{sc['id']} should keep empty negative")
                 self.assertIn("成年女性面容", res["prompt"], sc["id"])
-                self.assertIn("速度线", res["prompt"], sc["id"])
                 self.assertIn("物理击打接触", res["prompt"], sc["id"])
                 self.assertIn("瞳孔大幅向上翻起", res["prompt"], sc["id"])
-                self.assertIn("非悬空漂浮", res["prompt"].replace("绝非悬空漂浮", "非悬空漂浮"), sc["id"])
+                self.assertNotIn("绝非", res["prompt"], sc["id"])
+                self.assertNotIn("非漫画分镜", res["prompt"], sc["id"])
             else:
                 low_p = res["prompt"].lower()
                 low_n = res["negative_prompt"].lower()
@@ -197,7 +197,7 @@ class TestFlowPromptCompiler(unittest.TestCase):
 
         # Explicit helmet request respected (no unmasked override)
         res_helm = compile_flow_prompt("戴头盔的机甲战士在废墟战斗", scenario=moss)
-        self.assertNotIn("未戴遮挡脸部", res_helm["prompt"])
+        self.assertNotIn("清晰露脸", res_helm["prompt"])
 
     def test_flux2_and_cyberrealistic_photo_strategies(self) -> None:
         flux = get_scenario("flux2-klein-photo")

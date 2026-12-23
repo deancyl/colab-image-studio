@@ -50,6 +50,9 @@
     proGpus: ["L4", "T4", "G4", "A100", "H100"],
     singleShapeGpus: ["G4", "H100", "L4"],
     accounts: [],
+    selectedAccountsFree: null,
+    selectedAccountsPro: null,
+    llmSidecarStatus: { stage: "idle", ready: false, builder_available: false },
     selectedScenarioId: "qwen-image-21-turbo-uncensored",
     activeTab: "txt2img",
     editIntent: "",
@@ -1962,29 +1965,78 @@
     });
   }
 
-  // ==================== 账号池、OAuth 绑定与 Drive 前置权限引导 ====================
-  function renderAccounts() {
-    const box = $("accountList");
-    box.innerHTML = "";
-    if (!state.accounts.length) {
-      box.textContent = "未检测到已登录 Colab 账号，请点击右上角「+ 绑定账号」完成 Google 授权。";
+  // ==================== 账号池、Free/Pro 分组常显与独立勾选 ====================
+  function _isProTier(tier) {
+    return ["pro", "pro+", "pro_plus", "payg", "paid"].includes(String(tier || "").toLowerCase());
+  }
+
+  function _initAccountSelectionsFromConfig() {
+    const legacy = Array.isArray(state.config.selected_accounts) ? state.config.selected_accounts : [];
+    const cfgFree = Array.isArray(state.config.selected_accounts_free) ? state.config.selected_accounts_free : [];
+    const cfgPro = Array.isArray(state.config.selected_accounts_pro) ? state.config.selected_accounts_pro : [];
+    if (state.selectedAccountsFree === null) {
+      const freeInit = cfgFree.length ? cfgFree : legacy;
+      state.selectedAccountsFree = new Set(freeInit);
+    }
+    if (state.selectedAccountsPro === null) {
+      const proInit = cfgPro.length ? cfgPro : [];
+      state.selectedAccountsPro = new Set(proInit);
+    }
+  }
+
+  function _syncTopModeBadge() {
+    const badge = $("topModeBadge");
+    if (!badge) return;
+    const isPro = ($("modeSelect") && $("modeSelect").value) === "pro";
+    const gpu = ($("gpuSelect") && $("gpuSelect").value) || (isPro ? "L4" : "T4");
+    badge.textContent = isPro ? `💎 Pro ${gpu}` : "Free T4";
+    badge.classList.toggle("is-pro", isPro);
+  }
+
+  function _renderAccountGroup(container, titleText, items, { isProGroup, isActiveGroup, sidecarAcc }) {
+    const grp = document.createElement("div");
+    grp.className = `acc-group${isProGroup ? " is-pro-group" : ""}${isActiveGroup ? "" : " is-inactive"}`;
+    const head = document.createElement("div");
+    head.className = "acc-group-head";
+    const title = document.createElement("span");
+    title.className = "acc-group-title";
+    title.textContent = `${titleText} (${items.length})${isActiveGroup ? " · 当前生效" : ""}`;
+    head.appendChild(title);
+    if (!isActiveGroup && items.length > 0) {
+      const btnSw = document.createElement("button");
+      btnSw.type = "button";
+      btnSw.className = `btn xs ${isProGroup ? "warn" : "primary"}`;
+      btnSw.textContent = isProGroup ? "切换为 Pro 模式使用" : "切换为 Free 模式使用";
+      btnSw.onclick = () => {
+        $("modeSelect").value = isProGroup ? "pro" : "free";
+        populateGpus();
+        renderAccounts();
+        syncIdleMinutesInput();
+        _syncTopModeBadge();
+        toast(isProGroup ? "已切换为 Pro 模式（默认勾选首个 Pro 账号，不覆盖 Free 勾选）。" : "已切换为 Free 免费模式（严格隔离防误扣 CCU）。", "info", 3200);
+      };
+      head.appendChild(btnSw);
+    }
+    grp.appendChild(head);
+
+    const body = document.createElement("div");
+    body.className = "acc-group-items";
+    if (!items.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted-text";
+      empty.textContent = isProGroup ? "暂无 Pro 账号（可点右上角「+ 绑定账号」添加）" : "暂无 Free 免费账号";
+      body.appendChild(empty);
+      grp.appendChild(body);
+      container.appendChild(grp);
       return;
     }
-    const mode = $("modeSelect").value || "free";
-    const wantPro = mode === "pro";
-    const saved = new Set(state.config.selected_accounts || []);
-    const cdMap = {};
-    (state.runtimeStatus.cooldown_accounts || []).forEach((c) => {
-      cdMap[c.account] = c.remaining_sec;
-    });
-    let shown = 0;
-    state.accounts.forEach((acc, idx) => {
-      const name = typeof acc === "string" ? acc : (acc.name || acc.account || acc.email || `acc-${idx}`);
-      const rawTier = String((acc && acc.tier) || "").toLowerCase();
-      const isPro = ["pro", "pro+", "pro_plus", "payg", "paid"].includes(rawTier);
-      if (rawTier && wantPro !== isPro) return;
-      shown += 1;
 
+    const selSet = isProGroup ? state.selectedAccountsPro : state.selectedAccountsFree;
+    const cdMap = {};
+    (state.runtimeStatus.cooldown_accounts || []).forEach((c) => { cdMap[c.account] = c.remaining_sec; });
+
+    items.forEach(({ acc, name, rawTier }, idx) => {
+      const usedBySidecar = Boolean(sidecarAcc && sidecarAcc === name);
       const wrap = document.createElement("div");
       wrap.className = "acc-chip";
       const lbl = document.createElement("label");
@@ -1992,16 +2044,32 @@
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.value = name;
-      cb.dataset.tier = rawTier;
-      cb.checked = saved.size ? saved.has(name) : true;
+      cb.dataset.tier = rawTier || (isProGroup ? "pro" : "free");
+      cb.dataset.group = isProGroup ? "pro" : "free";
+      cb.disabled = !isActiveGroup || usedBySidecar;
+      if (isProGroup && selSet.size === 0 && items.length > 0 && idx === 0 && !usedBySidecar) {
+        selSet.add(name);
+      }
+      cb.checked = !usedBySidecar && (selSet.size ? selSet.has(name) : true);
+      cb.onchange = () => {
+        if (cb.checked) selSet.add(name);
+        else selSet.delete(name);
+      };
       const txt = document.createElement("span");
-      const tierLabel = rawTier ? rawTier.toUpperCase() : "FREE";
+      const tierLabel = (rawTier || (isProGroup ? "pro" : "free")).toUpperCase();
       const ccu = acc && typeof acc.ccu_balance === "number" ? ` · ${acc.ccu_balance.toFixed(1)} CCU` : "";
       const cdSec = cdMap[name];
       const cdLabel = cdSec ? ` · 冷却 ${Math.ceil(cdSec / 60)}m` : "";
       txt.textContent = `${name} (${tierLabel}${ccu}${cdLabel})`;
       lbl.append(cb, txt);
       wrap.appendChild(lbl);
+
+      if (usedBySidecar) {
+        const sb = document.createElement("span");
+        sb.className = "acc-sidecar-badge";
+        sb.textContent = "LLM 副卡占用中";
+        wrap.appendChild(sb);
+      }
 
       const rts = Array.isArray(acc && acc.active_runtimes) ? acc.active_runtimes : [];
       if (rts.length > 0) {
@@ -2067,13 +2135,111 @@
         }
       };
       wrap.append(btnDef, btnRm);
-      box.appendChild(wrap);
+      body.appendChild(wrap);
     });
-    if (shown === 0) {
-      box.textContent = wantPro
-        ? "当前账号池中没有 Pro 付费账号（已按 Free/Pro 严格隔离拦截，可点「+ 绑定账号」添加）。"
-        : "当前账号池中没有 Free 免费账号（已按 Free/Pro 严格隔离拦截，防误扣 CCU）。";
+    grp.appendChild(body);
+    container.appendChild(grp);
+  }
+
+  function renderAccounts() {
+    const box = $("accountList");
+    box.innerHTML = "";
+    _syncTopModeBadge();
+    if (!state.accounts.length) {
+      box.textContent = "未检测到已登录 Colab 账号，请点击右上角「+ 绑定账号」完成 Google 授权。";
+      return;
     }
+    _initAccountSelectionsFromConfig();
+    const mode = ($("modeSelect") && $("modeSelect").value) || "free";
+    const wantPro = mode === "pro";
+    const sidecarAcc = (state.llmSidecarStatus && state.llmSidecarStatus.ready) ? String(state.llmSidecarStatus.account || "") : "";
+
+    const freeItems = [];
+    const proItems = [];
+    state.accounts.forEach((acc, idx) => {
+      const name = typeof acc === "string" ? acc : (acc.name || acc.account || acc.email || `acc-${idx}`);
+      const rawTier = String((acc && acc.tier) || "").toLowerCase();
+      if (_isProTier(rawTier)) proItems.push({ acc, name, rawTier });
+      else freeItems.push({ acc, name, rawTier });
+    });
+
+    _renderAccountGroup(box, "🟢 Free 免费账号池", freeItems, { isProGroup: false, isActiveGroup: !wantPro, sidecarAcc });
+    _renderAccountGroup(box, "💎 Pro 付费账号池（含 CCU 余额）", proItems, { isProGroup: true, isActiveGroup: wantPro, sidecarAcc });
+    renderSidecarAccountSelect();
+  }
+
+  function renderSidecarAccountSelect() {
+    const sel = $("llmSidecarAccountSelect");
+    if (!sel) return;
+    const scMode = ($("llmSidecarModeSelect") && $("llmSidecarModeSelect").value) || "free";
+    const wantPro = scMode === "pro";
+    const imgAcc = (state.runtimeStatus && state.runtimeStatus.ready) ? String(state.runtimeStatus.account || "") : "";
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const matches = [];
+    state.accounts.forEach((acc, idx) => {
+      const name = typeof acc === "string" ? acc : (acc.name || acc.account || acc.email || `acc-${idx}`);
+      const rawTier = String((acc && acc.tier) || "").toLowerCase();
+      const isPro = _isProTier(rawTier);
+      if (wantPro !== isPro) return;
+      matches.push({ acc, name, rawTier });
+    });
+    if (!matches.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = wantPro ? "无可用 Pro 账号" : "无可用 Free 账号";
+      sel.appendChild(opt);
+      return;
+    }
+    matches.forEach(({ acc, name, rawTier }) => {
+      const opt = document.createElement("option");
+      opt.value = name;
+      const busy = imgAcc && imgAcc === name;
+      const ccu = (wantPro && typeof acc.ccu_balance === "number") ? ` · ${acc.ccu_balance.toFixed(1)} CCU` : "";
+      opt.textContent = `${name} (${(rawTier || scMode).toUpperCase()}${ccu})${busy ? " [主卡占用中]" : ""}`;
+      opt.disabled = busy;
+      sel.appendChild(opt);
+    });
+    if (prev && [...sel.options].some((o) => o.value === prev && !o.disabled)) {
+      sel.value = prev;
+    } else {
+      const firstOk = [...sel.options].find((o) => !o.disabled && o.value);
+      if (firstOk) sel.value = firstOk.value;
+    }
+  }
+
+  function renderLlmSidecarStatus(st) {
+    state.llmSidecarStatus = st || { stage: "idle", ready: false };
+    const pill = $("llmSidecarPill");
+    const txt = $("llmSidecarStatusText");
+    const btnStart = $("btnDeployLlmSidecar");
+    const btnStop = $("btnStopLlmSidecar");
+    const btnTest = $("btnTestLlmSidecar");
+    const ready = Boolean(st && st.ready);
+    const stage = String((st && st.stage) || "idle");
+    const busy = Boolean(stage && !["idle", "ready", "failed"].includes(stage));
+    if (pill) {
+      pill.classList.toggle("is-ready", ready);
+      pill.classList.toggle("is-busy", busy);
+      pill.classList.toggle("is-failed", stage === "failed");
+      if (ready) pill.textContent = `🧠 副卡在线 · ${st.gpu || "T4"} (${st.account || ""})`;
+      else if (busy) pill.textContent = `⏳ 副卡启动中 ${Number(st.progress || 0)}%`;
+      else if (stage === "failed") pill.textContent = "⚠️ 副卡失败";
+      else pill.textContent = "LLM 副卡: 待机";
+    }
+    if (txt) {
+      const tps = st && st.last_tps ? ` · ${st.last_tps} tok/s` : "";
+      const idle = (ready && st.idle_remaining_sec != null) ? ` · ${Math.ceil(st.idle_remaining_sec / 60)}m后自动释放` : "";
+      const availWarn = (st && st.builder_available === false) ? "（独立包未探测到 colab-qwen4-gui，请用 18795 或外部 API）" : "";
+      txt.textContent = `${(st && st.message) || "副卡待机"}${tps}${idle}${availWarn}`;
+    }
+    if (btnStart) {
+      btnStart.disabled = (st && st.builder_available === false) || busy;
+      btnStart.textContent = ready ? "重新部署副卡" : (busy ? "启动中..." : "启动 LLM 副卡");
+    }
+    if (btnStop) btnStop.classList.toggle("hidden", !(ready || busy || (st && st.pending_pro_count > 0)));
+    if (btnTest) btnTest.classList.toggle("hidden", !ready);
+    syncFlowToggleUI();
   }
 
   function openLoginDialog() {
@@ -2130,7 +2296,9 @@
   function getSelectedAccountsWithTiers() {
     const accounts = [];
     const tiers = {};
-    document.querySelectorAll("#accountList input[type=checkbox]:checked").forEach((el) => {
+    const mode = ($("modeSelect") && $("modeSelect").value) || "free";
+    const grp = mode === "pro" ? "pro" : "free";
+    document.querySelectorAll(`#accountList input[type=checkbox][data-group="${grp}"]:checked:not(:disabled)`).forEach((el) => {
       accounts.push(el.value);
       if (el.dataset.tier) tiers[el.value] = el.dataset.tier;
     });
@@ -2406,6 +2574,8 @@
     }
     if ($("gdFlowBadge")) {
       $("gdFlowBadge").classList.toggle("hidden", !isFlowEnhanced);
+      const fe = String(it.flow_engine || "");
+      $("gdFlowBadge").textContent = fe === "flow_llm_sidecar" ? "🧠 LLM 副卡导演" : (fe === "flow_llm" ? "🧠 LLM 导演" : (fe === "flow_offline_fallback" ? "🛡️ 降级离线防坑" : "🛡️ 离线防坑"));
     }
     $("gdPromptBox").textContent = hasDualTrack ? rawText : (actualText || "(无提示词)");
     const gdActualWrap = $("gdActualPromptWrap");
@@ -2992,6 +3162,9 @@
         state.lastLogSeq = res.logs.seq;
         appendLogsIncremental(res.logs.items);
       }
+      api("/api/llm-sidecar/status").then((sr) => {
+        if (sr && sr.status) renderLlmSidecarStatus(sr.status);
+      }).catch(() => {});
     } catch (_e) {}
   }
 
@@ -3080,6 +3253,20 @@
     });
   }
 
+  function _getActiveLlmDirectorLabel() {
+    const src = ($("llmSourceSelect") && $("llmSourceSelect").value) || state.config.llm_source || "auto";
+    if (src === "offline") return { ready: false, label: "仅离线防坑" };
+    const scReady = Boolean(state.llmSidecarStatus && state.llmSidecarStatus.ready);
+    const httpReady = Boolean($("promptLlmEnabledCheck") ? $("promptLlmEnabledCheck").checked : state.config.prompt_llm_enabled)
+      && Boolean(($("promptLlmBaseUrl") ? $("promptLlmBaseUrl").value.trim() : state.config.prompt_llm_base_url))
+      && Boolean(($("promptLlmModel") ? $("promptLlmModel").value.trim() : state.config.prompt_llm_model));
+    if (src === "sidecar") return scReady ? { ready: true, label: "LLM 副卡导演" } : { ready: false, label: "副卡未启 · 离线防坑" };
+    if (src === "gateway_18795" || src === "openai_api") return httpReady ? { ready: true, label: "LLM 导演" } : { ready: false, label: "API 未配 · 离线防坑" };
+    if (scReady) return { ready: true, label: "LLM 副卡导演" };
+    if (httpReady) return { ready: true, label: "LLM 导演" };
+    return { ready: false, label: "离线防坑 · 未接 LLM" };
+  }
+
   function syncFlowToggleUI() {
     const bar = $("flowEnhanceBar");
     const chk = $("flowAutoEnhanceCheck");
@@ -3087,12 +3274,17 @@
     const hint = $("flowPreviewHint");
     const lockBtn = $("btnFlowLockToInput");
     const lockDrawerBtn = $("btnFlowLockFromDrawer");
+    const gotoLlmBtn = $("btnFlowGotoLlm");
+    const llmPrevBtn = $("btnFlowLlmPreview");
     const isEditMode = ["img2img", "inpaint", "edit"].includes(state.activeTab);
+    const llmInfo = _getActiveLlmDirectorLabel();
     if (chk) chk.checked = Boolean(state.flowAutoEnhance);
     if (bar) {
       bar.classList.toggle("is-off", !state.flowAutoEnhance);
       bar.classList.toggle("is-edit-mode", isEditMode);
     }
+    if (gotoLlmBtn) gotoLlmBtn.classList.toggle("hidden", !state.flowAutoEnhance || llmInfo.ready || isEditMode);
+    if (llmPrevBtn) llmPrevBtn.classList.toggle("hidden", !state.flowAutoEnhance || !llmInfo.ready || isEditMode);
     if (badge) {
       if (!state.flowAutoEnhance) {
         badge.className = "flow-enhance-badge off";
@@ -3100,9 +3292,12 @@
       } else if (isEditMode) {
         badge.className = "flow-enhance-badge bypass";
         badge.textContent = "改图意图路由";
-      } else {
+      } else if (llmInfo.ready) {
         badge.className = "flow-enhance-badge on";
-        badge.textContent = "自动防崩";
+        badge.textContent = `🧠 ${llmInfo.label}`;
+      } else {
+        badge.className = "flow-enhance-badge warn";
+        badge.textContent = llmInfo.label;
       }
     }
     if (hint && !state.flowPreview) {
@@ -3110,8 +3305,10 @@
         hint.textContent = "已关闭自动扩写：点「开始生成」将原样直出你输入的文字。";
       } else if (isEditMode) {
         hint.textContent = "改图/重绘模式：默认尊重你的改图意图直通原指令，不乱加文生图模板。";
+      } else if (llmInfo.ready) {
+        hint.textContent = "已连接无审查 LLM 导演：点「开始生成」将忠实拆解任意语义；点「🤖 用 LLM 预览」可提前查看。";
       } else {
-        hint.textContent = "将自动补全画风/构图/动作/防乱码约束，保留原意（点击查看实际送模词）";
+        hint.textContent = "当前未接 LLM，仅做安全基础防坑（不乱套打架/站桩模板）；点「启用 LLM 导演」获真正语义理解。";
       }
     }
     const canLock = Boolean(state.flowPreview && state.flowPreview.applied && state.flowPreview.prompt);
@@ -3178,21 +3375,27 @@
         : `${reasonTxt}`;
     }
     if (badge && state.flowAutoEnhance) {
-      if (applied) {
+      const llmInfo = _getActiveLlmDirectorLabel();
+      if (data.llm_used) {
         badge.className = "flow-enhance-badge on";
-        badge.textContent = "将自动扩写";
+        badge.textContent = data.engine === "flow_llm_sidecar" ? "🧠 LLM 副卡导演" : "🧠 LLM 导演";
+      } else if (applied && !isEditMode) {
+        badge.className = llmInfo.ready ? "flow-enhance-badge on" : "flow-enhance-badge warn";
+        badge.textContent = llmInfo.ready ? `🧠 ${llmInfo.label}` : "离线防坑 · 未接 LLM";
       } else {
         badge.className = "flow-enhance-badge bypass";
         badge.textContent = isEditMode ? "改图意图路由" : "原样直通";
       }
     }
     if (meta) {
+      const engTag = data.engine === "flow_llm_sidecar" ? "🧠 副卡 LLM 导演" : (data.engine === "flow_llm" ? "🧠 LLM 导演" : (data.engine === "flow_offline_fallback" ? "🛡️ 降级离线防坑" : (applied ? "🛡️ 离线防坑（未调 LLM）" : "原样送模")));
+      const perf = data.llm_tps ? ` · ${data.llm_tps} tok/s` : "";
       const notesRaw = String(data.notes || "").trim();
       const notes = notesRaw && notesRaw !== reasonTxt && !notesRaw.includes(reasonTxt) && !(data.reason === "disabled" && notesRaw.includes("已关闭"))
         ? ` · ${notesRaw}`
         : "";
       const warns = Array.isArray(data.warnings) && data.warnings.length ? ` · ⚠️ ${data.warnings.join(" / ")}` : "";
-      meta.textContent = `${applied ? "✨ 实际将送给模型（Flow 扩写）" : "原样送模"}：${reasonTxt}${notes}${warns}`;
+      meta.textContent = `${engTag}${perf}：${reasonTxt}${notes}${warns}`;
     }
     if (promptBox) promptBox.textContent = data.prompt || data.raw_prompt || "";
     if (negWrap && negBox) {
@@ -3206,7 +3409,7 @@
     if (lockDrawerBtn) lockDrawerBtn.classList.toggle("hidden", !applied);
   }
 
-  async function fetchFlowPreview() {
+  async function fetchFlowPreview(allowLlm = false) {
     const promptEl = $("promptInput");
     const rawPrompt = promptEl ? promptEl.value : "";
     if (!rawPrompt.trim()) {
@@ -3227,6 +3430,8 @@
           mode: state.activeTab || "txt2img",
           edit_intent: ["img2img", "inpaint", "edit"].includes(state.activeTab) ? (state.editIntent || "") : "",
           enabled: Boolean(state.flowAutoEnhance),
+          allow_llm: Boolean(allowLlm),
+          llm_source: ($("llmSourceSelect") && $("llmSourceSelect").value) || state.config.llm_source || "auto",
           style: ($("optStyleSelect") && $("optStyleSelect").value) || "auto",
           shot: ($("optShotSelect") && $("optShotSelect").value) || "auto",
           safety_mode: ($("optSafetySelect") && $("optSafetySelect").value) || "uncensored",
@@ -3388,6 +3593,12 @@
     if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = Boolean(state.config.prompt_llm_enabled);
     if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = state.config.prompt_llm_base_url || "";
     if ($("promptLlmModel")) $("promptLlmModel").value = state.config.prompt_llm_model || "";
+    if ($("llmSourceSelect")) $("llmSourceSelect").value = state.config.llm_source || "auto";
+    if ($("llmSidecarModeSelect")) $("llmSidecarModeSelect").value = state.config.llm_sidecar_mode || "free";
+    if ($("llmSidecarGpuSelect")) $("llmSidecarGpuSelect").value = state.config.llm_sidecar_gpu || "T4";
+    if ($("llmSidecarModelSelect")) $("llmSidecarModelSelect").value = state.config.llm_sidecar_model || "qwen4_unbound";
+    if (boot.llm_sidecar) renderLlmSidecarStatus(boot.llm_sidecar);
+    _initAccountSelectionsFromConfig();
     if ($("prebuiltUrlInput")) {
       $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
         || "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz";
@@ -3420,8 +3631,138 @@
       btn.onclick = () => switchTab(btn.dataset.tab);
     });
     $("gpuPill").onclick = () => switchTab("compute");
+    if ($("topModeBadge")) {
+      $("topModeBadge").onclick = () => {
+        switchTab("compute");
+        const el = $("accountList");
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+    }
+    if ($("llmSidecarPill")) {
+      $("llmSidecarPill").onclick = () => {
+        switchTab("compute");
+        const dr = $("promptLlmDrawer");
+        if (dr) { dr.open = true; dr.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      };
+    }
+    if ($("btnFlowGotoLlm")) {
+      $("btnFlowGotoLlm").onclick = () => {
+        switchTab("compute");
+        const dr = $("promptLlmDrawer");
+        if (dr) { dr.open = true; dr.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      };
+    }
+    if ($("btnFlowLlmPreview")) {
+      $("btnFlowLlmPreview").onclick = async () => {
+        state.flowPreviewExpanded = true;
+        if ($("flowPreviewDrawer")) $("flowPreviewDrawer").classList.remove("hidden");
+        if ($("btnFlowTogglePreview")) $("btnFlowTogglePreview").textContent = "收起预览";
+        const btn = $("btnFlowLlmPreview");
+        btn.disabled = true; btn.textContent = "⏳ LLM 编译中...";
+        try { await fetchFlowPreview(true); }
+        finally { btn.disabled = false; btn.textContent = "🤖 用 LLM 预览"; }
+      };
+    }
+    if ($("llmSourceSelect")) $("llmSourceSelect").onchange = () => syncFlowToggleUI();
+    if ($("llmSidecarModeSelect")) {
+      $("llmSidecarModeSelect").onchange = () => {
+        const isPro = $("llmSidecarModeSelect").value === "pro";
+        if ($("llmSidecarGpuSelect")) $("llmSidecarGpuSelect").value = isPro ? "L4" : "T4";
+        renderSidecarAccountSelect();
+      };
+    }
+    if ($("btnDeployLlmSidecar")) {
+      $("btnDeployLlmSidecar").onclick = async () => {
+        const scMode = ($("llmSidecarModeSelect") && $("llmSidecarModeSelect").value) || "free";
+        const scAcc = ($("llmSidecarAccountSelect") && $("llmSidecarAccountSelect").value) || "";
+        if (!scAcc) { toast("请先选择 1 个与生图主卡不重叠的空闲账号。", "warn"); return; }
+        const scGpu = ($("llmSidecarGpuSelect") && $("llmSidecarGpuSelect").value) || (scMode === "pro" ? "L4" : "T4");
+        const scModel = ($("llmSidecarModelSelect") && $("llmSidecarModelSelect").value) || "qwen4_unbound";
+        if (scMode === "pro") {
+          const ok = await confirmModal("启动 Pro LLM 副卡（会消耗 CCU）", `确定使用 Pro 账号「${scAcc}」启动 ${scGpu} 跑 ${scModel} 吗？（空闲 15 分钟自动释放，退出必止费）`);
+          if (!ok) return;
+        }
+        try {
+          const res = await api("/api/llm-sidecar/deploy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: scMode,
+              gpu: scGpu,
+              model_id: scModel,
+              accounts: [scAcc],
+              account_tiers: { [scAcc]: scMode },
+            }),
+          });
+          if (res && res.status) renderLlmSidecarStatus(res.status);
+          toast(`已发起 LLM 副卡部署（${scAcc} / ${scGpu}）`, "ok");
+        } catch (e) {
+          toast(`启动副卡失败: ${e.message}`, "error", 5500);
+        }
+      };
+    }
+    if ($("btnStopLlmSidecar")) {
+      $("btnStopLlmSidecar").onclick = async () => {
+        try {
+          const res = await api("/api/llm-sidecar/stop", { method: "POST" });
+          if (res && res.status) renderLlmSidecarStatus(res.status);
+          toast("已释放 LLM 副卡。", "ok");
+          refreshAccounts(false);
+        } catch (e) {
+          toast(`释放副卡失败: ${e.message}`, "error");
+        }
+      };
+    }
+    if ($("btnTestLlmSidecar")) {
+      $("btnTestLlmSidecar").onclick = async () => {
+        const btn = $("btnTestLlmSidecar");
+        btn.disabled = true; btn.textContent = "测速中...";
+        try {
+          const res = await api("/api/llm-sidecar/test", { method: "POST" });
+          if (res.ok) {
+            const tps = res.timings && res.timings.predicted_per_second ? `${Number(res.timings.predicted_per_second).toFixed(1)} tok/s` : "";
+            toast(`副卡正常！耗时 ${res.elapsed_ms || 0}ms ${tps}`, "ok", 4500);
+          } else {
+            toast(`副卡测速失败: ${res.error || "未知错误"}`, "error", 4500);
+          }
+        } catch (e) {
+          toast(`副卡测速失败: ${e.message}`, "error", 4500);
+        } finally {
+          btn.disabled = false; btn.textContent = "测速";
+        }
+      };
+    }
+    if ($("btnProbeLocalLlm")) {
+      $("btnProbeLocalLlm").onclick = async () => {
+        const stEl = $("promptLlmTestStatus");
+        if (stEl) stEl.textContent = "探测本机 18795/11434/1234/8080...";
+        try {
+          const res = await api("/api/prompt/llm-test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ probe_local: true }),
+          });
+          if (res.ok && Array.isArray(res.found) && res.found.length) {
+            const hit = res.found[0];
+            if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = hit.base_url;
+            if (hit.models && hit.models.length && $("promptLlmModel")) $("promptLlmModel").value = hit.models[0];
+            if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = true;
+            if ($("llmSourceSelect")) $("llmSourceSelect").value = hit.base_url.includes(":18795") ? "gateway_18795" : "openai_api";
+            syncFlowToggleUI();
+            const clash = hit.account_conflict ? ` ⚠️ 与生图主卡同号 (${hit.active_account})！` : "";
+            if (stEl) stEl.textContent = `✅ 发现 ${hit.label} (${hit.base_url})${clash}`;
+            toast(`已探测到 ${hit.label}${clash}，记得点「保存全部设置」。`, hit.account_conflict ? "warn" : "ok", 5500);
+          } else {
+            if (stEl) stEl.textContent = "未探测到本机运行中的 18795/Ollama/LM Studio 服务";
+            toast("未探测到本机 18795/Ollama 等服务，可直接使用上方「内置 LLM 副卡」。", "info", 4200);
+          }
+        } catch (e) {
+          if (stEl) stEl.textContent = `探测失败: ${e.message}`;
+        }
+      };
+    }
     $("quickScenarioSelect").onchange = (e) => selectScenario(e.target.value, true);
-    $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); syncIdleMinutesInput(); };
+    $("modeSelect").onchange = () => { populateGpus(); renderAccounts(); syncIdleMinutesInput(); _syncTopModeBadge(); };
     $("gpuSelect").onchange = () => { syncHighMemOption(); refreshVramAssessment(); };
     document.querySelectorAll("#warmupModeGrid .warmup-card[data-warmup]").forEach((card) => {
       card.onclick = () => setWarmupMode(card.dataset.warmup, true);
@@ -4025,10 +4366,18 @@
       }
     };
     $("btnSelectAllAccounts").onclick = () => {
-      document.querySelectorAll("#accountList input[type=checkbox]").forEach((cb) => { cb.checked = true; });
+      const grp = ($("modeSelect") && $("modeSelect").value) === "pro" ? "pro" : "free";
+      const set = grp === "pro" ? state.selectedAccountsPro : state.selectedAccountsFree;
+      document.querySelectorAll(`#accountList input[type=checkbox][data-group="${grp}"]:not(:disabled)`).forEach((cb) => { cb.checked = true; set.add(cb.value); });
     };
     $("btnSelectOneAccount").onclick = () => {
-      document.querySelectorAll("#accountList input[type=checkbox]").forEach((cb, i) => { cb.checked = i === 0; });
+      const grp = ($("modeSelect") && $("modeSelect").value) === "pro" ? "pro" : "free";
+      const set = grp === "pro" ? state.selectedAccountsPro : state.selectedAccountsFree;
+      set.clear();
+      document.querySelectorAll(`#accountList input[type=checkbox][data-group="${grp}"]:not(:disabled)`).forEach((cb, i) => {
+        cb.checked = i === 0;
+        if (i === 0) set.add(cb.value);
+      });
     };
 
     // Drive 前置权限检测与一键引导
@@ -4256,9 +4605,15 @@
         drive_cache_enabled: $("driveCacheCheck").checked,
         drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
         selected_accounts: getSelectedAccountsWithTiers().accounts,
+        selected_accounts_free: [...(state.selectedAccountsFree || [])],
+        selected_accounts_pro: [...(state.selectedAccountsPro || [])],
         prompt_llm_enabled: Boolean($("promptLlmEnabledCheck") && $("promptLlmEnabledCheck").checked),
         prompt_llm_base_url: ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "",
         prompt_llm_model: ($("promptLlmModel") && $("promptLlmModel").value.trim()) || "",
+        llm_source: ($("llmSourceSelect") && $("llmSourceSelect").value) || "auto",
+        llm_sidecar_mode: ($("llmSidecarModeSelect") && $("llmSidecarModeSelect").value) || "free",
+        llm_sidecar_gpu: ($("llmSidecarGpuSelect") && $("llmSidecarGpuSelect").value) || "T4",
+        llm_sidecar_model: ($("llmSidecarModelSelect") && $("llmSidecarModelSelect").value) || "qwen4_unbound",
         flow_auto_enhance: Boolean(state.flowAutoEnhance),
       };
       if (modeVal === "pro") cfgBody.pro_idle_stop_minutes = idleVal;

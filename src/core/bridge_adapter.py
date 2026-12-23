@@ -47,6 +47,10 @@ _TRANSPORT_ERROR_TOKENS = (
     "connecttimeout",
     "winerror 10054",
     "connection was lost",
+    "socket is already closed",
+    "connection is already closed",
+    "websocketconnectionclosedexception",
+    "broken pipe",
 )
 
 
@@ -406,12 +410,21 @@ class ColabBridgeAdapter:
         res = self._call("list_runtimes", {"account": account, "sync_remote": bool(sync_remote)}, timeout_sec=60.0)
         return res if isinstance(res, dict) else {"runtimes": []}
 
-    def adopt_runtime(self, *, account: str, session_name: str, gpu: str = "T4") -> Dict[str, Any]:
-        res = self._call(
-            "adopt_runtime",
-            {"account": account, "session_name": session_name, "gpu": gpu},
-            timeout_sec=45.0,
-        )
+    def adopt_runtime(
+        self,
+        *,
+        account: str,
+        session_name: str,
+        gpu: str = "T4",
+        require_session_name: str = "",
+        exclude_session_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"account": account, "session_name": session_name, "gpu": gpu}
+        if require_session_name:
+            params["require_session_name"] = require_session_name
+        if exclude_session_names:
+            params["exclude_session_names"] = list(exclude_session_names)
+        res = self._call("adopt_runtime", params, timeout_sec=45.0)
         return res if isinstance(res, dict) else {"adopted": False}
 
     def create_runtime(

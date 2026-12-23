@@ -117,7 +117,7 @@ class TestV122Remediation(unittest.TestCase):
         )
         self.assertIn("肌肤大片自然裸露", out_cn["prompt"])
         self.assertNotIn("高光泽紧身战衣", out_cn["prompt"])
-        self.assertIn("双手分离不交叉", out_cn["prompt"])
+        self.assertNotIn("双腿与双脚落地", out_cn["prompt"])
 
         cyber = get_scenario("cyberrealistic-xl-nsfw")
         out_photo = optimize_prompt(

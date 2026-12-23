@@ -170,9 +170,13 @@ def build_studio_router(
     @router.get("/api/bootstrap")
     def api_bootstrap() -> Dict[str, Any]:
         cli_info = detect_colab_cli_version(src_dir.parent, str(cfg.get("colab_bridge_home") or ""))
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        sidecar_st = sidecar.get_public_status() if (sidecar is not None and hasattr(sidecar, "get_public_status")) else {"stage": "idle", "ready": False, "builder_available": False}
         return {
             "ok": True,
             "config": _sanitize_config_for_ui(cfg),
+            "llm_sidecar": sidecar_st,
+            "sidecar_available": bool(sidecar_st.get("builder_available", False)),
             "scenarios": list_scenarios(),
             "curated_loras": list_curated_loras(),
             "edit_intents": [dict(x) for x in EDIT_INTENTS],
@@ -363,10 +367,20 @@ def build_studio_router(
             "drive_cache_enabled",
             "drive_cache_account",
             "selected_accounts",
+            "selected_accounts_free",
+            "selected_accounts_pro",
             "proxy_url",
             "prompt_llm_enabled",
             "prompt_llm_base_url",
             "prompt_llm_model",
+            "llm_source",
+            "llm_sidecar_mode",
+            "llm_sidecar_gpu",
+            "llm_sidecar_model",
+            "llm_sidecar_accounts_free",
+            "llm_sidecar_accounts_pro",
+            "llm_sidecar_free_idle_minutes",
+            "llm_sidecar_pro_idle_minutes",
             "flow_auto_enhance",
             "auto_expand_ahegao",
         }
@@ -433,12 +447,17 @@ def build_studio_router(
         raw_prompt = str(body.get("prompt") or "")
         default_enabled = bool(cfg.get("flow_auto_enhance", True))
         enabled = default_enabled if body.get("enabled") is None else bool(body.get("enabled"))
+        allow_llm = bool(body.get("allow_llm", False))
         llm_cfg = {
             "enabled": bool(cfg.get("prompt_llm_enabled", False)),
             "base_url": str(cfg.get("prompt_llm_base_url") or "").strip(),
             "api_key": str(cfg.get("prompt_llm_api_key") or "").strip(),
             "model": str(cfg.get("prompt_llm_model") or "").strip(),
         }
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        sc_ready = bool(allow_llm and sidecar is not None and hasattr(sidecar, "is_ready") and sidecar.is_ready())
+        sc_call = sidecar.chat_complete_json if sc_ready else None
+        sc_model = str((sidecar.get_public_status() or {}).get("model_alias") or "") if sc_ready else ""
         try:
             res = compile_flow_prompt(
                 raw_prompt,
@@ -452,7 +471,11 @@ def build_studio_router(
                 shot=str(body.get("shot") or "auto"),
                 text_free_poster=bool(body.get("text_free_poster", False)),
                 current_negative=str(body.get("negative_prompt") or ""),
-                llm_cfg=llm_cfg if llm_cfg["enabled"] else None,
+                llm_cfg=llm_cfg if (allow_llm and llm_cfg["enabled"]) else None,
+                allow_llm=allow_llm,
+                llm_source=str(body.get("llm_source") or cfg.get("llm_source") or "auto"),
+                sidecar_call_fn=sc_call,
+                sidecar_model=sc_model,
             )
             return {"ok": True, "scenario_id": scenario["id"], "flow_auto_enhance_default": default_enabled, **res}
         except ValueError as exc:
@@ -463,6 +486,35 @@ def build_studio_router(
     @router.post("/api/prompt/llm-test")
     def api_prompt_llm_test(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         body = payload or {}
+        if body.get("probe_local") and not str(body.get("base_url") or "").strip():
+            found = []
+            probes = [
+                ("Colab Qwen4 Studio", "http://127.0.0.1:18795/v1"),
+                ("Ollama", "http://127.0.0.1:11434/v1"),
+                ("LM Studio", "http://127.0.0.1:1234/v1"),
+                ("llama-server", "http://127.0.0.1:8080/v1"),
+            ]
+            for label, url in probes:
+                try:
+                    r = test_llm_connection(url, "", timeout_sec=1.5)
+                    if r.get("ok"):
+                        item: Dict[str, Any] = {"label": label, "base_url": url, "models": r.get("models") or []}
+                        if ":18795" in url:
+                            try:
+                                import urllib.request as _ur
+                                with _ur.urlopen("http://127.0.0.1:18795/api/runtime/status", timeout=1.5) as resp:
+                                    qst = json.loads(resp.read().decode("utf-8", errors="replace"))
+                                    q_acc = str(((qst.get("status") or qst).get("account")) or "")
+                                    if q_acc:
+                                        item["active_account"] = q_acc
+                                        if q_acc in runtime_mgr.get_active_or_pending_accounts():
+                                            item["account_conflict"] = True
+                            except Exception:
+                                pass
+                        found.append(item)
+                except Exception:
+                    continue
+            return {"ok": bool(found), "found": found, "models": (found[0]["models"] if found else [])}
         base_url = str(body.get("base_url") or cfg.get("prompt_llm_base_url") or "").strip()
         api_key = str(body.get("api_key") or "").strip() or str(cfg.get("prompt_llm_api_key") or "").strip()
         if not base_url:
@@ -471,6 +523,64 @@ def build_studio_router(
             return test_llm_connection(base_url, api_key)
         except Exception as exc:
             return {"ok": False, "error": str(exc), "models": []}
+
+    @router.get("/api/llm-sidecar/status")
+    def api_llm_sidecar_status() -> Dict[str, Any]:
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        if sidecar is None:
+            return {"ok": True, "status": {"stage": "idle", "ready": False, "builder_available": False}}
+        return {"ok": True, "status": sidecar.get_public_status()}
+
+    @router.post("/api/llm-sidecar/deploy")
+    def api_llm_sidecar_deploy(payload: Dict[str, Any]) -> Dict[str, Any]:
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        if sidecar is None:
+            raise HTTPException(status_code=503, detail="LLM 副卡管理器未初始化")
+        try:
+            st = sidecar.start_deploy(payload or {})
+            for src_k, dst_k in (
+                ("mode", "llm_sidecar_mode"),
+                ("gpu", "llm_sidecar_gpu"),
+                ("model_id", "llm_sidecar_model"),
+                ("model", "llm_sidecar_model"),
+            ):
+                if src_k in (payload or {}) and str(payload.get(src_k) or "").strip():
+                    cfg[dst_k] = str(payload[src_k]).strip()
+            if isinstance((payload or {}).get("accounts"), list):
+                key = "llm_sidecar_accounts_pro" if str(payload.get("mode") or "free").lower() == "pro" else "llm_sidecar_accounts_free"
+                cfg[key] = payload["accounts"]
+            atomic_write_json(config_file, cfg)
+            return {"ok": True, "status": st}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @router.post("/api/llm-sidecar/stop")
+    def api_llm_sidecar_stop() -> Dict[str, Any]:
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        if sidecar is None:
+            return {"ok": True, "status": {"stage": "idle", "ready": False}}
+        return {"ok": True, "status": sidecar.stop(release_colab=True, reason="用户手动释放副卡")}
+
+    @router.post("/api/llm-sidecar/test")
+    def api_llm_sidecar_test() -> Dict[str, Any]:
+        sidecar = getattr(runtime_mgr, "llm_sidecar", None)
+        if sidecar is None or not sidecar.is_ready():
+            raise HTTPException(status_code=400, detail="LLM 副卡尚未就绪")
+        try:
+            res = sidecar.chat_complete_json(
+                [
+                    {"role": "system", "content": '请只输出JSON：{"prompt":"一句短描述","notes":"ok"}'},
+                    {"role": "user", "content": "夕阳下的黑猫坐在窗台"},
+                ],
+                temperature=0.5,
+                max_tokens=160,
+                timeout_sec=35.0,
+            )
+            return {"ok": True, **res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     @router.get("/api/runtime/status")
     def api_runtime_status(since_seq: int = 0) -> Dict[str, Any]:
@@ -522,6 +632,11 @@ def build_studio_router(
                     cfg[mapped] = payload[k]
             if isinstance(payload.get("accounts"), list):
                 cfg["selected_accounts"] = payload["accounts"]
+                mode_key = "selected_accounts_pro" if str(payload.get("mode") or "free").lower() == "pro" else "selected_accounts_free"
+                cfg[mode_key] = payload["accounts"]
+            for ak in ("selected_accounts_free", "selected_accounts_pro"):
+                if isinstance(payload.get(ak), list):
+                    cfg[ak] = payload[ak]
             atomic_write_json(config_file, cfg)
             return {"ok": True, "status": status}
         except ValueError as exc:

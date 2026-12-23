@@ -100,6 +100,7 @@ class GalleryStore:
             "prompt": str(metadata.get("prompt") or ""),
             "raw_prompt": raw_prompt_val,
             "flow_enhanced": bool(metadata.get("flow_enhanced", False)),
+            "flow_engine": str(metadata.get("flow_engine") or ""),
             "flow_notes": flow_notes_list,
             "negative_prompt": str(metadata.get("negative_prompt") or ""),
             "steps": metadata.get("steps", 12),

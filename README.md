@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.3.1-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.2-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -51,7 +51,7 @@
 - 内置一键「检测状态 / 尝试自动启用」权限自检卡片，前置引导缺失的 GCP/Drive API 授权。
 
 ### 5. 零门槛 WebUI + 双轨无审查提示词优化器 + Windows 桌面原生体验
-- **Stable Diffusion WebUI 风格界面**：顶部标签页涵盖「文生图 / 图生图 / 局部重绘 / 指令改图 / 历史画廊 / 云端算力与模型」；内置 **✨ Flow 智能扩写**（默认开启、可实时预览/锁定/一键关闭直出原句，双轨保存 `raw_prompt` 与实际送模词并支持画廊回填）、按模型定制的「灵感短句胶囊」、改图能力硬门禁（`#editCompatBanner` + 一键切换 `Qwen-Image-2.1 Turbo`）、**提示词输入后主动防护条（`#promptGuardBar`）与高危拦截弹窗（`#promptGuardModal`）**（含裸短句/强 IP 先验提示、内联 `NEGATIVE PROMPT:`、画幅不符、否定式畸变散词、SDXL 中文、`EasyCache` 高遮挡姿势与首行 `PROMPT:` 前缀，支持一键修复与撤销）、MOSS 负向词防崩保护，以及 **「🪄 一键优化提示词 / ↩ 还原原句」**（默认零配置离线结构化扩写，并内置 **OpenRouter / Venice.ai** 云端优先无审查 LLM 预设与 **Ollama / LM Studio / llama-server** 本地离线回退）、纯前端更新免关 GPU 提示、画质档位预设、实时出图预览与灯箱大图、不打断文本选区的增量日志流。
+- **Stable Diffusion WebUI 风格界面**：顶部标签页涵盖「文生图 / 图生图 / 局部重绘 / 指令改图 / 历史画廊 / 云端算力与模型」；**Free 与 Pro 账号池分组常显且独立保存勾选**（防误扣 CCU，切过去自动勾上）；内置 **✨ Flow 智能扩写**（三层诚实架构：**无审查 LLM 导演**为主力 + **离线基础防坑**兜底 + 透明徽章，支持单窗口用第 2 个不重叠 Colab 账号一键拉起 **`Qwen4-35B-A3B Unbound v1.2`** 副卡或复用本机 `18795` 网关 / OpenRouter / Venice.ai / Ollama），默认开启、可实时预览/锁定/一键关闭直出原句，双轨保存 `raw_prompt` 与实际送模词并支持画廊回填；按模型定制的「灵感短句胶囊」、改图能力硬门禁（`#editCompatBanner` + 一键切换 `Qwen-Image-2.1 Turbo`）、**提示词输入后主动防护条（`#promptGuardBar`）与高危拦截弹窗（`#promptGuardModal`）**、MOSS 负向词防崩保护，以及 **「🪄 一键优化提示词 / ↩ 还原原句」**。
 - **无黑框独立窗口与系统托盘**：通过纯 ASCII `run-gui.vbs` 脱钩拉起，独立 Edge `--app` 窗口配专属 `--user-data-dir` 防止与主浏览器冲突；内置 Win32 `Local\` 单实例互斥锁与右下角 `pystray` 托盘，支持**双轨退出模式**（“仅退出本地保留 Free / 强停 Pro” 或 “彻底退出并释放全部云端 GPU”）。
 
 ### 6. 本地 OpenAI 兼容生图 API
@@ -74,7 +74,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.3.1.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.3.2.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。

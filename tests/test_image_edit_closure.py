@@ -110,7 +110,7 @@ class TestImageEditClosure(unittest.TestCase):
 
         html = (ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8-sig")
         self.assertIn('id="btnAutoPretint"', html)
-        self.assertIn("?v=1.3.1", html)
+        self.assertIn("?v=1.3.2", html)
         js = (ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
         self.assertIn("/api/edit/pretint", js)
         self.assertIn("state.pretintMaskB64", js)

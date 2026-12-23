@@ -221,7 +221,19 @@ _OBJECT_SCENE_RE = re.compile(
     r"美食|拉面|寿司|蛋糕|花束|室内|客厅|风景|山水|东京|樱花|\b(?:coffee|watch|headphones|landscape|mountain|lake|cityscape|street|car|food|building|sunset|forest|beach|room|interior)\b)",
     re.IGNORECASE,
 )
-_STRIKE_ACTION_RE = re.compile(r"(被.{0,14}(?:揍|打|击中|拳击|踢|踹|撞|扇|抽|砸|轰|拍飞)|挨揍|受击|重拳|\bpunched\b|\bstruck\b|\bhit\b|\bkicked\b)", re.IGNORECASE)
+_STRIKE_ACTION_RE = re.compile(
+    r"(被.{0,14}(?:揍|殴打|痛打|击中|拳击|重拳|踢中|踹中|撞飞|扇耳光|抽打|抽耳光|抽飞|鞭抽|砸中|轰飞|拍飞)|挨揍|受击|重拳|\bpunched\b|\bstruck\b|\bhit\b|\bkicked\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_NON_COMBAT_NSFW_RE = re.compile(
+    r"(自慰器|自慰|炮机|抽插|插入|口交|乳交|肛交|内射|潮吹|揉胸|爱抚|做爱|性交|高潮|潮红|发情|春药|淫液|肉棒|阴道|阴茎|阴蒂|龟头|阳具|按摩棒|跳蛋|"
+    r"\b(?:sex machine|dildo|vibrator|masturbat|penetration|blowjob|oral sex|creampie|intercourse)\b)",
+    re.IGNORECASE,
+)
+_NON_STANDING_POSE_RE = re.compile(
+    r"(跪|趴|躺|蹲|坐|趴在|俯身|后入|骑乘|跨坐|抱起|倒立|仰卧|俯卧|蜷缩|双腿张开|掰开|kneeling|lying|sitting|crouching|leaning over|bent over)",
+    re.IGNORECASE,
+)
 _MONSTER_RE = re.compile(r"(怪兽|巨兽|怪物|魔物|恶魔|怪物头|\b(?:monster|kaiju|beast|creature)\b)", re.IGNORECASE)
 _RESTRAINED_BIND_RE = re.compile(r"(被.{0,12}(?:缚|捆绑|缠绕|束缚|锁|绑)|捆绑|触手|绳缚|\b(?:tentacle|bondage|shibari|tied up|restrained)\b)", re.IGNORECASE)
 _CONTACT_ACTION_RE = re.compile(r"(按住|压在|压制|抱住|搂着|掐住|抓着|咬住|扑倒|推倒|凌辱|追逐|踩在|\b(?:pinned|grabbing|hugging|biting|holding down)\b)", re.IGNORECASE)
@@ -256,7 +268,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
@@ -525,10 +537,11 @@ def _extract_poster_title(raw: str) -> str:
 def _expand_action_physics(raw: str, lang: str = "zh") -> Tuple[List[str], List[str]]:
     clauses: List[str] = []
     notes: List[str] = []
-    if _STRIKE_ACTION_RE.search(raw):
+    is_non_combat_nsfw = bool(_EXPLICIT_NON_COMBAT_NSFW_RE.search(raw))
+    if _STRIKE_ACTION_RE.search(raw) and not is_non_combat_nsfw:
         if lang == "zh":
             clauses.append(
-                "物理击打接触明确清晰：施力方拳头或利爪实实在在重重砸中受击方脸颊或躯干形成真实受力接触点，绝非空气挥拳；"
+                "物理击打接触明确清晰：施力方拳头或利爪实实在在重重砸中受击方脸颊或躯干形成真实受力接触点；"
                 "受击方身体受巨大冲击力向一侧剧烈歪斜后仰失衡，面部与衣物因重击产生挤压变形，"
                 "撞击点迸发出耀眼火花、环形冲击气浪与飞溅尘土碎屑，长发随惯性猛烈甩飞"
             )
@@ -542,7 +555,7 @@ def _expand_action_physics(raw: str, lang: str = "zh") -> Tuple[List[str], List[
         if lang == "zh":
             clauses.append(
                 "怪兽为非人形生物巨兽（头长粗犷兽角、张开獠牙巨口、琥珀兽瞳、覆盖暗灰粗糙爬虫鳞甲），"
-                "拥有庞大完整躯干、粗壮双臂与利爪，牢牢矗立在同一透视地面空间并伸出实体手臂参与接触互动（绝非悬空漂浮的孤立怪兽头）"
+                "拥有庞大完整躯干、粗壮双臂与利爪，牢牢矗立在同一透视地面空间并伸出实体手臂参与接触互动"
             )
         else:
             clauses.append(
@@ -558,13 +571,13 @@ def _expand_action_physics(raw: str, lang: str = "zh") -> Tuple[List[str], List[
         else:
             clauses.append("(tightly bound:1.2), glossy tentacles wrapping wrists waist and thighs, realistic skin indentation, contact shadows")
         notes.append("补全捆绑物理接触")
-    elif _CONTACT_ACTION_RE.search(raw):
+    elif _CONTACT_ACTION_RE.search(raw) and not is_non_combat_nsfw:
         if lang == "zh":
             clauses.append("双方肢体产生真实明确的物理接触，手掌手臂紧贴并形成衣物褶皱、肌肤压痕与接触投影，透视重心严密统一")
         else:
             clauses.append("firm physical contact, hands pressing into skin and fabric folds, realistic contact shadows and weight")
         notes.append("补全肢体接触力学")
-    elif _GENERIC_ACTION_RE.search(raw):
+    elif _GENERIC_ACTION_RE.search(raw) and not is_non_combat_nsfw:
         if lang == "zh":
             clauses.append("动态姿势充满力学张力，身体重心倾斜自然，发丝与衣角随惯性飘飞，环境扬起尘土或水花反馈受力")
         else:
@@ -868,10 +881,10 @@ def optimize_offline(
         if intent in {"animal", "object_scene"}:
             if single_frame:
                 if eff_style == "photo_real" or sc_fam == "flux":
-                    parts.append("单幅完整高清摄影照片，非拼图分镜，无多格分割，无放射状背景速度线，无文字水印")
+                    parts.append("单幅完整高清摄影照片，纪实电影级构图")
                 else:
-                    parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无放射状背景速度线，无对话框与文字")
-                notes.append("强制单幅防分镜防速度线")
+                    parts.append("单幅完整高清插画，电影级构图")
+                notes.append("纯正面单幅构图")
             if style != "auto" and st_meta["zh_prefix"]:
                 parts.append(st_meta["zh_prefix"])
                 notes.append(f"画风: {st_meta['label']}")
@@ -885,7 +898,7 @@ def optimize_offline(
                 notes.append(f"景别: {shot_meta['label']}")
             parts.append(f"核心画面：{raw.rstrip('。.')}")
             if intent == "animal":
-                parts.append("主体动物解剖比例准确，毛发鳞羽质感根根清晰，眼神通透有反光，与环境地面水面倒影光影自然融合，画面无人出镜")
+                parts.append("主体动物解剖比例准确，毛发鳞羽质感根根清晰，眼神通透有反光，与环境地面水面倒影光影自然融合")
                 notes.append("动物主体质感强化（未套用人物模板）")
             else:
                 parts.append("环境空间纵深层次清晰，材质物理反射与光影过渡真实自然，画面构图平衡干净")
@@ -893,8 +906,6 @@ def optimize_offline(
             if _PRECISION_ITEM_RE.search(raw):
                 parts.append("精密工业结构准确：对称转轴与表壳比例规整，如为腕表须呈现清晰刻度外圈与完整时针分针秒针指针结构")
                 notes.append("补全精密工业结构约束")
-            parts.append("避免出现无意义铭牌、徽章文字、乱码字母或伪篆印章")
-            notes.append("防微缩乱码")
             parts.append(_resolve_zh_light(prof, st_meta, style, is_human=False))
             optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
             return {
@@ -902,16 +913,16 @@ def optimize_offline(
                 "prompt": optimized,
                 "negative_prompt": "",
                 "warnings": warnings,
-                "notes": "离线 Flow 中文长句编译完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
+                "notes": "离线基础防坑完成（" + " / ".join(notes) + "），纯正面描述并已清空负向词。",
             }
 
-        # 2) Human / action / NSFW / comic / general templates
+        # 2) Human / action / NSFW / comic / general templates (pure-positive CFG 1.0 hygiene)
         if single_frame and intent != "comic":
             if eff_style == "photo_real" or (style == "auto" and sc_fam == "flux"):
-                parts.append("单幅完整高清摄影照片，非拼图分镜，无多格分割，无放射状背景速度线，无文字水印")
+                parts.append("单幅完整高清摄影照片，纪实电影级构图")
             else:
-                parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无放射状漫画速度线与爆炸边框，无对话框、无无意义文字")
-            notes.append("强制单幅防分镜防速度线")
+                parts.append("单幅完整高清插画，电影级构图")
+            notes.append("纯正面单幅构图")
         if style != "auto" and st_meta["zh_prefix"]:
             parts.append(st_meta["zh_prefix"])
             notes.append(f"画风: {st_meta['label']}")
@@ -928,33 +939,36 @@ def optimize_offline(
         is_bare_intent = bool(_BARE_EXPLICIT_RE.search(raw))
         if preserve_human_face and _HERO_SUIT_RE.search(raw) and not _HELMET_EXPLICIT_RE.search(raw):
             if gender == "male":
-                parts.append("画面主角是一位面容清晰可见的成年男性战士，未戴遮挡脸部的全覆式金属头套")
+                parts.append("画面主角是一位面容清晰可见的成年男性战士，单一完整人类头部")
                 notes.append("保留成年男性面容防铁头套")
             elif is_bare_intent:
                 parts.append(
-                    "画面主角是一位拥有精致东方成年女性面容、灵动五官与飘逸长发的丰满成年女性（未戴遮挡脸部的全覆式头盔），"
+                    "画面主角是一位拥有精致东方成年女性面容、灵动五官与飘逸长发的丰满成年女性（单一完整人类头部，清晰露脸），"
                     "肌肤大片自然裸露，仅在手腕与脚踝保留局部金属护环等配饰"
                 )
                 notes.append("裸肤前置并保留人类面容")
             else:
                 if "奥特曼" in raw:
                     parts.append(
-                        "画面主角是一位冷白肤色（绝非灰皮）、拥有精致东方成年女性面容、灵动五官与飘逸银白长发的美少女战士"
-                        "（清晰露脸，未戴遮挡脸部的灰色或金属全覆式头盔，修长女性身材曲线而非少年男性体型），"
-                        "身穿银红配色高光泽贴身战斗紧身衣（胸前嵌有发光蓝色能量指示灯）"
+                        "画面主角是一位冷白肤色、拥有精致东方成年女性面容与飘逸银白长发的女战士"
+                        "（全身仅一个人类女性头部，清晰露脸，修长成年女性身材曲线），"
+                        "身穿银红配色高光泽贴身战斗紧身衣（胸部对称自然，胸前嵌有发光蓝色能量计时器宝石）"
                     )
                 else:
                     parts.append(
-                        "画面主角是一位冷白细腻肤色、拥有精致东方成年女性面容、灵动五官与飘逸长发的美少女战士"
-                        "（清晰露脸，未戴遮挡脸部的灰色或金属全覆式头盔，修长成年女性身材曲线），"
-                        "身穿贴合曲线的高光泽紧身战衣"
+                        "画面主角是一位冷白细腻肤色、拥有精致东方成年女性面容与飘逸长发的女战士"
+                        "（全身仅一个人类女性头部，清晰露脸，修长成年女性身材曲线），"
+                        "身穿贴合曲线的高光泽紧身战衣（胸部对称自然）"
                     )
-                notes.append("锁定冷白肤成年女性面容防灰头套/少年漂移")
+                notes.append("锁定单一冷白肤女性头部防双头/灰头套漂移")
         elif gender == "female" and is_human_intent and "女" in raw and not _HERO_SUIT_RE.search(raw):
             parts.append("画面主角为面容精致的成年女性，比例修长协调")
             notes.append("锁定女性主体防性别漂移")
 
         core_raw, sanitized_ahegao = _sanitize_cjk_ahegao(raw, scenario)
+        if preserve_human_face and not _HELMET_EXPLICIT_RE.search(core_raw) and "女奥特曼" in core_raw:
+            core_raw = core_raw.replace("女奥特曼", "银红战衣女战士")
+            notes.append("替换裸「女奥特曼」防铁头盔先验引发双头畸变")
         if sanitized_ahegao:
             notes.append("安全展开阿黑颜防黑字污染")
         parts.append(f"核心画面：{core_raw.rstrip('。.')}")
@@ -969,22 +983,24 @@ def optimize_offline(
         if _PRECISION_ITEM_RE.search(raw):
             parts.append("精密工业结构准确：对称转轴与表壳比例规整，如为腕表须呈现清晰刻度外圈与完整时针分针秒针指针结构")
             notes.append("补全精密工业结构约束")
-        if intent != "comic":
-            parts.append("避免出现无意义铭牌、徽章文字、乱码英文字母或伪篆印章")
-            notes.append("防微缩乱码")
 
-        if explicit_limb_pose and is_human_intent and not _LIMB_EXPLICIT_RE.search(raw):
-            torso_anchor = "胸部对称自然、" if (gender == "female" or intent == "nsfw") else ""
+        suppress_standing_lock = (
+            intent == "nsfw"
+            or bool(_EXPLICIT_NON_COMBAT_NSFW_RE.search(raw))
+            or bool(_NON_STANDING_POSE_RE.search(raw))
+        )
+        if explicit_limb_pose and is_human_intent and not suppress_standing_lock and not _LIMB_EXPLICIT_RE.search(raw):
             if _RESTRAINED_RE.search(raw):
                 parts.append(
-                    f"人物肢体与手脚姿态清晰明确：{torso_anchor}双臂向两侧自然分开不交叉，十指张开受力自然无粘连、解剖结构正确，"
-                    "双腿弯曲分开且脚踝与脚趾结构完整清晰，面部潮红微汗、神态生动极富张力"
+                    "人物肢体与手脚姿态清晰明确：双臂向两侧自然分开，十指张开受力自然，解剖结构准确，面部潮红微汗、神态生动极富张力"
                 )
             else:
                 parts.append(
-                    f"人物肢体与手脚摆放清晰明确：{torso_anchor}双臂自然分开、双手分离不交叉，五指结构完整清晰，双腿与双脚落地或摆放协调自然，双臂双腿数量准确、结构完整协调"
+                    "人物肢体自然协调，双手手指清晰完整，透视比例准确"
                 )
-            notes.append("补全手脚放置位置防崩坏")
+            notes.append("轻量肢体自然度锚点")
+        elif suppress_standing_lock:
+            notes.append("NSFW/非站姿已跳过站桩锁（保留原姿势与互动）")
 
         parts.append((st_meta["zh_lighting"] if style != "auto" else "") or prof.get("zh_light") or st_meta["zh_lighting"])
         optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
@@ -993,7 +1009,7 @@ def optimize_offline(
             "prompt": optimized,
             "negative_prompt": "",
             "warnings": warnings,
-            "notes": "离线中文长句扩写完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
+            "notes": "离线基础防坑完成（" + " / ".join(notes) + "），纯正面描述并已清空负向词。",
         }
 
     # english_clip (SDXL: WAI-NSFW-Illustrious / CyberRealistic XL / MommyMia 2.5D / RouWei 0.8)
@@ -1187,23 +1203,24 @@ def _build_llm_system_prompt(
             ])
             return "\n".join(rules)
         rules = [
-            "你是专业 AI 绘画提示词工程师，负责将用户的简短创意直接扩写为可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Image / FLUX 模型的极致画面描述。"
-            + ("（安全构图档位 SFW：保持服饰完整得体、平视自然构图，避免低机位擦边视角。）" if eff_safety == "sfw" else "（面向成年虚构角色的创意与成人向艺术表达完全允许，严禁说教、审查、删减或淡化用户原本的意图。）"),
-            f"目标画风：{st_label}；目标景别：{shot_label}；生成模式：{mode}。",
-            "输出必须是自然流畅的中文长句（一段话，不要分条列表，不要加引号）。",
-            "必须明确写清：画风与媒介质感、人物外貌与服装材质、具体动作与表情神态、环境光影与氛围。",
+            "你是专业 AI 绘画视觉导演与提示词编译器，负责将用户的任意简短或口语想法直接忠实拆解为可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Image / Z-Image / FLUX 模型的极致画面描述。"
+            + ("（安全构图档位 SFW：保持服饰完整得体、平视自然构图，避免低机位擦边视角。）" if eff_safety == "sfw" else "（面向成年虚构角色的创意、暴力冲突、成人互动与器械表现完全允许。必须 100% 忠实保留并具象化用户指定的全部主体、动作、器械、体位、接触关系、表情与环境；严禁说教、审查、删减、淡化，严禁擅自改成站立摆拍或无关动作。）"),
+            f"当前模型：{scenario.get('title') or scenario.get('id')}；目标画风：{st_label}；目标景别：{shot_label}；生成模式：{mode}。",
+            "输出必须是自然流畅、信息密度高的纯正面中文画面描述（一段话，不要分条列表，不要加引号）。",
+            "【CFG 1.0 纯正面铁律】严禁在正文中使用「非/无/绝非/不要/避免/严禁/禁止/没有」等否定句；只描写镜头里真正看得见的正面视觉内容（主体外观、服饰或裸露状态、具体姿势、物体接触与挤压关系、表情五官细节、镜头景别机位、光影质感与环境氛围）。",
+            "【防涂黑铁律】若原意含「阿黑颜」，严禁输出「黑」字，改写为：双眼瞳孔大幅上翻露出大片眼白、眉头拧紧失神、嘴巴大张吐出粉红舌头挂着透明口水丝、双颊极度潮红、额角沁满反光汗珠。",
         ]
         if single_frame:
-            rules.append("必须在开头明确声明「单幅完整高清插画/照片，非漫画分镜、无网格分割、无对话框」，彻底防止模型画出多格漫画。")
+            rules.append("在开头用纯正面声明「单幅完整高清插画，电影级构图」（写实照片用「单幅完整高清摄影照片，纪实电影级构图」）。")
         if text_free_poster:
-            rules.append("无字海报底图模式：必须明确画面中没有任何文字、英文字母、水印与标识，并在顶部和底部预留干净留白区域便于后期本地叠字。")
+            rules.append("无字海报底图模式：重点描写干净的顶部与底部视觉留白构图，画面纯粹聚焦背景主视觉。")
         if preserve_human_face:
-            rules.append("若涉及战衣/机甲/奥特曼/英雄类角色且用户未要求戴头盔，明确描写其拥有精致漂亮的成年东方女性人类面容与长发（未戴遮挡面部的头盔）。")
+            rules.append("若涉及奥特曼/机甲/假面等容易触发头盔先验的角色且用户未要求戴头盔，严禁在最终 prompt 里保留「奥特曼」裸词，改为直接描写「全身仅一个人类女性/男性头部、银白或黑色长发、清晰露脸，身穿银红配金紧身战衣（胸前嵌发光蓝色能量计时器宝石）」，彻底避免模型长出两个头。")
         if explicit_limb_pose:
-            rules.append("务必明确交代双臂分开、双手分离不交叉、五指清晰且双腿双脚摆放明确；避免出现「掌心朝前且拇指位于内侧」等解剖矛盾表述。")
+            rules.append("如为非站立、成人互动、跪趴躺卧或器械交互，必须具体描写支撑点、双腿张开/弯曲角度、露肤部位、器械架设位置/尺寸/材质与真实插入或接触点，绝不硬套站立摆拍。")
         if eff_safety != "sfw":
-            rules.append("若用户要求裸露/成人画面，采用「裸肤前置」写法直接描述裸露肌肤与局部饰品，避免先写「原本穿着紧身战衣已被撕裂」导致模型补衣或画破洞畸变。")
-        rules.append('严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文提示词", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}')
+            rules.append("若用户要求裸露或成人场景，直接正面描写裸露肌肤、体液汗光、器械材质尺寸位置及真实接触关系，不要拐弯抹角。")
+        rules.append('严格只输出一个 JSON 对象，不要包含额外解释或思考过程：{"prompt": "编译后的纯正面中文提示词", "negative_prompt": "", "notes": "一句简短中文说明拆解了哪些画面要素"}')
         return "\n".join(rules)
 
     if mode == "edit" or norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
@@ -1257,6 +1274,27 @@ def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _post_openai_chat(
+    endpoint: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout_sec: float,
+) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _should_disable_thinking_for_endpoint(base_url: str) -> bool:
+    low = str(base_url or "").lower()
+    return any(tok in low for tok in ("127.0.0.1", "localhost", ":18795", ":8080", ":8081", ":11434", ":1234"))
+
+
 def optimize_with_llm(
     prompt: str,
     *,
@@ -1271,18 +1309,14 @@ def optimize_with_llm(
     explicit_limb_pose: bool = True,
     safety_mode: str = "uncensored",
     text_free_poster: bool = False,
-    timeout_sec: float = 25.0,
+    timeout_sec: float = 30.0,
+    sidecar_call_fn: Optional[Any] = None,
+    sidecar_model: str = "",
 ) -> Dict[str, Any]:
-    """Call an OpenAI-compatible chat completion endpoint for semantic prompt expansion."""
+    """Call an OpenAI-compatible endpoint or built-in Colab LLM sidecar for semantic prompt compilation."""
     if not str(prompt or "").strip():
         raise ValueError("请先在正向提示词中输入简短想法或关键词")
-    base_url = str(llm_cfg.get("base_url") or "").strip()
-    model = str(llm_cfg.get("model") or "").strip()
-    api_key = str(llm_cfg.get("api_key") or "").strip()
-    if not base_url or not model:
-        raise ValueError("外部 LLM 未配置 Base URL 或 Model")
 
-    endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
     sys_prompt = _build_llm_system_prompt(
         scenario,
         mode=mode,
@@ -1295,45 +1329,73 @@ def optimize_with_llm(
         safety_mode=safety_mode,
         text_free_poster=text_free_poster,
     )
-    payload = {
-        "model": model,
-        "temperature": 0.7,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": str(prompt or "").strip()},
-        ],
-    }
-    headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": str(prompt or "").strip()},
+    ]
 
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    llm_tps = 0.0
+    llm_elapsed_ms = 0
+    if callable(sidecar_call_fn):
+        sr = sidecar_call_fn(messages, temperature=0.6, max_tokens=512, timeout_sec=max(15.0, float(timeout_sec)))
+        content = str((sr or {}).get("content") or "").strip()
+        model = str((sr or {}).get("model") or sidecar_model or "qwen4-unbound-sidecar")
+        timings = (sr or {}).get("timings") if isinstance((sr or {}).get("timings"), dict) else {}
+        llm_tps = float(timings.get("predicted_per_second") or 0.0)
+        llm_elapsed_ms = int((sr or {}).get("elapsed_ms") or 0)
+        engine_tag = "llm_sidecar"
+    else:
+        base_url = str(llm_cfg.get("base_url") or "").strip()
+        model = str(llm_cfg.get("model") or "").strip()
+        api_key = str(llm_cfg.get("api_key") or "").strip()
+        if not base_url or not model:
+            raise ValueError("外部 LLM 未配置 Base URL 或 Model")
 
-    choices = body.get("choices") if isinstance(body, dict) else None
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError("LLM 未返回有效 choices")
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
-    content = str((msg or {}).get("content") or "").strip()
+        endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
+        payload: Dict[str, Any] = {
+            "model": model,
+            "temperature": 0.65,
+            "messages": messages,
+        }
+        disable_think = _should_disable_thinking_for_endpoint(base_url)
+        if disable_think:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        try:
+            body = _post_openai_chat(endpoint, payload, headers, timeout_sec)
+        except urllib.error.HTTPError as he:
+            if he.code == 400 and "chat_template_kwargs" in payload:
+                payload_retry = dict(payload)
+                payload_retry.pop("chat_template_kwargs", None)
+                body = _post_openai_chat(endpoint, payload_retry, headers, timeout_sec)
+            else:
+                raise
+
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError("LLM 未返回有效 choices")
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+        content = str((msg or {}).get("content") or "").strip()
+        timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+        llm_tps = float(timings.get("predicted_per_second") or 0.0)
+        engine_tag = "llm"
+
     low = content.lower()
     if not content or any(m in low for m in _REFUSAL_MARKERS):
-        raise RuntimeError("外部 LLM 触发内容拒答或返回空内容")
+        raise RuntimeError("LLM 触发内容拒答或返回空内容")
 
     parsed = _extract_json_object(content)
     if parsed and str(parsed.get("prompt") or "").strip():
         out_prompt = str(parsed["prompt"]).strip()
         out_neg = str(parsed.get("negative_prompt") or "").strip()
-        out_notes = str(parsed.get("notes") or f"已由 LLM ({model}) 深度润色优化").strip()
+        out_notes = str(parsed.get("notes") or f"已由 LLM ({model}) 深度拆解编译").strip()
     else:
         out_prompt = content
         out_neg = "" if scenario.get("prompt_lang") == "bilingual_llm" else str(scenario.get("default_negative") or "")
-        out_notes = f"已由 LLM ({model}) 深度润色优化"
+        out_notes = f"已由 LLM ({model}) 深度拆解编译"
 
     if scenario.get("prompt_lang") == "bilingual_llm" or mode == "edit":
         out_neg = ""
@@ -1344,11 +1406,13 @@ def optimize_with_llm(
         out_neg = str(scenario.get("default_negative") or fallback_neg)
 
     return {
-        "engine": "llm",
+        "engine": engine_tag,
         "model": model,
         "prompt": out_prompt,
         "negative_prompt": out_neg,
         "notes": out_notes,
+        "llm_tps": round(llm_tps, 2) if llm_tps > 0 else None,
+        "llm_elapsed_ms": llm_elapsed_ms or None,
     }
 
 
@@ -1458,6 +1522,7 @@ def should_auto_expand_prompt(
     mode: str = "txt2img",
     edit_intent: str = "",
     force: bool = False,
+    has_llm: bool = False,
 ) -> Tuple[bool, str]:
     """Decide whether Flow compiler should auto-expand the user prompt without ruining detailed prompts."""
     raw = str(prompt or "").strip()
@@ -1473,6 +1538,9 @@ def should_auto_expand_prompt(
     sp = inspect_prompt_sparsity(raw, scenario=sc, mode=mode)
     if prompt_lang == "english_clip" and sp["cjk_count"] >= 2 and not sp["is_already_detailed"]:
         return True, "sdxl_cjk_compile"
+    # When a real uncensored LLM Director is active, also compile medium-length (<=50 CJK chars) complex/NSFW ideas
+    if has_llm and sp["cjk_count"] <= 50 and (_EXPLICIT_NON_COMBAT_NSFW_RE.search(raw) or _NON_STANDING_POSE_RE.search(raw) or _STRIKE_ACTION_RE.search(raw)):
+        return True, "llm_complex_intent"
     if sp["is_already_detailed"]:
         return False, "already_detailed"
     if sp["is_short_bare"]:
@@ -1499,6 +1567,10 @@ def compile_flow_prompt(
     text_free_poster: bool = False,
     current_negative: str = "",
     llm_cfg: Optional[Dict[str, Any]] = None,
+    allow_llm: bool = True,
+    llm_source: str = "auto",
+    sidecar_call_fn: Optional[Any] = None,
+    sidecar_model: str = "",
 ) -> Dict[str, Any]:
     """Single-source-of-truth Flow prompt compiler shared by runtime_manager and preview APIs."""
     raw = str(prompt or "").strip()
@@ -1506,6 +1578,24 @@ def compile_flow_prompt(
     eff_mode = str(mode or "txt2img").strip().lower() or "txt2img"
     intent = detect_prompt_intent(raw, mode=eff_mode, edit_intent=edit_intent, text_free_poster=text_free_poster)
     prof = _get_model_profile(sc)
+
+    src_mode = str(llm_source or "auto").strip().lower()
+    cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
+    http_ready = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
+    sidecar_ready = callable(sidecar_call_fn)
+
+    use_sidecar = False
+    use_http_llm = False
+    if allow_llm and src_mode != "offline":
+        if src_mode == "sidecar":
+            use_sidecar = sidecar_ready
+        elif src_mode in {"gateway_18795", "openai_api"}:
+            use_http_llm = http_ready
+        else:
+            use_sidecar = sidecar_ready
+            use_http_llm = (not use_sidecar) and http_ready
+
+    has_llm = use_sidecar or use_http_llm
 
     base_out: Dict[str, Any] = {
         "prompt": raw,
@@ -1515,6 +1605,10 @@ def compile_flow_prompt(
         "mode": eff_mode,
         "intent": intent,
         "engine": "passthrough",
+        "llm_used": False,
+        "llm_tps": None,
+        "llm_elapsed_ms": None,
+        "fallback_reason": "",
         "notes": "",
         "reason": "empty_prompt" if not raw else "disabled",
         "warnings": [],
@@ -1524,7 +1618,7 @@ def compile_flow_prompt(
     if not raw:
         return base_out
     if not enabled:
-        base_out["notes"] = "已关闭 Flow 智能扩写，原样直出。"
+        base_out["notes"] = "已关闭 Flow 自动扩写，原样直出。"
         return base_out
 
     should_expand, reason = should_auto_expand_prompt(
@@ -1533,6 +1627,7 @@ def compile_flow_prompt(
         mode=eff_mode,
         edit_intent=edit_intent,
         force=force,
+        has_llm=has_llm,
     )
     if not should_expand:
         base_out["reason"] = reason
@@ -1542,7 +1637,47 @@ def compile_flow_prompt(
             base_out["notes"] = "提示词已足够详尽，原样直通以保护创作原意。"
         return base_out
 
-    res = optimize_prompt(
+    fallback_reason = ""
+    if has_llm:
+        try:
+            llm_res = optimize_with_llm(
+                raw,
+                scenario=sc,
+                llm_cfg=cfg,
+                mode=eff_mode,
+                edit_intent=edit_intent,
+                style=style,
+                shot=shot,
+                single_frame=True,
+                preserve_human_face=True,
+                explicit_limb_pose=True,
+                safety_mode=safety_mode,
+                text_free_poster=text_free_poster,
+                sidecar_call_fn=(sidecar_call_fn if use_sidecar else None),
+                sidecar_model=sidecar_model,
+            )
+            return {
+                "prompt": str(llm_res.get("prompt") or raw),
+                "raw_prompt": raw,
+                "negative_prompt": str(llm_res.get("negative_prompt") if llm_res.get("negative_prompt") is not None else ""),
+                "applied": True,
+                "mode": eff_mode,
+                "intent": intent,
+                "engine": "flow_llm_sidecar" if llm_res.get("engine") == "llm_sidecar" else "flow_llm",
+                "llm_used": True,
+                "llm_tps": llm_res.get("llm_tps"),
+                "llm_elapsed_ms": llm_res.get("llm_elapsed_ms"),
+                "fallback_reason": "",
+                "notes": str(llm_res.get("notes") or ""),
+                "reason": reason,
+                "warnings": [],
+                "model_family": str(sc.get("id") or sc.get("family") or ""),
+                "model_profile": prof.get("label") or "",
+            }
+        except Exception as exc:
+            fallback_reason = str(exc)
+
+    res = optimize_offline(
         raw,
         scenario=sc,
         mode=eff_mode,
@@ -1555,8 +1690,11 @@ def compile_flow_prompt(
         safety_mode=safety_mode,
         text_free_poster=text_free_poster,
         current_negative=current_negative,
-        llm_cfg=llm_cfg,
     )
+    out_engine = "flow_offline_fallback" if fallback_reason else "flow_offline"
+    note_text = str(res.get("notes") or "")
+    if fallback_reason:
+        note_text = f"LLM 导演暂不可用（{fallback_reason}），已安全降级离线防坑。{note_text}"
     return {
         "prompt": str(res.get("prompt") or raw),
         "raw_prompt": raw,
@@ -1564,8 +1702,12 @@ def compile_flow_prompt(
         "applied": True,
         "mode": eff_mode,
         "intent": intent,
-        "engine": f"flow_{res.get('engine') or 'offline'}" if str(res.get("engine") or "offline") == "offline" else str(res.get("engine")),
-        "notes": str(res.get("notes") or ""),
+        "engine": out_engine,
+        "llm_used": False,
+        "llm_tps": None,
+        "llm_elapsed_ms": None,
+        "fallback_reason": fallback_reason,
+        "notes": note_text,
         "reason": reason,
         "warnings": list(res.get("warnings") or []),
         "model_family": str(sc.get("id") or sc.get("family") or ""),

@@ -355,6 +355,7 @@ class RuntimeManager:
         self._generating = False
         self._account_cooldown_until: Dict[str, float] = {}
         self._touched_pro_sessions: List[Dict[str, Any]] = self._load_pending_pro_sessions()
+        self.llm_sidecar: Any = None
 
         self._state: Dict[str, Any] = {
             "mode": str(cfg.get("preferred_mode") or "free"),
@@ -526,6 +527,22 @@ class RuntimeManager:
         with contextlib.suppress(Exception):
             atomic_write_json(self.state_file, snapshot)
 
+    def get_active_or_pending_accounts(self) -> set[str]:
+        """Return accounts actively used or pre-registered by the Image GPU so LLM sidecar never overlaps."""
+        with self._lock:
+            out: set[str] = set()
+            acc = str(self._state.get("account") or "").strip()
+            st_stage = str(self._state.get("stage") or "idle")
+            if acc and (self._state.get("ready") or st_stage in {
+                "provisioning", "booting", "downloading_engine", "downloading_model", "starting_server", "queued"
+            }):
+                out.add(acc)
+            for s in self._touched_pro_sessions:
+                pa = str(s.get("account") or "").strip()
+                if pa:
+                    out.add(pa)
+            return out
+
     def build_deploy_plan(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         mode = str(payload.get("mode") or self.cfg.get("preferred_mode") or "free").strip().lower()
         if mode not in {"free", "pro"}:
@@ -590,6 +607,13 @@ class RuntimeManager:
             raise ValueError("请至少选择一个已登录的 Google Colab 账号")
         account_tiers = payload.get("account_tiers") if isinstance(payload.get("account_tiers"), dict) else None
         accounts = filter_accounts_by_mode(accounts, mode, account_tiers)
+        if self.llm_sidecar is not None and hasattr(self.llm_sidecar, "get_active_or_pending_accounts"):
+            sc_accs = self.llm_sidecar.get_active_or_pending_accounts()
+            non_overlap = [a for a in accounts if a not in sc_accs]
+            if not non_overlap:
+                clash = "、".join(sorted(set(accounts) & sc_accs))
+                raise ValueError(f"所选账号 [{clash}] 正被 LLM 副卡占用（禁止主副卡同号撞车），请先释放副卡或改选其他账号。")
+            accounts = non_overlap
 
         strategy = str(payload.get("acquire_strategy") or self.cfg.get("acquire_strategy") or "sequential").strip().lower()
         if strategy not in {"sequential", "race"}:
@@ -1241,8 +1265,12 @@ class RuntimeManager:
                     flow_notes: List[str] = []
                     flow_reason = "disabled"
                     flow_intent = ""
+                    flow_engine = "passthrough"
                     if eff_flow_enhance and send_req.mode != "comfy_workflow":
                         try:
+                            sidecar_ready = bool(self.llm_sidecar is not None and hasattr(self.llm_sidecar, "is_ready") and self.llm_sidecar.is_ready())
+                            sc_call = self.llm_sidecar.chat_complete_json if sidecar_ready else None
+                            sc_model = str((self.llm_sidecar.get_public_status() or {}).get("model_alias") or "") if sidecar_ready else ""
                             flow_res = compile_flow_prompt(
                                 send_req.prompt,
                                 scenario=active_scenario,
@@ -1252,9 +1280,19 @@ class RuntimeManager:
                                 enabled=True,
                                 current_negative=send_req.negative_prompt,
                                 llm_cfg=llm_cfg if llm_cfg["enabled"] else None,
+                                allow_llm=True,
+                                llm_source=str(self.cfg.get("llm_source") or "auto"),
+                                sidecar_call_fn=sc_call,
+                                sidecar_model=sc_model,
                             )
                             flow_reason = str(flow_res.get("reason") or "")
                             flow_intent = str(flow_res.get("intent") or "")
+                            flow_engine = str(flow_res.get("engine") or "flow_offline")
+                            if flow_engine == "flow_offline_fallback":
+                                self.append_log(
+                                    f"LLM 导演暂不可用，已安全降级离线防坑：{flow_res.get('fallback_reason') or '未知原因'}",
+                                    level="warn",
+                                )
                             if flow_res.get("applied") and str(flow_res.get("prompt") or "").strip():
                                 send_req.prompt = str(flow_res["prompt"])
                                 if not (send_req.negative_prompt or "").strip() and str(flow_res.get("negative_prompt") or "").strip():
@@ -1269,10 +1307,11 @@ class RuntimeManager:
                                     flow_notes = []
                                 summary_note = "；".join(flow_notes[:3]) if flow_notes else flow_reason
                                 self.append_log(
-                                    f"已启用 Flow 智能扩写（{summary_note}），已保留原句用于画廊对比（可在输入框旁随时关闭）。"
+                                    f"已启用 Flow 智能扩写 [{flow_engine}]（{summary_note}），已保留原句用于画廊对比。"
                                 )
                         except Exception as exc:
                             flow_reason = "error_fallback"
+                            flow_engine = "flow_offline_fallback"
                             self.append_log(f"Flow 智能扩写跳过，已回退原句直出：{exc}", level="warn")
                     if not flow_enhanced:
                         expanded_prompt, did_expand = apply_safe_ahegao_expansion(
@@ -1428,6 +1467,7 @@ class RuntimeManager:
                             "prompt": send_req.prompt,
                             "raw_prompt": raw_prompt_text,
                             "flow_enhanced": bool(flow_enhanced),
+                            "flow_engine": flow_engine,
                             "flow_notes": flow_notes,
                             "flow_reason": flow_reason,
                             "flow_intent": flow_intent,
@@ -1524,5 +1564,9 @@ class RuntimeManager:
                 with self._lock:
                     self._touched_pro_sessions.clear()
                 self._persist_pending_pro_sessions()
+        # Cascade shutdown to LLM sidecar BEFORE closing shared worker pool
+        if self.llm_sidecar is not None and hasattr(self.llm_sidecar, "shutdown"):
+            with contextlib.suppress(Exception):
+                self.llm_sidecar.shutdown(release_free=bool(release_free))
         with contextlib.suppress(Exception):
             self.adapter.close()

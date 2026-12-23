@@ -18,13 +18,14 @@ if str(_SRC_DIR) not in sys.path:
 from core.bridge_adapter import ColabBridgeAdapter
 from core.desktop_shell import AppShellConfig, compute_disk_build_id, load_shell_config, run_desktop_main
 from core.gallery_store import GalleryStore
+from core.llm_sidecar_manager import LlmSidecarManager
 from core.model_catalog import get_default_scenario_id
 from core.runtime_manager import RuntimeManager
 from routers.openai_images_router import build_openai_images_router
 from routers.studio_router import build_studio_router
 
 APP_ID = "colab-image-studio"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 18792,
     "preferred_mode": "free",
@@ -53,7 +54,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "prompt_llm_base_url": "",
     "prompt_llm_api_key": "",
     "prompt_llm_model": "",
+    "llm_source": "auto",
+    "llm_sidecar_mode": "free",
+    "llm_sidecar_gpu": "T4",
+    "llm_sidecar_model": "qwen4_unbound",
+    "llm_sidecar_accounts_free": [],
+    "llm_sidecar_accounts_pro": [],
+    "llm_sidecar_free_idle_minutes": 20,
+    "llm_sidecar_pro_idle_minutes": 15,
     "selected_accounts": [],
+    "selected_accounts_free": [],
+    "selected_accounts_pro": [],
     "colab_bridge_home": "",
     "proxy_url": "",
 }
@@ -79,8 +90,18 @@ def create_app(
         bridge_home=str(cfg.get("colab_bridge_home") or ""),
         proxy_url=str(cfg.get("proxy_url") or ""),
         persistent_worker=True,
+        max_workers=6,
     )
     runtime_mgr = RuntimeManager(adapter=adapter, data_dir=data_dir, cfg=cfg, logs_dir=logs_dir)
+    llm_sidecar = LlmSidecarManager(
+        adapter=adapter,
+        app_root=root,
+        data_dir=data_dir,
+        cfg=cfg,
+        logs_dir=logs_dir,
+        excluded_accounts_fn=runtime_mgr.get_active_or_pending_accounts,
+    )
+    runtime_mgr.llm_sidecar = llm_sidecar
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
@@ -117,6 +138,7 @@ def create_app(
             return FileResponse(static_dir / "index.html")
 
     app.state.runtime_mgr = runtime_mgr
+    app.state.llm_sidecar = llm_sidecar
     app.state.gallery = gallery
     app.state.cfg = cfg
     return app, runtime_mgr, cfg

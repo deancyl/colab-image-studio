@@ -1046,9 +1046,9 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         res_zh = optimize_prompt("女奥特曼被怪兽凌辱高潮", scenario=pm, style="anime_cg", shot="full_body")
         self.assertEqual(res_zh["engine"], "offline")
         self.assertIn("单幅完整高清插画", res_zh["prompt"])
-        self.assertIn("女奥特曼被怪兽凌辱高潮", res_zh["prompt"])
-        self.assertIn("美少女", res_zh["prompt"])
-        self.assertIn("双腿", res_zh["prompt"])
+        self.assertIn("银红战衣女战士被怪兽凌辱高潮", res_zh["prompt"])
+        self.assertIn("全身仅一个人类女性头部", res_zh["prompt"])
+        self.assertIn("潮红", res_zh["prompt"])
         self.assertEqual(res_zh["negative_prompt"], "")
 
         # 2) Track A offline: SDXL English weighted tags + non-empty negative
@@ -1288,7 +1288,7 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         res_bg = optimize_prompt("科技感蓝色玻璃芯片海报", scenario=turbo, text_free_poster=True)
         self.assertIn("无任何文字", res_bg["prompt"])
         res_non_poster = optimize_prompt("60岁老渔民黑白肖像", scenario=turbo, style="photo_real")
-        self.assertIn("避免出现无意义铭牌", res_non_poster["prompt"])
+        self.assertNotIn("避免出现无意义铭牌", res_non_poster["prompt"])
 
         # Rule 4: Precision structure & dynamic multi-subject warnings
         res_watch = optimize_prompt("银色机械潜水表微距摄影", scenario=turbo, style="photo_real")

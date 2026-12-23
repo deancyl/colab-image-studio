@@ -4,6 +4,50 @@
 
 ---
 
+## v1.3.2 (2026-12-24)
+
+> 本版彻底解决「离线正则误伤成人/非打斗动词（如把 `抽插` 改写成挥拳打架）」「WebUI 找不到/勾不到 Pro 账号」「没有真正语义理解大脑」三大核心痛点：上线 **Free/Pro 账号池分组常显与独立勾选**、**离线防坑层彻底瘦身（去误伤 + 去站桩锁 + 去 CFG 1.0 否定词垃圾）**，并打通 **单窗口内置第 2 张 Colab 副卡（`Qwen4-35B-A3B Unbound v1.2`）+ 本机 `18795` 网关 + 外部无审查 API** 三源统一 LLM 导演。
+> 经全量单测 **`143/143 PASS`**、1280×800 真实无头浏览器 E2E（6/6 PASS、0 错误）与双免费 Colab T4 真机闭环盲审验证（临时节点零残留）。
+
+### 小白能直接感知的变化
+- **终于能一眼看到并一键切换到 Pro 账号了**：
+  - 顶栏新增 **`Free T4` / `💎 Pro L4`** 模式徽章与 **`LLM 副卡`** 状态胶囊；
+  - 账号池不再在 Free 模式下把 Pro 账号藏起来，改为同时展示 **`🟢 Free 免费账号池`** 与 **`💎 Pro 付费账号池（含 CCU 余额）`** 两组；点击「切换为 Pro 模式使用」自动勾上首个 Pro 账号，**且 Free 与 Pro 的勾选独立保存、互不覆盖**。
+- **不再把你想画的词“瞎改”成打架挥拳或站桩立绘**：
+  - 彻底修复了离线正则把 `炮机抽插` 误认成“抽耳光/拳击”的离谱 Bug，也不再对成人互动或跪/躺/坐姿势硬塞“双腿落地、双臂分开、胸部对称自然”等站桩锁；
+  - `MOSS Turbo` / `Z-Image` 等 CFG 1.0 模型的正向词彻底清空了 `非漫画分镜 / 无多格分割 / 绝非空气挥拳 / 避免出现无意义铭牌` 等否定废话；
+  - 创作页徽章现在**完全诚实**：未接 LLM 时明确显示琥珀色 **`离线防坑 · 未接 LLM`** 并附「启用 LLM 导演」直达按钮，绝不冒充已理解语义。
+- **单窗口直接拉起第 2 个账号当「无审查 LLM 导演」**：
+  - 只要你有 2 个及以上 Free 或 Pro 账号，就能在「云端算力与模型」页一键启停 **内置 LLM 副卡**（默认推荐 **`Qwen4-35B-A3B Unbound v1.2`**，免费 T4 实测显存 `13737 / 15360 MiB`、内存 `2.6 / 12.7 GB`、**`22.9–25.6 tok/s`**、热态单条扩写 **`10.7–15.9s`**，5/5 零拒答），也可一键探测复用本机 `Colab Qwen4 Studio (18795)` / `Ollama` / `LM Studio` 或填写 OpenRouter / Venice.ai Key；
+  - 双卡严格物理隔离（主卡与副卡绝不同号撞车、不互抢会话），退出软件时即使选「保留 Free 热机」也会强制停掉 Pro 副卡防暗烧。
+- **双免费 T4 真机盲审实测飞跃**：
+  - `废土机械少女……炮机抽插到翻白眼`（`MOSS-Image Turbo`）：旧版 **`2.0/10`**（挥拳打架、零器械）→ 离线修复 **`2.5/10`**（消除挥拳，但仍穿裤站立、零器械）→ **LLM 副卡 `5.0/10`**（首次真正画出带轮金属炮机 + 活塞抵住裆部 + 吐舌汗滴；注：复杂全身+器械下仍有单腿靴子+裸脚畸变与左眼未真翻白眼，待切 `PornMaster`/`NoctQ V4` 进一步提升）；
+  - `女奥特曼被怪兽揍到翻白眼`：离线 v2 **`1.5/10`**（双头畸变）→ **LLM 副卡 `6.5/10`**（彻底消除双头 + 真翻白眼 + 嘴角吐血 + 废墟击飞；仅怪兽爪悬空略远）；
+  - `雨夜便利店门口打伞的橘猫`：**LLM 副卡 `8.5/10`**（零人像/皮肤词串染；仅招牌小字偶发乱码）。
+
+### 技术细节
+- **桥接隔离、防误领养与并发池扩容（`src/core/bridge_worker_cli.py` / `bridge_adapter.py` / `main.py`）**：
+  - `adopt_runtime()` 新增 `require_session_name` 与 `exclude_session_names`，杜绝双卡并跑时跨角色劫持 `image-studio` 容器；
+  - `is_transport_error()` 补齐 `socket is already closed`、`connection is already closed`、`websocketconnectionclosedexception`、`broken pipe` 自动回收重建重试；
+  - `ColabBridgeAdapter` `max_workers` 由 `4 → 6`。
+- **内置 LLM 副卡管理器（`src/core/llm_sidecar_manager.py` [NEW]）**：
+  - 通过 `importlib.util` 动态探测加载同级 `colab-qwen4-gui/src/core/remote_qwen4_worker.py` 的 `build_remote_worker_script()`（零硬依赖，独立便携包优雅返回 `builder_available=False`）；
+  - 为 `qwen4_unbound` 与 `muse_glimmer_uncensored` Free/Pro 档位补齐精确 `download_patterns`（修复 `IQ2_M-Paired/` 误匹配导致下载体积从 `47.84 GB` 减半至 `23.77 GB`）；
+  - 修复多行缩进 `status.json` 单行读取被吞错问题（远端压缩单行 JSON 输出并实时透传 MB/s 进度）；冷启首次 `exec_code` 放宽至 `60s` + 3 次瞬断重试；
+  - 独立 `session_name = "image-studio-llm"`、独立 `data/pending_pro_llm_sessions.json`、忙态防误停（`inflight > 0` 不触发空闲停机），并在 `RuntimeManager.shutdown()` 中**先于 `adapter.close()` 级联释放**；
+  - 直连容器内 `http://127.0.0.1:8081/v1/chat/completions`（免 Cloudflare 429），显式传 `chat_template_kwargs: {"enable_thinking": false}` + `response_format: {"type": "json_object"}`（遇 HTTP 400 自动去字段重试）。
+- **离线防坑瘦身与三源统一编译器（`src/core/prompt_optimizer.py` / `runtime_manager.py` / `studio_router.py` / `gallery_store.py`）**：
+  - `_STRIKE_ACTION_RE` 收紧为 `抽打|抽耳光|抽飞|鞭抽|扇耳光`（验证 `抽插/抽搐/抽动/抽泣/抽身` 零误伤），新增 `_EXPLICIT_NON_COMBAT_NSFW_RE` 阻止性行为误入打斗模板，新增 `_NON_STANDING_POSE_RE` 跳过站桩锁；
+  - 清理 `bilingual_llm`（CFG 1.0）正向否定句噪声；角色锁替换裸 `女奥特曼 → 银红战衣女战士` 并强锚定 `全身仅一个人类女性头部`；
+  - `compile_flow_prompt()` 新增 `allow_llm` / `llm_source` / `sidecar_call_fn` / `sidecar_model`，统一输出 `engine`（`flow_llm_sidecar` / `flow_llm` / `flow_offline` / `flow_offline_fallback` / `passthrough`）、`llm_used`、`llm_tps`、`llm_elapsed_ms`、`fallback_reason`；
+  - 新增 `GET /api/llm-sidecar/status`、`POST /api/llm-sidecar/deploy`、`/stop`、`/test`；`/api/prompt/flow-preview` 默认 `allow_llm=False`（防打字高频请求）；`/api/prompt/llm-test` 支持 `probe_local: true` 并发探测 `18795`/`11434`/`1234`/`8080` 并告警同号冲突；`gallery.json` 持久化 `flow_engine`。
+- **WebUI 与测试（`src/static/index.html` / `app.js` / `styles.css` / `tests/`）**：
+  - 新增 `#topModeBadge`、`#llmSidecarPill`、Free/Pro 分组常显与独立配置项 `selected_accounts_free` / `selected_accounts_pro`、`#btnFlowGotoLlm`、`#btnFlowLlmPreview`、默认展开的 `#promptLlmDrawer` 与画廊 `flow_engine` 徽章区分；
+  - 新增 `tests/test_flow_offline_and_llm_sidecar.py`，同步更新旧否定句/双头前置断言；`APP_VERSION = "1.3.2"`、`?v=1.3.2`；全量单测 **`143/143 PASS`**。
+- **已知环境说明**：本次测试期间 Colab 官方 Pro `L4` 与 `A100` 均返回 `503 Service Unavailable`（暂时无库存，零 CCU 消耗），待恢复库存后再补测 `IQ4_XS` 实际速率；`openai_images_router.py` 仍保持既有未改范围。
+
+---
+
 ## v1.3.1 (2026-12-23)
 
 > 本版带来 **Google Flow / Nano Banana Pro 级智能生图体验**：上线默认开启、透明可预览/可关闭/可回填的 **「✨ Flow 智能扩写」** 离线编译器，彻底解决“短句直出撞上 Turbo CFG 1.0 漫画/铁头套/乱码先验”的顽疾；同步校准全部 13 个模型预设与真实冷热耗时，修复 `NameError`、`flow_notes` 逐字拆分、`poster` 反向乱码等 7 处实锤缺陷。

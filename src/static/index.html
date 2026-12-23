@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.3.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.2" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -27,6 +27,8 @@
     </nav>
 
     <div class="top-right">
+      <button class="btn xs ghost top-mode-badge" id="topModeBadge" type="button" title="点击前往账号池切换 Free / Pro 算力等级">Free T4</button>
+      <button class="btn xs ghost top-sidecar-badge" id="llmSidecarPill" type="button" title="点击配置/启停第 2 张 Colab 无审查 LLM 副卡">LLM 副卡: 待机</button>
       <div class="gpu-pill" id="gpuPill" title="点击前往云端算力与模型页">
         <span id="pillStatusText">未连接 GPU</span>
         <span class="pill-sep">|</span>
@@ -137,20 +139,22 @@
 
           <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
 
-          <!-- Flow 智能扩写透明开关与预览条（对标 Google Flow / Nano Banana Pro） -->
+          <!-- Flow 智能扩写透明开关与预览条（LLM 导演为主 + 离线防坑兜底） -->
           <div id="flowEnhanceBar" class="flow-enhance-bar">
             <div class="flow-enhance-head">
-              <label class="flow-enhance-toggle" title="默认开启：仅在短句或易翻车裸词时自动补全画风/构图/动作/防乱码约束，保留原意；长句与改图模式自动直通">
+              <label class="flow-enhance-toggle" title="默认开启：接入无审查 LLM 导演时真正读懂任意语义；未接 LLM 时仅做不会改歪原意的离线基础防坑">
                 <input type="checkbox" id="flowAutoEnhanceCheck" checked />
                 <span>✨ Flow 智能扩写</span>
               </label>
-              <span id="flowModeBadge" class="flow-enhance-badge on">自动防崩</span>
+              <span id="flowModeBadge" class="flow-enhance-badge warn">离线防坑 · 未接 LLM</span>
               <div class="inline-actions flow-enhance-actions">
+                <button class="btn xs ghost hidden" id="btnFlowGotoLlm" type="button" title="前往配置无审查 LLM 副卡或 18795 网关">启用 LLM 导演</button>
+                <button class="btn xs ghost hidden" id="btnFlowLlmPreview" type="button" title="调用已就绪的无审查 LLM 导演实时试编译当前输入">🤖 用 LLM 预览</button>
                 <button class="btn xs ghost" id="btnFlowTogglePreview" type="button">查看实际送模词</button>
                 <button class="btn xs primary hidden" id="btnFlowLockToInput" type="button" title="把扩写后的提示词填入输入框方便继续微调（支持撤销）">锁定扩写词到输入框</button>
               </div>
             </div>
-            <div id="flowPreviewHint" class="flow-enhance-hint">将自动补全画风/构图/动作/防乱码约束，保留原意（点击查看实际送模词）</div>
+            <div id="flowPreviewHint" class="flow-enhance-hint">当前未接 LLM，仅做安全基础防坑（不会乱套打架/站桩模板）；点击「启用 LLM 导演」获完整语义理解</div>
             <div id="flowPreviewDrawer" class="flow-preview-drawer hidden">
               <div id="flowPreviewMeta" class="flow-preview-meta"></div>
               <pre id="flowPreviewPrompt" class="flow-preview-box"></pre>
@@ -730,20 +734,82 @@
             </div>
           </div>
 
-          <details class="sub-drawer mt-8" id="promptLlmDrawer">
-            <summary>🪄 提示词优化器 LLM（推荐云端 API，支持本地离线回退）</summary>
+          <details class="sub-drawer mt-8" id="promptLlmDrawer" open>
+            <summary>🧠 无审查 LLM 导演大脑（内置第 2 张 Colab 副卡 / 18795 网关 / 外部 API）</summary>
             <div class="sub-drawer-body">
-              <label class="check-inline">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="llmSourceSelect">导演大脑来源</label>
+                  <select id="llmSourceSelect">
+                    <option value="auto">自动优选（副卡就绪 → 外部 API → 离线防坑）</option>
+                    <option value="sidecar">内置第 2 张 Colab 卡（Qwen4 Unbound v1.2）</option>
+                    <option value="gateway_18795">复用本机 Colab Qwen4 Studio (18795)</option>
+                    <option value="openai_api">外部 / 本地 OpenAI 兼容 API</option>
+                    <option value="offline">仅离线基础防坑（不调用 LLM）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>当前状态</label>
+                  <div id="llmSidecarStatusText" class="muted-text" style="padding-top:7px;">副卡待机 · 未启动</div>
+                </div>
+              </div>
+
+              <!-- 内置第 2 张 Colab 副卡控制区 -->
+              <div class="drive-guide-box mt-8" id="llmSidecarBox">
+                <div class="card-head">
+                  <span class="drive-guide-title">⚡ 内置 LLM 副卡（单窗口一键启，严格使用不重叠账号）</span>
+                  <div class="inline-actions">
+                    <button class="btn xs primary" id="btnDeployLlmSidecar" type="button">启动 LLM 副卡</button>
+                    <button class="btn xs ghost hidden" id="btnTestLlmSidecar" type="button">测速</button>
+                    <button class="btn xs warn hidden" id="btnStopLlmSidecar" type="button">释放副卡</button>
+                  </div>
+                </div>
+                <div class="grid-2 mt-8">
+                  <div class="field">
+                    <label for="llmSidecarModeSelect">副卡算力等级</label>
+                    <select id="llmSidecarModeSelect">
+                      <option value="free">Colab Free (T4 · IQ2_M · 实测 36–49 tok/s)</option>
+                      <option value="pro">Colab Pro (L4/A100 · IQ4_XS 高精度)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="llmSidecarGpuSelect">副卡目标显卡</label>
+                    <select id="llmSidecarGpuSelect">
+                      <option value="T4">T4</option>
+                      <option value="L4">L4</option>
+                      <option value="A100">A100</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid-2 mt-8">
+                  <div class="field">
+                    <label for="llmSidecarModelSelect">无审查模型</label>
+                    <select id="llmSidecarModelSelect">
+                      <option value="qwen4_unbound">Qwen4-35B-A3B Unbound v1.2（推荐 · 0.5% 拒答）</option>
+                      <option value="muse_glimmer_uncensored">Muse Glimmer 1.5 30B Uncensored（实验）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="llmSidecarAccountSelect">副卡专用账号（自动排除生图主卡）</label>
+                    <select id="llmSidecarAccountSelect"></select>
+                  </div>
+                </div>
+                <div id="llmSidecarNote" class="muted-text mt-8">提示：免 Cloudflare 隧道，直接经 Colab 内核通信（关思考约 2–5 秒/条），空闲自动停机止费。</div>
+              </div>
+
+              <label class="check-inline mt-8">
                 <input type="checkbox" id="promptLlmEnabledCheck" />
-                启用云端/本地 OpenAI 兼容无审查 LLM 深度润色（不可用时自动无缝回退离线扩写）
+                启用外部/本地 OpenAI 兼容无审查 LLM（含 18795 网关；不可用时自动降级离线防坑）
               </label>
               <div class="inline-actions">
-                <span class="muted-text">云端推荐（免本机显卡）：</span>
-                <button class="btn xs primary" type="button" data-llm-preset="https://openrouter.ai/api/v1" data-llm-model="cognitivecomputations/dolphin-mistral-24b-venice-edition" data-llm-kind="cloud">OpenRouter (Dolphin Venice)</button>
-                <button class="btn xs ghost" type="button" data-llm-preset="https://api.venice.ai/api/v1" data-llm-model="venice-uncensored" data-llm-kind="cloud">Venice.ai (零日志原生无审查)</button>
+                <span class="muted-text">快捷接入：</span>
+                <button class="btn xs primary" type="button" id="btnProbeLocalLlm">🔍 探测本机 18795 / Ollama</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:18795/v1" data-llm-model="qwen4-35b-a3b-unbound" data-llm-kind="local">Qwen4 Studio (18795)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://openrouter.ai/api/v1" data-llm-model="cognitivecomputations/dolphin-mistral-24b-venice-edition" data-llm-kind="cloud">OpenRouter (Dolphin Venice)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://api.venice.ai/api/v1" data-llm-model="venice-uncensored" data-llm-kind="cloud">Venice.ai</button>
               </div>
               <div class="inline-actions">
-                <span class="muted-text">本地离线回退：</span>
+                <span class="muted-text">本地离线：</span>
                 <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:11434/v1" data-llm-model="huihui_ai/qwen3-abliterated:14b" data-llm-kind="local">Ollama (11434)</button>
                 <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:1234/v1" data-llm-model="" data-llm-kind="local">LM Studio (1234)</button>
                 <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:8080/v1" data-llm-model="" data-llm-kind="local">llama-server (8080)</button>
@@ -945,8 +1011,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.3.1"></script>
-  <script src="/static/poster_overlay.js?v=1.3.1"></script>
-  <script src="/static/app.js?v=1.3.1"></script>
+  <script src="/static/canvas_mask.js?v=1.3.2"></script>
+  <script src="/static/poster_overlay.js?v=1.3.2"></script>
+  <script src="/static/app.js?v=1.3.2"></script>
 </body>
 </html>
