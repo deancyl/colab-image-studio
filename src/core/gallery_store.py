@@ -55,6 +55,12 @@ class GalleryStore:
                 pnginfo.add_text("colab_image_studio", json.dumps(metadata, ensure_ascii=False))
                 if metadata.get("prompt"):
                     pnginfo.add_text("prompt", str(metadata["prompt"]))
+                if metadata.get("raw_prompt"):
+                    pnginfo.add_text("raw_prompt", str(metadata["raw_prompt"]))
+                if "flow_enhanced" in metadata:
+                    pnginfo.add_text("flow_enhanced", "true" if metadata.get("flow_enhanced") else "false")
+                if metadata.get("flow_notes"):
+                    pnginfo.add_text("flow_notes", json.dumps(metadata["flow_notes"], ensure_ascii=False))
                 buf = io.BytesIO()
                 img.save(buf, format="PNG", pnginfo=pnginfo)
                 final_bytes = buf.getvalue()
@@ -74,6 +80,10 @@ class GalleryStore:
                 atomic_write_bytes(safe_resolve_under(self.outputs_dir, preview_rel), preview_bytes)
             except Exception:
                 preview_rel = ""
+        raw_prompt_val = str(metadata.get("raw_prompt") if metadata.get("raw_prompt") is not None else (metadata.get("prompt") or ""))
+        flow_notes_raw = metadata.get("flow_notes")
+        flow_notes_list = [str(x) for x in flow_notes_raw if str(x).strip()] if isinstance(flow_notes_raw, (list, tuple)) else ([str(flow_notes_raw)] if isinstance(flow_notes_raw, str) and flow_notes_raw.strip() else [])
+        raw_clip_skip = metadata.get("clip_skip")
         record = {
             "id": item_id,
             "rel_path": rel_path,
@@ -88,12 +98,17 @@ class GalleryStore:
             "seed": metadata.get("seed", -1),
             "elapsed_sec": metadata.get("elapsed_sec", 0.0),
             "prompt": str(metadata.get("prompt") or ""),
+            "raw_prompt": raw_prompt_val,
+            "flow_enhanced": bool(metadata.get("flow_enhanced", False)),
+            "flow_notes": flow_notes_list,
             "negative_prompt": str(metadata.get("negative_prompt") or ""),
             "steps": metadata.get("steps", 12),
             "actual_steps": metadata.get("actual_steps"),
             "easycache_skipped": metadata.get("easycache_skipped"),
             "cfg_scale": metadata.get("cfg_scale", 1.0),
             "sampler": str(metadata.get("sampler") or "euler"),
+            "scheduler": str(metadata.get("scheduler") or ""),
+            "clip_skip": (int(raw_clip_skip) if raw_clip_skip is not None else None),
             "mode": str(metadata.get("mode") or "txt2img"),
             "parent_id": str(metadata.get("parent_id") or ""),
             "is_nsfw": bool(metadata.get("is_nsfw", False)),
@@ -169,6 +184,7 @@ class GalleryStore:
             if needle:
                 hay = " ".join([
                     str(it.get("prompt") or ""),
+                    str(it.get("raw_prompt") or ""),
                     str(it.get("negative_prompt") or ""),
                     str(it.get("seed") or ""),
                     str(it.get("id") or ""),
@@ -263,7 +279,8 @@ class GalleryStore:
                     zf.write(p, arcname=p.name)
                     meta_rows.append({k: it.get(k) for k in (
                         "id", "created_at", "width", "height", "seed", "steps", "actual_steps",
-                        "cfg_scale", "sampler", "scenario_id", "mode", "parent_id", "prompt",
+                        "cfg_scale", "sampler", "scheduler", "clip_skip", "scenario_id", "mode", "parent_id",
+                        "prompt", "raw_prompt", "flow_enhanced", "flow_notes",
                         "negative_prompt", "favorite", "tags", "is_nsfw", "elapsed_sec",
                     )})
             zf.writestr("metadata.json", json.dumps(meta_rows, ensure_ascii=False, indent=2))

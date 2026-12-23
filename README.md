@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.3.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.1-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -24,12 +24,12 @@
 | 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 安全步数 / 默认 |
 | :--- | :--- | :--- | :--- | :--- |
 | **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测花房 9.5/10 · 锁姿换装 8.8/10（~15–73s）· 45s 真 i2i 改姿** | 锁定 8 步（CFG 1.0） |
-| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key） | **实测 SFW 9.3/10（~43–75s）**；2.5D 文生图首选（仅推荐文生图） | 8–10 步 / 默认 10 |
+| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key） | **实测冷启 ~68s / 热机 ~40s / inpaint ~54s（SFW 9.3/10 · 奥特曼 Flow 9.3/10）** | 8–10 步 / 默认 10 |
 | **主力** | **MommyMia 2.5D** | `75dhsx7/mommymia`（`semiRealIllustrious_v20.safetensors`，免 Key） | **实测微笑重绘 8.5/10 · NSFW i2i 8.1/10（~17–90s）**；兼容 Illustrious LoRA | 24–40 步 / 默认 32 |
 | **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **纯 2D 动漫 / 强动作 LoRA 首选（实测 ~69–87s，`cs2` 零白图）** | 22–36 步 / 默认 28 |
 | **主力** | **Z-Image-Turbo 6B** | `z_image_turbo-Q4_K.gguf` + `ae.safetensors`（免 Key 已修复） | **实测 8.3/10（~65s）· 中英海报标杆（中文 100% 精准，非 NSFW）** | 8–9 步 / 默认 8 |
-| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测真人 9.1/10 · Pre-tint v3 一键换色 9.3/10（~22s）** | 24–40 步 / 默认 32 |
-| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (Q4_K_M)` + `flux2-vae`（免 Key 已修复） | **实测街拍冠军 9.7/10（~54s）· 锁主体换景 8.4/10（~91s）** | 8–12 步 / 默认 12 |
+| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测真人 9.1/10 · Pre-tint v3 一键换色 9.3/10（~22s）** | 24–40 步 / 默认 32（`dpm++2m/karras/CFG 5.0/cs2`） |
+| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (Q4_K_M)` + `flux2-vae`（免 Key 已修复） | **实测街拍冠军 9.7/10（~54s）· 锁主体换景 8.4/10（~91s）** | 4–12 步 / 默认 8（`simple/fs=3.0`） |
 | 折叠兼容 | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（非商用） | **实测暗调 2.5D 成人 CG 天花板 9.4/10（~178s，需 CPU 卸载）** | 20–32 步 / 默认 25 |
 | 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测银发空灵 9.2/10（~83–184s，Spectrum 加速）** | 18–28 步 / 默认 20 |
 | 折叠兼容 | **RouWei 0.8 Epsilon** | `Minthy/RouWei-0.8`（`rouwei_080_epsilon_fp16.safetensors`） | 2.5D 细腻插画（默认 `CFG` 已下调至 `4.5` 防过锐噪点） | 24–40 步 / 默认 32 |
@@ -51,7 +51,7 @@
 - 内置一键「检测状态 / 尝试自动启用」权限自检卡片，前置引导缺失的 GCP/Drive API 授权。
 
 ### 5. 零门槛 WebUI + 双轨无审查提示词优化器 + Windows 桌面原生体验
-- **Stable Diffusion WebUI 风格界面**：顶部标签页涵盖「文生图 / 图生图 / 局部重绘 / 指令改图 / 历史画廊 / 云端算力与模型」；内置改图能力硬门禁（`#editCompatBanner` + 一键切换 `Qwen-Image-2.1 Turbo`）、**提示词输入后主动防护条（`#promptGuardBar`）与高危拦截弹窗（`#promptGuardModal`）**（自动识别正向框内联 `NEGATIVE PROMPT:`、画幅不符、否定式畸变散词、SDXL 中文、`EasyCache` 高遮挡姿势与首行 `PROMPT:` 前缀，支持一键修复与撤销）、MOSS 负向词防崩保护，以及 **「🪄 一键优化提示词 / ↩ 还原原句」**（默认零配置离线结构化扩写，并内置 **OpenRouter / Venice.ai** 云端优先无审查 LLM 预设与 **Ollama / LM Studio / llama-server** 本地离线回退）、纯前端更新免关 GPU 提示、画质档位预设、实时出图预览与灯箱大图、不打断文本选区的增量日志流。
+- **Stable Diffusion WebUI 风格界面**：顶部标签页涵盖「文生图 / 图生图 / 局部重绘 / 指令改图 / 历史画廊 / 云端算力与模型」；内置 **✨ Flow 智能扩写**（默认开启、可实时预览/锁定/一键关闭直出原句，双轨保存 `raw_prompt` 与实际送模词并支持画廊回填）、按模型定制的「灵感短句胶囊」、改图能力硬门禁（`#editCompatBanner` + 一键切换 `Qwen-Image-2.1 Turbo`）、**提示词输入后主动防护条（`#promptGuardBar`）与高危拦截弹窗（`#promptGuardModal`）**（含裸短句/强 IP 先验提示、内联 `NEGATIVE PROMPT:`、画幅不符、否定式畸变散词、SDXL 中文、`EasyCache` 高遮挡姿势与首行 `PROMPT:` 前缀，支持一键修复与撤销）、MOSS 负向词防崩保护，以及 **「🪄 一键优化提示词 / ↩ 还原原句」**（默认零配置离线结构化扩写，并内置 **OpenRouter / Venice.ai** 云端优先无审查 LLM 预设与 **Ollama / LM Studio / llama-server** 本地离线回退）、纯前端更新免关 GPU 提示、画质档位预设、实时出图预览与灯箱大图、不打断文本选区的增量日志流。
 - **无黑框独立窗口与系统托盘**：通过纯 ASCII `run-gui.vbs` 脱钩拉起，独立 Edge `--app` 窗口配专属 `--user-data-dir` 防止与主浏览器冲突；内置 Win32 `Local\` 单实例互斥锁与右下角 `pystray` 托盘，支持**双轨退出模式**（“仅退出本地保留 Free / 强停 Pro” 或 “彻底退出并释放全部云端 GPU”）。
 
 ### 6. 本地 OpenAI 兼容生图 API
@@ -74,7 +74,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.3.0.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.3.1.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。

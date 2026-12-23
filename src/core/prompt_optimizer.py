@@ -9,9 +9,9 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from .prompt_guard import strip_inline_sections
+    from .prompt_guard import apply_safe_ahegao_expansion, inspect_prompt_sparsity, strip_inline_sections
 except (ImportError, ValueError):
-    from core.prompt_guard import strip_inline_sections  # type: ignore
+    from core.prompt_guard import apply_safe_ahegao_expansion, inspect_prompt_sparsity, strip_inline_sections  # type: ignore
 
 STYLE_PRESETS: Dict[str, Dict[str, str]] = {
     "auto": {
@@ -78,11 +78,43 @@ DEFAULT_SDXL_PHOTO_NEG = (
 # Longest-key-first CN -> (EN tag, optional emphasis weight)
 _CN_EN_DICT: List[Tuple[str, str, Optional[float]]] = sorted(
     [
-        ("女奥特曼", "adult female ultraman cosplay girl, silver and red tight glossy bodysuit, glowing blue chest color timer", None),
+        ("女奥特曼", "adult female ultraman cosplay woman, silver and red tight glossy bodysuit, glowing blue chest color timer", None),
         ("奥特曼", "ultraman inspired silver and red tight bodysuit, glowing blue chest color timer", None),
         ("东方龙女", "eastern dragon girl, adult chinese woman, elegant antler-like dragon horns, slender dragon tail", None),
+        ("赛博朋克", "cyberpunk, futuristic neon city", None),
         ("龙女", "dragon girl, dragon horns, dragon tail", None),
         ("猫娘", "cat girl, cat ears, cat tail", None),
+        ("黑猫", "black cat, sleek dark fur, glowing amber eyes, feline", None),
+        ("橘猫", "orange tabby cat, fluffy fur, feline", None),
+        ("白猫", "white cat, soft fur, feline", None),
+        ("猫咪", "cat, detailed fur, feline", None),
+        ("小猫", "kitten, soft fur, feline", None),
+        ("柴犬", "shiba inu dog, expressive eyes, fluffy fur", None),
+        ("小狗", "puppy, detailed fur", None),
+        ("猫", "cat, detailed fur", None),
+        ("狗", "dog, detailed fur", None),
+        ("东京", "Tokyo street, Japanese urban alley", None),
+        ("雨夜", "rainy night, wet reflective asphalt, raindrops, puddle reflections", None),
+        ("下雨", "raining, raindrops, wet surfaces", None),
+        ("咖啡店", "coffee shop, cafe", None),
+        ("咖啡馆", "coffee shop, cafe", None),
+        ("咖啡", "coffee, roasted coffee cup", None),
+        ("酒红色", "deep burgundy wine red", None),
+        ("酒红", "deep burgundy wine red", None),
+        ("绿裙子", "green dress", None),
+        ("裙子", "dress, flowing skirt", None),
+        ("极简", "minimalist, clean geometric lines, flat vector design", None),
+        ("标志", "logo emblem, iconic brand mark, centered composition, generous negative space", None),
+        ("徽标", "logo emblem, clean vector mark, centered composition", None),
+        ("图标", "minimalist icon mark, clean vector edges", None),
+        ("海报", "movie poster, dramatic key visual, balanced composition", None),
+        ("樱花", "cherry blossoms, falling pink petals", None),
+        ("雪山", "snow-capped mountain peaks", None),
+        ("森林", "lush misty forest, dappled sunlight", None),
+        ("星空", "starry night sky, milky way", None),
+        ("古风", "traditional Chinese aesthetic, elegant flowing hanfu", None),
+        ("霓虹", "vibrant neon lighting, colorful reflections", None),
+        ("机械", "mecha, mechanical details, metallic armor", None),
         ("兔女郎", "bunny girl, rabbit ears, strapless leotard, fishnet pantyhose", None),
         ("狐狸精", "fox girl, fox ears, fluffy fox tails", None),
         ("魅魔", "succubus, small demon horns, slender demon tail", None),
@@ -115,9 +147,19 @@ _CN_EN_DICT: List[Tuple[str, str, Optional[float]]] = sorted(
         ("凌辱", "pinned down, restrained, helpless expression", 1.15),
         ("高潮", "orgasm, intense climax expression, trembling body, heavy blush", 1.25),
         ("阿黑颜", "ahegao, rolling eyes, tongue out, saliva, heavy blush", 1.25),
-        ("翻白眼", "rolling eyes", 1.2),
+        ("翻白眼", "rolling eyes", 1.25),
         ("吐舌", "tongue out, saliva", 1.2),
+        ("微笑", "warm gentle smile, smiling eyes", None),
+        ("哭喊", "crying out, tears, wincing", None),
+        ("流泪", "tears rolling down cheeks, crying", None),
+        ("惊恐", "shocked terrified expression, wide open eyes, cold sweat", None),
+        ("生无可恋", "empty hollow eyes, dull lifeless gaze, exhausted despair", None),
+        ("笑", "smiling, warm expression", None),
+        ("哭", "crying, glistening tears", None),
         ("潮红", "heavy blush, flushed skin", 1.15),
+        ("脸红", "blush, flushed cheeks", None),
+        ("被揍", "punched, direct impact hit, recoiling off-balance", 1.2),
+        ("揍", "punch impact, recoiling", None),
         ("流汗", "sweat, glossy wet skin, glistening sweat drops", None),
         ("汗珠", "glistening sweat drops, glossy skin", None),
         ("回眸", "looking back over shoulder", None),
@@ -140,13 +182,60 @@ _CN_EN_DICT: List[Tuple[str, str, Optional[float]]] = sorted(
     reverse=True,
 )
 
-_HERO_SUIT_RE = re.compile(r"(奥特曼|战衣|机甲|骑士|假面|战士|英雄|皮套|铠甲|装甲|cosplay)", re.IGNORECASE)
+_HERO_SUIT_RE = re.compile(r"(奥特曼|战衣|机甲|骑士|假面|战士|英雄|皮套|铠甲|装甲|特摄|超人|cosplay|\b(?:ultraman|kamen[ \t]+rider|mecha|superhero|knight)\b)", re.IGNORECASE)
 _BARE_EXPLICIT_RE = re.compile(r"(全裸|赤裸|裸体|裸身|完全裸露|上半身裸|脱光|\bnude\b|\bnaked\b|\btopless\b)", re.IGNORECASE)
-_HELMET_EXPLICIT_RE = re.compile(r"(戴头盔|金属头套|蒙面|全遮面|面具遮脸|helmet on)", re.IGNORECASE)
+_HELMET_EXPLICIT_RE = re.compile(r"(戴头盔|戴着头盔|金属头套|蒙面|全遮面|面具遮脸|头套遮脸|helmet on|full helmet|wearing helmet)", re.IGNORECASE)
 _LIMB_EXPLICIT_RE = re.compile(r"(双手|左手|右手|手臂|五指|双腿|双脚|脚踝|跪在|躺着|站立|hands|legs|feet)", re.IGNORECASE)
 _RESTRAINED_RE = re.compile(r"(凌辱|缠绕|触手|压制|捆绑|怪兽|restrained|tentacle|pinned)", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_POSTER_RE = re.compile(r"(海报|宣传单|封面|排版|poster|typography|写着)", re.IGNORECASE)
+_POSTER_RE = re.compile(r"(海报|宣传单|封面|排版|主视觉|电影海报|活动海报|poster|typography|key visual|写着)", re.IGNORECASE)
+_LOGO_RE = re.compile(r"(标志|图标|徽标|品牌logo|极简logo|\blogo\b|\bicon\b|\bemblem\b|\bbrand mark\b|\bmonogram\b)", re.IGNORECASE)
+_COMIC_RE = re.compile(r"(四格|多格|分镜|漫画格|连环画|comic panel|4koma|manga page|storyboard)", re.IGNORECASE)
+_NSFW_INTENT_RE = re.compile(
+    r"(全裸|赤裸|裸体|裸身|完全裸露|半裸|露胸|露点|脱光|高潮|阿黑颜|凌辱|捆绑|触手|束缚|做爱|性交|内射|潮吹|口交|自慰|揉胸|乳交|"
+    r"\b(?:nude|naked|topless|nsfw|explicit|orgasm|ahegao|tentacle|bondage|shibari|sex|hentai)\b)",
+    re.IGNORECASE,
+)
+_HUMAN_SUBJECT_RE = re.compile(
+    r"(女奥特曼|奥特曼|女战士|女骑士|女侠|女孩|少女|少年|御姐|美少女|妹子|娘|女性|女人|男人|男性|小姐|萝莉|人妻|仙女|魔女|"
+    r"修女|女仆|护士|猫娘|兔女郎|龙女|狐狸精|魅魔|魔法少女|精灵|大叔|老渔民|老人|阿姨|老奶奶|青年|王子|帅哥|朋友|人物|角色|人像|肖像|模特|"
+    r"骑士|战士|英雄|假面|超人|她|他|\b(?:woman|girl|lady|female|man|boy|male|person|people|friends|model|portrait|ultraman|knight|warrior|hero|cosplay|1girl|1woman|1boy)\b)",
+    re.IGNORECASE,
+)
+_FEMALE_RE = re.compile(
+    r"(女奥特曼|女战士|女骑士|女侠|女孩|少女|御姐|美少女|妹子|妹|娘|女性|女人|女|小姐|人妻|仙女|魔女|"
+    r"修女|女仆|护士|猫娘|兔女郎|龙女|狐狸精|魅魔|魔法少女|阿姨|老奶奶|妇人|她|\b(?:woman|girl|lady|female|1girl|1woman|she|her)\b)",
+    re.IGNORECASE,
+)
+_MALE_RE = re.compile(
+    r"(老渔民|大叔|少年|男孩|男人|男性|男子|大汉|王子|帅哥|绅士|男|他|\b(?:man|boy|male|1boy|gentleman|his|him)\b)",
+    re.IGNORECASE,
+)
+_ANIMAL_RE = re.compile(
+    r"(黑猫|白猫|橘猫|猫咪|小猫|猫|小狗|柴犬|金毛|狗|狼|狐狸(?!精|娘)|老虎|狮子|熊|苍鹰|老鹰|鲸鱼|海豚|企鹅|兔子(?!娘)|小鸟|蝴蝶|锦鲤|宠物|"
+    r"\b(?:cat|kitten|dog|puppy|shiba|wolf|fox|tiger|lion|bear|eagle|whale|dolphin|bird|butterfly|fish)\b)",
+    re.IGNORECASE,
+)
+_OBJECT_SCENE_RE = re.compile(
+    r"(咖啡店|咖啡馆|咖啡|茶杯|腕表|手表|机械表|潜水表|耳机|芯片|汽车|跑车|建筑|城市|街景|夜景|森林|海滩|雪山|日落|湖泊|星空|雨夜|"
+    r"美食|拉面|寿司|蛋糕|花束|室内|客厅|风景|山水|东京|樱花|\b(?:coffee|watch|headphones|landscape|mountain|lake|cityscape|street|car|food|building|sunset|forest|beach|room|interior)\b)",
+    re.IGNORECASE,
+)
+_STRIKE_ACTION_RE = re.compile(r"(被.{0,14}(?:揍|打|击中|拳击|踢|踹|撞|扇|抽|砸|轰|拍飞)|挨揍|受击|重拳|\bpunched\b|\bstruck\b|\bhit\b|\bkicked\b)", re.IGNORECASE)
+_MONSTER_RE = re.compile(r"(怪兽|巨兽|怪物|魔物|恶魔|怪物头|\b(?:monster|kaiju|beast|creature)\b)", re.IGNORECASE)
+_RESTRAINED_BIND_RE = re.compile(r"(被.{0,12}(?:缚|捆绑|缠绕|束缚|锁|绑)|捆绑|触手|绳缚|\b(?:tentacle|bondage|shibari|tied up|restrained)\b)", re.IGNORECASE)
+_CONTACT_ACTION_RE = re.compile(r"(按住|压在|压制|抱住|搂着|掐住|抓着|咬住|扑倒|推倒|凌辱|追逐|踩在|\b(?:pinned|grabbing|hugging|biting|holding down)\b)", re.IGNORECASE)
+_GENERIC_ACTION_RE = re.compile(r"(奔跑|跳跃|挥剑|飞翔|冲刺|踢腿|格斗|战斗|对决|扣篮|打斗|\b(?:running|jumping|fighting|battle|swinging|dunk)\b)", re.IGNORECASE)
+_EXPR_ROLL_EYES_RE = re.compile(r"(翻白眼|\brolling eyes\b|\beye roll\b)", re.IGNORECASE)
+_EXPR_AHEGAO_RE = re.compile(r"(阿黑颜|\bahegao\b)", re.IGNORECASE)
+_EXPR_ORGASM_RE = re.compile(r"(高潮|绝顶|失神|\borgasm\b|\bclimax\b)", re.IGNORECASE)
+_EXPR_PAIN_RE = re.compile(r"(被.{0,12}(?:揍|打|击中|踢|撞|砸)|惨叫|痛呼|疼痛|呜咽|\bwincing\b|\bin pain\b)", re.IGNORECASE)
+_EXPR_TONGUE_RE = re.compile(r"(吐舌|\btongue out\b)", re.IGNORECASE)
+_EXPR_SMILE_RE = re.compile(r"(微笑|开心|露齿笑|笑意|\bsmil(?:e|ing)\b)", re.IGNORECASE)
+_EXPR_CRY_RE = re.compile(r"(流泪|哭泣|哭喊|掉眼泪|泪珠|哭|\bcrying\b|\btears?\b)", re.IGNORECASE)
+_EXPR_SHOCK_RE = re.compile(r"(惊恐|震惊|吓到|害怕|骇然|\bshocked\b|\bterrified\b)", re.IGNORECASE)
+_EXPR_DESPAIR_RE = re.compile(r"(生无可恋|绝望|崩溃|呆滞|\bempty eyes\b|\bdespair\b)", re.IGNORECASE)
+_EXPR_BLUSH_RE = re.compile(r"(潮红|脸红|羞涩|红晕|\bblush\b)", re.IGNORECASE)
 _VAGUE_COUNT_RE = re.compile(r"(几艘|几只|几个|几位|数名|若干|several|a few)", re.IGNORECASE)
 _PRECISION_ITEM_RE = re.compile(r"(腕表|手表|机械表|潜水表|耳机|watch|headphones)", re.IGNORECASE)
 _DYNAMIC_MULTI_RE = re.compile(r"(扣篮|碰杯|多人|三人|两位|三位|打斗|奔跑|篮球|dunk|clink|friends)", re.IGNORECASE)
@@ -167,7 +256,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
@@ -249,15 +338,322 @@ _REFUSAL_MARKERS = (
 )
 
 
+_MODEL_PROFILES: Dict[str, Dict[str, str]] = {
+    "moss-image-sft-turbo": {
+        "label": "MOSS Turbo 2.5D 电影长句",
+        "style_key": "anime_cg",
+        "zh_tone": "电影级 2.5D 厚涂插画质感，光影立体通透，材质高光与环境反射丰富细腻",
+        "zh_light": "冷暖撞色戏剧布光，空气微尘与体积光层次分明，肤质与材质高光清晰锐利。",
+    },
+    "moss-image-sft": {
+        "label": "MOSS SFT 叙事长句",
+        "style_key": "anime_cg",
+        "zh_tone": "电影级 2.5D 精致叙事插画质感，笔触细腻，画面层次丰富",
+        "zh_light": "层次分明的自然与戏剧混合光影，细节锐利通透，比例严谨自然。",
+    },
+    "pornmaster-moss-turbo-v3": {
+        "label": "PornMaster MOSS 成人精修",
+        "style_key": "anime_cg",
+        "zh_tone": "高细节 2.5D 成人精致厚涂插画，真实细腻的肌肤纹理与柔和汗光质感",
+        "zh_light": "立体体积光影与柔和皮肤高光，清晰呈现真实身体曲线、微汗反光与生动神态。",
+    },
+    "qwen-image-21-turbo-uncensored": {
+        "label": "Qwen2.1 Turbo 清晰构图",
+        "style_key": "anime_cg",
+        "zh_tone": "电影级高清 2.5D/写实融合原画质感，前景中景背景空间透视严密清晰",
+        "zh_light": "自然通透的电影级光线，主次分明，材质质感与物理接触阴影真实准确。",
+    },
+    "noctq-v4-qwen-image-21": {
+        "label": "NoctQ V4 暗调电影 CG",
+        "style_key": "cinematic_dark",
+        "zh_tone": "暗调电影级 2.5D 厚涂 CG，强烈明暗对比与极具张力的戏剧氛围",
+        "zh_light": "低照度冷暖边缘光与伦勃朗布光，皮肤汗渍与光泽材质反光清晰锐利。",
+    },
+    "z-image-turbo": {
+        "label": "Z-Image 排版与海报",
+        "style_key": "anime_cg",
+        "zh_tone": "高级视觉平面与影视级主视觉质感，构图克制大气、主体轮廓清晰锐利",
+        "zh_light": "高级商业布光，色彩统一克制，留白均衡，细节干净利落无杂点。",
+    },
+    "flux2-klein-photo": {
+        "label": "FLUX.2 自然光写实街拍",
+        "style_key": "photo_real",
+        "zh_tone": "真实自然光全画幅单反摄影，35mm/50mm 纪实胶片质感，零 AI 磨皮塑料感",
+        "zh_light": "自然真实环境光与轻微胶片颗粒，真实皮肤微瑕与环境反光，浅景深自然虚化。",
+    },
+    "cyberrealistic-xl-nsfw": {
+        "label": "CyberRealistic XL 写实摄影",
+        "style_key": "photo_real",
+        "en_prefix": "candid unretouched photo, raw photo, photorealistic, dslr, 85mm f/1.8, natural skin pores, subtle film grain",
+    },
+    "illustrious-xl-uncensored": {
+        "label": "Illustrious XL 纯 2D 动漫",
+        "style_key": "anime_cel",
+        "en_prefix": "masterpiece, best quality, amazing quality, 2d anime illustration, clean lineart, vibrant cel shading",
+    },
+    "semireal-illustrious-25d": {
+        "label": "MommyMia 2.5D 半写实",
+        "style_key": "anime_cg",
+        "en_prefix": "masterpiece, best quality, amazing quality, 2.5d, semi-realistic anime CG, painterly shading, luminous skin",
+    },
+    "rouwei-08-epsilon": {
+        "label": "RouWei 0.8 细腻 2.5D 插画",
+        "style_key": "anime_cg",
+        "en_prefix": "masterpiece, best quality, 2.5d delicate illustration, rich painterly shading, atmospheric lighting",
+    },
+}
+
+
+_NEUTRAL_ZH_LIGHT = "层次分明的电影级光影，环境反射与材质纹理细节锐利通透，画面色彩协调自然。"
+_NEUTRAL_ZH_TONE_MAP: Dict[str, str] = {
+    "moss-image-sft-turbo": "电影级 2.5D 高清插画质感，光影立体通透，材质高光与环境反射丰富细腻",
+    "pornmaster-moss-turbo-v3": "高细节 2.5D 精致厚涂插画质感，光影层次丰富，材质反射锐利细腻",
+    "flux2-klein-photo": "真实自然光全画幅单反摄影，35mm/50mm 纪实胶片质感，零 AI 塑料感",
+}
+
+
+def _resolve_zh_tone(prof: Dict[str, str], scenario: Dict[str, Any], *, is_human: bool) -> str:
+    if not is_human:
+        sc_id = str(scenario.get("id") or "").strip().lower()
+        if sc_id in _NEUTRAL_ZH_TONE_MAP:
+            return _NEUTRAL_ZH_TONE_MAP[sc_id]
+        tone = prof.get("zh_tone") or ""
+        if not any(k in tone for k in ("肤", "肌", "汗", "人体", "身体曲线")):
+            return tone
+        return "高清电影级精致画面质感，光影立体通透，材质纹理丰富细腻"
+    return prof.get("zh_tone") or ""
+
+
+def _resolve_zh_light(prof: Dict[str, str], st_meta: Dict[str, str], style: str, *, is_human: bool) -> str:
+    if not is_human:
+        light = prof.get("zh_light") or ""
+        if light and not any(k in light for k in ("肤", "肌", "汗", "人体", "身体曲线")):
+            return light
+        return _NEUTRAL_ZH_LIGHT
+    if style != "auto" and st_meta.get("zh_lighting"):
+        return st_meta["zh_lighting"]
+    return prof.get("zh_light") or st_meta.get("zh_lighting") or _NEUTRAL_ZH_LIGHT
+
+
+def _get_model_profile(scenario: Dict[str, Any]) -> Dict[str, str]:
+    sc_id = str(scenario.get("id") or "").strip().lower()
+    if sc_id in _MODEL_PROFILES:
+        return _MODEL_PROFILES[sc_id]
+    fam = str(scenario.get("family") or "").strip().lower()
+    if fam == "flux":
+        return _MODEL_PROFILES["flux2-klein-photo"]
+    if fam == "z-image":
+        return _MODEL_PROFILES["z-image-turbo"]
+    if fam in {"qwen-image-2.1", "qwen-image", "qwen"}:
+        return _MODEL_PROFILES["qwen-image-21-turbo-uncensored"]
+    if fam == "sdxl":
+        return _MODEL_PROFILES["illustrious-xl-uncensored"]
+    return _MODEL_PROFILES["moss-image-sft-turbo"]
+
+
 def _resolve_style_key(style: str, scenario: Dict[str, Any]) -> str:
     key = str(style or "auto").strip().lower()
     if key in STYLE_PRESETS and key != "auto":
         return key
+    prof = _get_model_profile(scenario)
+    if prof.get("style_key") in STYLE_PRESETS:
+        return prof["style_key"]
     sc_id = str(scenario.get("id") or "").lower()
     fam = str(scenario.get("family") or "").lower()
     if "cyberrealistic" in sc_id or "photo" in sc_id or fam == "flux":
         return "photo_real"
     return "anime_cg"
+
+
+def detect_prompt_intent(
+    raw: str,
+    *,
+    mode: str = "txt2img",
+    edit_intent: str = "",
+    text_free_poster: bool = False,
+) -> str:
+    """Classify user intent so logos/animals/landscapes/posters never get forced into human templates."""
+    norm_intent = str(edit_intent or "").strip().lower()
+    if mode in {"edit", "img2img", "inpaint"} or norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
+        return "edit"
+    text = str(raw or "").strip()
+    if _COMIC_RE.search(text):
+        return "comic"
+    if _LOGO_RE.search(text):
+        return "logo"
+    if _POSTER_RE.search(text) or text_free_poster:
+        return "poster"
+    if _NSFW_INTENT_RE.search(text):
+        return "nsfw"
+    has_human = bool(_HUMAN_SUBJECT_RE.search(text))
+    if not has_human and _ANIMAL_RE.search(text):
+        return "animal"
+    if not has_human and _OBJECT_SCENE_RE.search(text):
+        return "object_scene"
+    if has_human and (_STRIKE_ACTION_RE.search(text) or _RESTRAINED_BIND_RE.search(text) or _CONTACT_ACTION_RE.search(text) or _GENERIC_ACTION_RE.search(text)):
+        return "human_action"
+    if has_human:
+        return "human"
+    return "general"
+
+
+def _detect_gender(raw: str) -> str:
+    text = str(raw or "")
+    has_female = bool(_FEMALE_RE.search(text))
+    has_male = bool(_MALE_RE.search(text))
+    if has_female and not has_male:
+        return "female"
+    if has_male and not has_female:
+        return "male"
+    if has_female:
+        return "female"
+    return "neutral"
+
+
+def _extract_poster_title(raw: str) -> str:
+    m_q = re.search(r"[“\"「『]([^”\"」』]{1,24})[”\"」』]", raw)
+    if m_q:
+        return m_q.group(1).strip()
+    m_pre = re.match(r"^\s*([A-Za-z0-9\u4e00-\u9fff·:：\- ]{2,16}?)(?:电影|活动|宣传|概念|主题|极简)?(?:海报|封面|宣传单|主视觉)", raw)
+    if m_pre:
+        title = m_pre.group(1).strip(" 的，,、")
+        if title and title not in {"科技感", "赛博朋克", "复古", "暗黑", "极简"}:
+            return title
+    return ""
+
+
+def _expand_action_physics(raw: str, lang: str = "zh") -> Tuple[List[str], List[str]]:
+    clauses: List[str] = []
+    notes: List[str] = []
+    if _STRIKE_ACTION_RE.search(raw):
+        if lang == "zh":
+            clauses.append(
+                "物理击打接触明确清晰：施力方拳头或利爪实实在在重重砸中受击方脸颊或躯干形成真实受力接触点，绝非空气挥拳；"
+                "受击方身体受巨大冲击力向一侧剧烈歪斜后仰失衡，面部与衣物因重击产生挤压变形，"
+                "撞击点迸发出耀眼火花、环形冲击气浪与飞溅尘土碎屑，长发随惯性猛烈甩飞"
+            )
+        else:
+            clauses.append(
+                "(direct physical impact:1.25), punch landing solidly on cheek, kinetic recoil, "
+                "body knocked back off-balance, impact sparks, shockwave ring, flying debris, hair whipping from force"
+            )
+        notes.append("补全受击接触与冲击特效")
+    if _MONSTER_RE.search(raw):
+        if lang == "zh":
+            clauses.append(
+                "怪兽为非人形生物巨兽（头长粗犷兽角、张开獠牙巨口、琥珀兽瞳、覆盖暗灰粗糙爬虫鳞甲），"
+                "拥有庞大完整躯干、粗壮双臂与利爪，牢牢矗立在同一透视地面空间并伸出实体手臂参与接触互动（绝非悬空漂浮的孤立怪兽头）"
+            )
+        else:
+            clauses.append(
+                "massive non-humanoid reptilian monster creature grounded in scene, "
+                "rough dark-grey scales, jagged horns, fanged jaws, amber beast eyes, muscular clawed arms physically reaching in"
+            )
+        notes.append("防怪兽漂浮头与先验串染")
+    if _RESTRAINED_BIND_RE.search(raw):
+        if lang == "zh":
+            clauses.append(
+                "深色湿润带光泽的触手或绳索实体紧密缠绕手腕、腰部与大腿，形成真实的肌肤挤压勒痕与接触阴影，受力紧绷清晰可见"
+            )
+        else:
+            clauses.append("(tightly bound:1.2), glossy tentacles wrapping wrists waist and thighs, realistic skin indentation, contact shadows")
+        notes.append("补全捆绑物理接触")
+    elif _CONTACT_ACTION_RE.search(raw):
+        if lang == "zh":
+            clauses.append("双方肢体产生真实明确的物理接触，手掌手臂紧贴并形成衣物褶皱、肌肤压痕与接触投影，透视重心严密统一")
+        else:
+            clauses.append("firm physical contact, hands pressing into skin and fabric folds, realistic contact shadows and weight")
+        notes.append("补全肢体接触力学")
+    elif _GENERIC_ACTION_RE.search(raw):
+        if lang == "zh":
+            clauses.append("动态姿势充满力学张力，身体重心倾斜自然，发丝与衣角随惯性飘飞，环境扬起尘土或水花反馈受力")
+        else:
+            clauses.append("dynamic action pose, realistic center of gravity, billowing hair and clothes, environmental motion feedback")
+        notes.append("补全动态力学")
+    return clauses, notes
+
+
+def _expand_expression_microdetails(raw: str, lang: str = "zh") -> Tuple[List[str], List[str]]:
+    clauses: List[str] = []
+    notes: List[str] = []
+    has_ahegao = bool(_EXPR_AHEGAO_RE.search(raw))
+    if has_ahegao:
+        if lang == "zh":
+            clauses.append(
+                "五官微细节极度生动失控：双眼瞳孔大幅上翻露出大片眼白并眼眶泛泪，眉头拧紧失神，"
+                "嘴巴大张、粉红舌头大幅伸出挂着晶莹透明口水丝，双颊极度潮红发烫，额角与脸颊挂满细密反光汗珠"
+            )
+        else:
+            clauses.append("(ahegao:1.25), (rolling eyes:1.2), (tongue out:1.2), saliva trail, heavy blush, glossy sweat, teary eyes")
+        notes.append("展开阿黑颜五官微细节")
+    else:
+        if _EXPR_ROLL_EYES_RE.search(raw):
+            clauses.append(
+                "双眼瞳孔大幅向上翻起露出大片清晰眼白（翻白眼），眼睑紧颤，眼神失焦"
+                if lang == "zh"
+                else "(rolling eyes:1.25), pupils rolled upward showing whites of eyes, unfocused gaze"
+            )
+            notes.append("拆解翻白眼细节")
+        if _EXPR_TONGUE_RE.search(raw):
+            clauses.append(
+                "粉红舌头自然伸出嘴外，唇面湿润泛光，牵连细小透明口水丝"
+                if lang == "zh"
+                else "(tongue out:1.2), glossy wet lips, saliva trail"
+            )
+            notes.append("拆解吐舌细节")
+        if _EXPR_ORGASM_RE.search(raw):
+            clauses.append(
+                "面部浮现强烈滚烫潮红，双唇微张或大张急促喘息，眉眼迷离湿润噙泪，肩颈绷紧轻颤，肌肤沁满细密反光汗珠"
+                if lang == "zh"
+                else "(orgasm:1.25), intense climax face, heavy blush, parted trembling lips, panting, glistening sweat, arched back"
+            )
+            notes.append("拆解高潮生理反应")
+        elif _EXPR_BLUSH_RE.search(raw):
+            clauses.append(
+                "双颊与耳根泛起细腻绯红红晕，眼神生动"
+                if lang == "zh"
+                else "heavy blush, flushed cheeks and ears"
+            )
+    if _EXPR_PAIN_RE.search(raw) and not _EXPR_SMILE_RE.search(raw):
+        clauses.append(
+            "眉头痛苦紧皱，嘴巴明显大张发出痛呼，嘴角牵出细微口水丝或汗滴，脸颊微肿泛红，额角渗出汗珠"
+            if lang == "zh"
+            else "wincing in pain, furrowed brows, wide open mouth crying out, flushed cheek, sweat drops, intense impact grimace"
+        )
+        notes.append("保留受击痛感表情")
+    if _EXPR_CRY_RE.search(raw):
+        clauses.append(
+            "眼眶泛红湿润，晶莹泪珠沿着面颊滑落，鼻尖微红，双唇轻颤，情绪饱满真实"
+            if lang == "zh"
+            else "crying, glossy teardrops rolling down cheeks, reddened eyes, trembling lips"
+        )
+        notes.append("拆解流泪细节")
+    if _EXPR_SHOCK_RE.search(raw):
+        clauses.append(
+            "双目睁大瞳孔骤缩，眉毛高挑，嘴唇惊愕微张，额头渗出冷汗"
+            if lang == "zh"
+            else "shocked terrified expression, wide open eyes, constricted pupils, gasped mouth, cold sweat"
+        )
+        notes.append("拆解惊恐细节")
+    if _EXPR_DESPAIR_RE.search(raw):
+        clauses.append(
+            "眼神空洞失焦失去高光，嘴角下垂微张，眉眼疲惫松垮，面色苍白泛汗"
+            if lang == "zh"
+            else "empty hollow eyes, dull lifeless gaze, exhausted collapsed expression, pale sweat"
+        )
+        notes.append("拆解绝望神态")
+    if _EXPR_SMILE_RE.search(raw) and not _EXPR_PAIN_RE.search(raw) and not has_ahegao:
+        clauses.append(
+            "嘴角自然上扬露出温柔明亮的微笑，眼尾弯起带笑意，眼神清澈柔和"
+            if lang == "zh"
+            else "warm gentle smile, smiling eyes, bright relaxed expression"
+        )
+        notes.append("拆解微笑神态")
+    return clauses, notes
+
+
+def _sanitize_cjk_ahegao(text: str, scenario: Dict[str, Any]) -> Tuple[str, bool]:
+    return apply_safe_ahegao_expansion(text, scenario, enabled=True)
 
 
 def _strip_existing_cn_to_en(raw: str) -> Tuple[List[str], str]:
@@ -362,7 +758,7 @@ def optimize_offline(
             "local_detail": "matching surrounding lighting, skin texture and existing outfit collar/armor material, seamless inpaint blend, no style mismatch",
             "recolor": "same fabric folds and garment silhouette, consistent lighting, clean color replacement only",
         }[norm_intent]
-        translated_tags, _ = _extract_bilingual_tags(raw) if _CJK_RE.search(raw) else ([raw], "")
+        translated_tags, _ = _strip_existing_cn_to_en(raw) if _CJK_RE.search(raw) else ([raw], "")
         base_en = ", ".join(translated_tags) if translated_tags else raw
         neg_out = "" if mode == "edit" else str(scenario.get("default_negative") or DEFAULT_SDXL_ANIME_NEG)
         return {
@@ -406,20 +802,122 @@ def optimize_offline(
             "notes": "已按改图指令整理英文提示词并清空负向词（提示：SDXL 模型不支持自然语言指令改图，建议切换 Qwen-Image-2.1 Turbo）。",
         }
 
+    intent = detect_prompt_intent(raw, mode=mode, edit_intent=edit_intent, text_free_poster=text_free_poster)
+    prof = _get_model_profile(scenario)
+    gender = _detect_gender(raw)
+    sc_fam = str(scenario.get("family") or "").lower()
+    is_human_intent = intent in {"human", "human_action", "nsfw"} or bool(_HUMAN_SUBJECT_RE.search(raw))
+
     if prompt_lang == "bilingual_llm":
         parts: List[str] = []
-        if single_frame:
-            if eff_style == "photo_real":
-                parts.append("单幅完整高清摄影照片，非拼图分镜，无多格分割，无文字水印")
+        # 1) Specialized non-human templates: logo / poster / animal / object_scene
+        if intent == "logo":
+            parts.append("极简扁平矢量品牌标志设计，纯色干净背景，居中平衡构图，四周保留充裕留白，线条利落锐利，高辨识度几何图形符号")
+            notes.append("极简标志矢量策略")
+            if prof.get("label"):
+                notes.append(prof["label"])
+            parts.append(f"设计主题：{raw.rstrip('。.')}")
+            parts.append("配色克制协调（不超过两到三种纯色），图形比例对称稳重，避免复杂写实杂物、摄影噪点、多余小字与水印")
+            optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
+            return {
+                "engine": "offline",
+                "prompt": optimized,
+                "negative_prompt": "",
+                "warnings": warnings,
+                "notes": "离线 Flow 编译完成（" + " / ".join(notes) + "），已避开人物模板并清空负向词。",
+            }
+
+        if intent == "poster":
+            title = _extract_poster_title(raw)
+            if text_free_poster:
+                parts.append("电影级无字海报背景底图，非漫画分镜，无任何文字、无英文字母、无水印与标识，顶部和底部预留干净留白区域便于后期叠字")
+                notes.append("无字海报底图模式")
+            elif sc_fam == "z-image":
+                parts.append(f"单幅史诗电影主视觉海报：{raw.rstrip('。.')}")
+                parts.append("宏大饱满的戏剧化主体场景占据画面中央与前景，前景到远景空间纵深辽阔，电影级冷暖氛围光影与飘飞微粒营造强烈沉浸感，背景干净通透")
+                notes.append("Z-Image 纯正面电影海报构图")
+                if title:
+                    parts.append(f"画面视觉焦点处醒目呈现唯一金属烫金书法艺术主标题「{title}」，字体轮廓锐利端正、质感高级，周围留白区域干净纯粹")
+                    notes.append(f"精确标题锁: {title}")
             else:
-                parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无对话框与文字")
-            notes.append("强制单幅防分镜")
-        if text_free_poster:
-            parts.append("海报背景底图，画面中无任何文字、无英文字母、无水印与标识，顶部和底部预留干净留白区域便于后期叠字")
-            notes.append("无字海报底图模式")
-        if st_meta["zh_prefix"]:
+                parts.append(f"单幅电影级主视觉海报：{raw.rstrip('。.')}")
+                parts.append("宏大饱满的电影感主体场景与纵深光影，视觉重心清晰突出，背景干净通透留白均衡")
+                notes.append("纯正面海报主视觉策略")
+                if title:
+                    parts.append(f"视觉焦点处醒目呈现唯一主标题「{title}」，笔画清晰端正，周围留白干净纯粹")
+                    notes.append(f"精确标题锁: {title}")
+            if eff_safety == "sfw":
+                parts.append("构图平视自然，服饰完整得体，无擦边低机位视角")
+                notes.append("安全构图约束")
+            if st_meta["zh_prefix"] and style != "auto":
+                parts.append(st_meta["zh_prefix"])
+            else:
+                parts.append(_resolve_zh_tone(prof, scenario, is_human=is_human_intent))
+            if shot_meta["zh"]:
+                parts.append(shot_meta["zh"])
+            parts.append(_resolve_zh_light(prof, st_meta, style, is_human=is_human_intent))
+            optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
+            return {
+                "engine": "offline",
+                "prompt": optimized,
+                "negative_prompt": "",
+                "warnings": warnings,
+                "notes": "离线 Flow 海报编译完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
+            }
+
+        if intent in {"animal", "object_scene"}:
+            if single_frame:
+                if eff_style == "photo_real" or sc_fam == "flux":
+                    parts.append("单幅完整高清摄影照片，非拼图分镜，无多格分割，无放射状背景速度线，无文字水印")
+                else:
+                    parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无放射状背景速度线，无对话框与文字")
+                notes.append("强制单幅防分镜防速度线")
+            if style != "auto" and st_meta["zh_prefix"]:
+                parts.append(st_meta["zh_prefix"])
+                notes.append(f"画风: {st_meta['label']}")
+            else:
+                neutral_tone = _resolve_zh_tone(prof, scenario, is_human=False)
+                if neutral_tone:
+                    parts.append(neutral_tone)
+                    notes.append(prof["label"])
+            if shot_meta["zh"]:
+                parts.append(shot_meta["zh"])
+                notes.append(f"景别: {shot_meta['label']}")
+            parts.append(f"核心画面：{raw.rstrip('。.')}")
+            if intent == "animal":
+                parts.append("主体动物解剖比例准确，毛发鳞羽质感根根清晰，眼神通透有反光，与环境地面水面倒影光影自然融合，画面无人出镜")
+                notes.append("动物主体质感强化（未套用人物模板）")
+            else:
+                parts.append("环境空间纵深层次清晰，材质物理反射与光影过渡真实自然，画面构图平衡干净")
+                notes.append("场景/静物主体强化")
+            if _PRECISION_ITEM_RE.search(raw):
+                parts.append("精密工业结构准确：对称转轴与表壳比例规整，如为腕表须呈现清晰刻度外圈与完整时针分针秒针指针结构")
+                notes.append("补全精密工业结构约束")
+            parts.append("避免出现无意义铭牌、徽章文字、乱码字母或伪篆印章")
+            notes.append("防微缩乱码")
+            parts.append(_resolve_zh_light(prof, st_meta, style, is_human=False))
+            optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
+            return {
+                "engine": "offline",
+                "prompt": optimized,
+                "negative_prompt": "",
+                "warnings": warnings,
+                "notes": "离线 Flow 中文长句编译完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
+            }
+
+        # 2) Human / action / NSFW / comic / general templates
+        if single_frame and intent != "comic":
+            if eff_style == "photo_real" or (style == "auto" and sc_fam == "flux"):
+                parts.append("单幅完整高清摄影照片，非拼图分镜，无多格分割，无放射状背景速度线，无文字水印")
+            else:
+                parts.append("单幅完整高清插画，非漫画分镜，无多格分割，无放射状漫画速度线与爆炸边框，无对话框、无无意义文字")
+            notes.append("强制单幅防分镜防速度线")
+        if style != "auto" and st_meta["zh_prefix"]:
             parts.append(st_meta["zh_prefix"])
             notes.append(f"画风: {st_meta['label']}")
+        elif prof.get("zh_tone"):
+            parts.append(prof["zh_tone"])
+            notes.append(prof["label"])
         if shot_meta["zh"]:
             parts.append(shot_meta["zh"])
             notes.append(f"景别: {shot_meta['label']}")
@@ -429,44 +927,66 @@ def optimize_offline(
 
         is_bare_intent = bool(_BARE_EXPLICIT_RE.search(raw))
         if preserve_human_face and _HERO_SUIT_RE.search(raw) and not _HELMET_EXPLICIT_RE.search(raw):
-            if is_bare_intent:
+            if gender == "male":
+                parts.append("画面主角是一位面容清晰可见的成年男性战士，未戴遮挡脸部的全覆式金属头套")
+                notes.append("保留成年男性面容防铁头套")
+            elif is_bare_intent:
                 parts.append(
                     "画面主角是一位拥有精致东方成年女性面容、灵动五官与飘逸长发的丰满成年女性（未戴遮挡脸部的全覆式头盔），"
                     "肌肤大片自然裸露，仅在手腕与脚踝保留局部金属护环等配饰"
                 )
                 notes.append("裸肤前置并保留人类面容")
             else:
-                parts.append(
-                    "画面主角是一位拥有精致东方成年女性面容、灵动五官与飘逸长发的美少女战士（未戴遮挡脸部的全覆式头盔），"
-                    "身穿贴合丰满身材曲线的高光泽紧身战衣"
-                )
-                notes.append("保留美少女人类面容防铁头套")
+                if "奥特曼" in raw:
+                    parts.append(
+                        "画面主角是一位冷白肤色（绝非灰皮）、拥有精致东方成年女性面容、灵动五官与飘逸银白长发的美少女战士"
+                        "（清晰露脸，未戴遮挡脸部的灰色或金属全覆式头盔，修长女性身材曲线而非少年男性体型），"
+                        "身穿银红配色高光泽贴身战斗紧身衣（胸前嵌有发光蓝色能量指示灯）"
+                    )
+                else:
+                    parts.append(
+                        "画面主角是一位冷白细腻肤色、拥有精致东方成年女性面容、灵动五官与飘逸长发的美少女战士"
+                        "（清晰露脸，未戴遮挡脸部的灰色或金属全覆式头盔，修长成年女性身材曲线），"
+                        "身穿贴合曲线的高光泽紧身战衣"
+                    )
+                notes.append("锁定冷白肤成年女性面容防灰头套/少年漂移")
+        elif gender == "female" and is_human_intent and "女" in raw and not _HERO_SUIT_RE.search(raw):
+            parts.append("画面主角为面容精致的成年女性，比例修长协调")
+            notes.append("锁定女性主体防性别漂移")
 
-        parts.append(f"核心画面：{raw.rstrip('。.')}")
+        core_raw, sanitized_ahegao = _sanitize_cjk_ahegao(raw, scenario)
+        if sanitized_ahegao:
+            notes.append("安全展开阿黑颜防黑字污染")
+        parts.append(f"核心画面：{core_raw.rstrip('。.')}")
+
+        act_clauses, act_notes = _expand_action_physics(raw, lang="zh")
+        parts.extend(act_clauses)
+        notes.extend(act_notes)
+        expr_clauses, expr_notes = _expand_expression_microdetails(raw, lang="zh")
+        parts.extend(expr_clauses)
+        notes.extend(expr_notes)
 
         if _PRECISION_ITEM_RE.search(raw):
             parts.append("精密工业结构准确：对称转轴与表壳比例规整，如为腕表须呈现清晰刻度外圈与完整时针分针秒针指针结构")
             notes.append("补全精密工业结构约束")
-        if not is_poster:
-            parts.append("避免出现无意义铭牌、徽章文字或伪篆印章")
+        if intent != "comic":
+            parts.append("避免出现无意义铭牌、徽章文字、乱码英文字母或伪篆印章")
             notes.append("防微缩乱码")
-        elif not text_free_poster:
-            parts.append("仅渲染引号内指定的精确文字，严禁生成多余副标题或装饰性乱码小字")
-            notes.append("海报精确文字锁")
 
-        if explicit_limb_pose and not _LIMB_EXPLICIT_RE.search(raw):
+        if explicit_limb_pose and is_human_intent and not _LIMB_EXPLICIT_RE.search(raw):
+            torso_anchor = "胸部对称自然、" if (gender == "female" or intent == "nsfw") else ""
             if _RESTRAINED_RE.search(raw):
                 parts.append(
-                    "人物肢体与手脚姿态清晰明确：双臂向两侧自然分开不交叉，十指张开受力自然无粘连、解剖结构正确，"
+                    f"人物肢体与手脚姿态清晰明确：{torso_anchor}双臂向两侧自然分开不交叉，十指张开受力自然无粘连、解剖结构正确，"
                     "双腿弯曲分开且脚踝与脚趾结构完整清晰，面部潮红微汗、神态生动极富张力"
                 )
             else:
                 parts.append(
-                    "人物肢体与手脚摆放清晰明确：双臂自然分开、双手分离不交叉，五指结构完整清晰，双腿与双脚落地或摆放协调自然，无多余肢体"
+                    f"人物肢体与手脚摆放清晰明确：{torso_anchor}双臂自然分开、双手分离不交叉，五指结构完整清晰，双腿与双脚落地或摆放协调自然，双臂双腿数量准确、结构完整协调"
                 )
             notes.append("补全手脚放置位置防崩坏")
 
-        parts.append(st_meta["zh_lighting"])
+        parts.append((st_meta["zh_lighting"] if style != "auto" else "") or prof.get("zh_light") or st_meta["zh_lighting"])
         optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
         return {
             "engine": "offline",
@@ -476,22 +996,47 @@ def optimize_offline(
             "notes": "离线中文长句扩写完成（" + " / ".join(notes) + "），并已清空负向词适配当前模型。",
         }
 
-    # english_clip (SDXL: WAI-NSFW-Illustrious / CyberRealistic XL)
+    # english_clip (SDXL: WAI-NSFW-Illustrious / CyberRealistic XL / MommyMia 2.5D / RouWei 0.8)
     is_photo = ("cyberrealistic" in sc_id.lower()) or (eff_style == "photo_real")
     tags: List[str] = []
-    if is_photo:
-        tags.append(st_meta["en_photo"])
-        tags.append("1woman, solo, adult woman")
-        neg = str(scenario.get("default_negative") or DEFAULT_SDXL_PHOTO_NEG)
+    extra_neg: List[str] = []
+    if intent == "logo":
+        tags.append("minimalist logo design, flat vector emblem, clean geometric shapes, centered composition, generous negative space, crisp sharp edges, solid clean background")
+        notes.append("极简标志英文矢量策略")
+        neg = "photorealistic, cluttered background, blurry, low quality, messy sketch, watermark, human, portrait"
+    elif intent == "animal":
+        tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+        tags.append("no humans, animal focus, detailed fur texture, reflective expressive eyes")
+        notes.append("动物主体英文策略")
+        neg = str(scenario.get("default_negative") or (DEFAULT_SDXL_PHOTO_NEG if is_photo else DEFAULT_SDXL_ANIME_NEG))
+        extra_neg.extend(["human", "1girl", "woman", "boy", "man"])
+    elif intent == "object_scene":
+        tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+        tags.append("no humans, scenery, detailed textures, natural atmospheric depth")
+        notes.append("场景静物英文策略")
+        neg = str(scenario.get("default_negative") or (DEFAULT_SDXL_PHOTO_NEG if is_photo else DEFAULT_SDXL_ANIME_NEG))
     else:
-        tags.append(st_meta["en_anime"])
-        tags.append("1girl, solo, adult woman")
-        neg = str(scenario.get("default_negative") or DEFAULT_SDXL_ANIME_NEG)
+        if style != "auto":
+            tags.append(st_meta["en_photo"] if is_photo else st_meta["en_anime"])
+        else:
+            tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+        if intent == "poster":
+            tags.append("movie poster design, dramatic key visual, balanced layout")
+            notes.append("海报英文主视觉策略")
+        if is_human_intent:
+            if gender == "male":
+                tags.append("1boy, solo, adult man")
+            elif is_photo:
+                tags.append("1woman, solo, adult woman")
+            else:
+                tags.append("1girl, solo, adult woman")
+        neg = str(scenario.get("default_negative") or (DEFAULT_SDXL_PHOTO_NEG if is_photo else DEFAULT_SDXL_ANIME_NEG))
 
-    if single_frame:
-        tags.append("single illustration, no comic panels")
-        notes.append("单幅防分镜")
-    if eff_safety == "sfw":
+    if single_frame and intent not in {"comic", "logo", "poster"}:
+        tags.append("single illustration, no comic panels, no speedlines, no radial lines, no speech bubble")
+        extra_neg.extend(["speedlines", "radial lines", "speech bubble", "comic panel"])
+        notes.append("单幅防分镜防速度线")
+    if eff_safety == "sfw" and is_human_intent:
         tags.append("modest outfit, eye-level natural framing")
         notes.append("安全构图约束")
     if text_free_poster:
@@ -506,13 +1051,25 @@ def optimize_offline(
 
     mapped_tags, leftover = _strip_existing_cn_to_en(raw)
     if preserve_human_face and _HERO_SUIT_RE.search(raw) and not _HELMET_EXPLICIT_RE.search(raw):
-        tags.append("beautiful human face, no helmet, long flowing hair")
-        notes.append("保留人类美少女面容")
+        if gender == "male":
+            tags.append("visible adult male face, unmasked, no helmet")
+            extra_neg.extend(["helmet", "mask", "full-face helmet"])
+        else:
+            tags.append("beautiful adult female face, feminine figure, unmasked, no helmet, long flowing hair")
+            extra_neg.extend(["helmet", "mask", "full-face helmet", "male", "boy", "1boy"])
+        notes.append("保留人类面容防头套")
     if mapped_tags:
         tags.extend(mapped_tags)
         notes.append(f"命中 {len(mapped_tags)} 组中英标签")
     elif not _CJK_RE.search(raw):
         tags.append(raw)
+
+    act_en, act_en_notes = _expand_action_physics(raw, lang="en")
+    tags.extend(act_en)
+    notes.extend(act_en_notes)
+    expr_en, expr_en_notes = _expand_expression_microdetails(raw, lang="en")
+    tags.extend(expr_en)
+    notes.extend(expr_en_notes)
 
     if _SDXL_AMBIENT_COLOR_RE.search(raw) and _SDXL_CLOTHING_RE.search(raw):
         tags.append("rim-lit by ambient colored lights, distinct clothing color separation")
@@ -520,18 +1077,18 @@ def optimize_offline(
     if _PRECISION_ITEM_RE.search(raw):
         tags.append("symmetrical hinges, minute bezel, three distinct watch hands")
         notes.append("补全精密工业结构")
-    if not is_poster:
+    if intent not in {"poster", "logo", "comic"}:
         tags.append("no meaningless small text, no garbled badges")
 
     if shot_meta["en"]:
         tags.append(shot_meta["en"])
-    if explicit_limb_pose:
+    if explicit_limb_pose and is_human_intent:
         if _RESTRAINED_RE.search(raw):
             tags.append("arms wide apart, hands separated, five distinct fingers, parted legs, detailed feet, dynamic pose")
         else:
             tags.append("arms apart, hands separated, five distinct fingers, natural leg posture, accurate anatomy")
         notes.append("补全手脚姿态标签")
-    if is_photo and _BARE_EXPLICIT_RE.search(raw):
+    if is_photo and is_human_intent and _BARE_EXPLICIT_RE.search(raw):
         tags.append("symmetrical natural breasts, natural soft pink areolas and nipples, authentic skin pores")
         notes.append("写实乳晕对称保护")
 
@@ -546,11 +1103,16 @@ def optimize_offline(
                 final_tokens.append(tok)
 
     cur_neg_clean = str(current_negative or "").strip()
-    if not cur_neg_clean:
-        out_neg = neg
-    elif _CJK_RE.search(cur_neg_clean):
-        out_neg = neg
-        notes.append("已将中文负向词替换为 SDXL 英文默认防崩词")
+    if not cur_neg_clean or _CJK_RE.search(cur_neg_clean):
+        out_neg_tokens = [t.strip() for t in neg.split(",") if t.strip()]
+        seen_neg = {t.lower() for t in out_neg_tokens}
+        for en_tok in extra_neg:
+            if en_tok.lower() not in seen_neg:
+                out_neg_tokens.append(en_tok)
+                seen_neg.add(en_tok.lower())
+        out_neg = ", ".join(out_neg_tokens)
+        if _CJK_RE.search(cur_neg_clean):
+            notes.append("已将中文负向词替换为 SDXL 英文默认防崩词")
     else:
         out_neg = cur_neg_clean
 
@@ -887,6 +1449,128 @@ def optimize_prompt(
     if sanitized_prefix:
         res["notes"] = f"{sanitized_prefix}{res.get('notes') or ''}"
     return res
+
+
+def should_auto_expand_prompt(
+    prompt: str,
+    *,
+    scenario: Optional[Dict[str, Any]] = None,
+    mode: str = "txt2img",
+    edit_intent: str = "",
+    force: bool = False,
+) -> Tuple[bool, str]:
+    """Decide whether Flow compiler should auto-expand the user prompt without ruining detailed prompts."""
+    raw = str(prompt or "").strip()
+    if not raw:
+        return False, "empty_prompt"
+    if force:
+        return True, "forced"
+    norm_intent = str(edit_intent or "").strip().lower()
+    if mode in {"edit", "img2img", "inpaint"} or norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
+        return False, "edit_mode_passthrough"
+    sc = scenario or {}
+    prompt_lang = str(sc.get("prompt_lang") or "bilingual_llm").lower()
+    sp = inspect_prompt_sparsity(raw, scenario=sc, mode=mode)
+    if prompt_lang == "english_clip" and sp["cjk_count"] >= 2 and not sp["is_already_detailed"]:
+        return True, "sdxl_cjk_compile"
+    if sp["is_already_detailed"]:
+        return False, "already_detailed"
+    if sp["is_short_bare"]:
+        return True, "short_bare_prompt"
+    if sp["has_bare_ip_prior"]:
+        return True, "bare_ip_prior"
+    if sp["has_abstract_core"]:
+        return True, "abstract_action_or_expr"
+    if sp["cjk_count"] < 28 and sp["en_words"] < 18 and not sp["has_detail_markers"]:
+        return True, "needs_enrichment"
+    return False, "already_detailed"
+
+
+def compile_flow_prompt(
+    prompt: str,
+    scenario: Optional[Dict[str, Any]] = None,
+    mode: str = "txt2img",
+    edit_intent: str = "",
+    safety_mode: str = "uncensored",
+    enabled: bool = True,
+    force: bool = False,
+    style: str = "auto",
+    shot: str = "auto",
+    text_free_poster: bool = False,
+    current_negative: str = "",
+    llm_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Single-source-of-truth Flow prompt compiler shared by runtime_manager and preview APIs."""
+    raw = str(prompt or "").strip()
+    sc = scenario if isinstance(scenario, dict) else {"id": "moss-image-sft-turbo", "family": "moss", "prompt_lang": "bilingual_llm"}
+    eff_mode = str(mode or "txt2img").strip().lower() or "txt2img"
+    intent = detect_prompt_intent(raw, mode=eff_mode, edit_intent=edit_intent, text_free_poster=text_free_poster)
+    prof = _get_model_profile(sc)
+
+    base_out: Dict[str, Any] = {
+        "prompt": raw,
+        "raw_prompt": raw,
+        "negative_prompt": str(current_negative or ""),
+        "applied": False,
+        "mode": eff_mode,
+        "intent": intent,
+        "engine": "passthrough",
+        "notes": "",
+        "reason": "empty_prompt" if not raw else "disabled",
+        "warnings": [],
+        "model_family": str(sc.get("id") or sc.get("family") or ""),
+        "model_profile": prof.get("label") or "",
+    }
+    if not raw:
+        return base_out
+    if not enabled:
+        base_out["notes"] = "已关闭 Flow 智能扩写，原样直出。"
+        return base_out
+
+    should_expand, reason = should_auto_expand_prompt(
+        raw,
+        scenario=sc,
+        mode=eff_mode,
+        edit_intent=edit_intent,
+        force=force,
+    )
+    if not should_expand:
+        base_out["reason"] = reason
+        if reason == "edit_mode_passthrough":
+            base_out["notes"] = "改图/重绘模式保留原指令直出，不套用文生图模板。"
+        else:
+            base_out["notes"] = "提示词已足够详尽，原样直通以保护创作原意。"
+        return base_out
+
+    res = optimize_prompt(
+        raw,
+        scenario=sc,
+        mode=eff_mode,
+        edit_intent=edit_intent,
+        style=style,
+        shot=shot,
+        single_frame=True,
+        preserve_human_face=True,
+        explicit_limb_pose=True,
+        safety_mode=safety_mode,
+        text_free_poster=text_free_poster,
+        current_negative=current_negative,
+        llm_cfg=llm_cfg,
+    )
+    return {
+        "prompt": str(res.get("prompt") or raw),
+        "raw_prompt": raw,
+        "negative_prompt": str(res.get("negative_prompt") if res.get("negative_prompt") is not None else ""),
+        "applied": True,
+        "mode": eff_mode,
+        "intent": intent,
+        "engine": f"flow_{res.get('engine') or 'offline'}" if str(res.get("engine") or "offline") == "offline" else str(res.get("engine")),
+        "notes": str(res.get("notes") or ""),
+        "reason": reason,
+        "warnings": list(res.get("warnings") or []),
+        "model_family": str(sc.get("id") or sc.get("family") or ""),
+        "model_profile": prof.get("label") or "",
+    }
 
 
 def test_llm_connection(base_url: str, api_key: str = "", timeout_sec: float = 10.0) -> Dict[str, Any]:

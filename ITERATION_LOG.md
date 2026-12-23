@@ -1,5 +1,13 @@
 # Iteration Log — Colab Image Studio
 
+## v1.3.1 (2026-12-23)
+
+- **Flow 级全模型智能生图重构（对标 Google Flow / Nano Banana Pro）**：
+  - **离线 Flow 编译器与防护**（`src/core/prompt_optimizer.py` / `prompt_guard.py`）：新增 `compile_flow_prompt()`、`should_auto_expand_prompt()`、`detect_prompt_intent()` 与 11 模型 `_MODEL_PROFILES`；隔离非人主体中性光影尾句；`poster` 移除正向否定词与「高端院线」改纯正面主视觉；强化怪兽非人形生物巨兽防头盔串染与女战士对称解剖；修复 `_extract_bilingual_tags` `NameError`；新增 `bare_ip_prior_risk` / `short_bare_prompt_risk`（仅 `txt2img`）。
+  - **服务端接入、预设校准与双轨落盘**（`model_catalog.py` / `runtime_manager.py` / `engine_comfy_diffusers.py` / `studio_router.py` / `gallery_store.py`）：新增 `POST /api/prompt/flow-preview` 与 `flow_auto_enhance`（默认 `true`）；`/api/prompt/inspect` 与 `/api/generate` 补传 `steps=`；双轨持久化 `raw_prompt`/`prompt`/`flow_enhanced`/`flow_notes`/`scheduler`/`clip_skip`；修复 `flow_notes` 字符串逐字拆分 Bug 与 Qwen2.1 固定 8 步 `sigmas` 误报；`z-image-turbo`/`flux2-klein-photo` 补 `simple` + `flow_shift=3.0`（FLUX.2 默认 `8` 步），`cyberrealistic-xl-nsfw` 调为 `dpm++2m`/`karras`/`CFG 5.0`/`clip_skip=2`；校准全 13 场景实测冷热 `t4_eta_text`。
+  - **WebUI 透明化升级与版本同步**（`index.html` / `app.js` / `styles.css` / `main.py`）：新增 Flow 开关、实时预览抽屉、锁定到输入框、11 模型灵感短句胶囊、画廊双轨徽章与原句/扩写词回填；修复关闭 Flow 时 `flowPreviewMeta` 重复拼接；`APP_VERSION = "1.3.1"` / `?v=1.3.1`。
+- **验证**：`node --check src/static/app.js` EXIT=0；全量单测 **`136/136 PASS`**（含新增 `test_flow_prompt_compiler.py` / `test_v131_flow_runtime.py` / `test_flow_presets_matrix.py`）；1280×800 Chromium E2E PASS（零 JS/Console/HTTP 错误）；Free T4 两轮 blind audit：`MOSS-Image Turbo` 奥特曼 **`3.0 → 7.5 → 9.3/10`**、`Z-Image-Turbo` 霜华纪元海报 **`7.8 → 5.5 → 9.2/10`**、`Qwen-Image-2.1 Turbo` 赛博黑猫 **`8.2 → 9.1/10`**；临时节点零残留。
+
 ## v1.3.0 (2026-12-23)
 
 - **通用意图路由 + Pre-tint v3 (`9.3/10 PASS`) + 全 13 模型闭环审计 + 全预设防出坏图加固**：

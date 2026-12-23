@@ -87,6 +87,80 @@
     dismissedGuardKeys: new Set(),
     guardShowAll: false,
     guardTimer: null,
+    flowAutoEnhance: true,
+    flowPreview: null,
+    flowPreviewExpanded: false,
+    flowPreviewTimer: null,
+    flowPreviewSeq: 0,
+  };
+
+  const FLOW_QUICK_STARTERS = {
+    "moss-image-sft-turbo": [
+      ["女奥特曼激战怪兽", "女奥特曼被怪兽揍到翻白眼"],
+      ["电影雨夜双人", "撑伞少女在雨夜霓虹街口回眸"],
+      ["东方奇幻剑姬", "白发古装剑姬在竹林月色下拔剑"],
+      ["暗黑机甲少女", "废土机械少女站在夕阳天台"],
+    ],
+    "qwen-image-21-turbo-uncensored": [
+      ["写实窗边人像", "阳光洒在咖啡馆窗边的东方少女"],
+      ["中文霓虹街景", "挂着「深夜食堂」招牌的雨夜小巷"],
+      ["极简咖啡标志", "极简咖啡店logo"],
+      ["改图换酒红裙", "把裙子改成酒红色"],
+    ],
+    "z-image-turbo": [
+      ["霜华纪元海报", "霜华纪元电影海报"],
+      ["极简咖啡Logo", "极简咖啡店logo"],
+      ["霓虹中文招牌", "写着「星河夜行」的赛博街角海报"],
+      ["国风茶饮包装", "极简东方乌龙茶礼盒封面"],
+    ],
+    "flux2-klein-photo": [
+      ["东京雨夜黑猫", "赛博朋克黑猫在东京雨夜"],
+      ["自然光街拍", "胶片街头抓拍风衣女孩过斑马线"],
+      ["窗边静物摄影", "晨光下的手冲咖啡与旧书桌"],
+      ["黄昏海边人像", "逆光海风吹起长发的写实少女"],
+    ],
+    "cyberrealistic-xl-nsfw": [
+      ["胶片写实人像", "35mm胶片复古窗边女性肖像"],
+      ["都市霓虹写真", "雨夜东京街头的成人女性街拍"],
+      ["柔光棚拍人像", "极简棚拍暖光特写半身像"],
+      ["海边日落写真", "金色夕阳下的海滩自然光人像"],
+    ],
+    "semireal-illustrious-25d": [
+      ["2.5D 幻想巫女", "樱花树下的白衣巫女半身特写"],
+      ["月下冷艳剑姬", "月夜屋顶持刀的黑长直少女"],
+      ["赛博霓虹少女", "雨夜霓虹街角的银发机能少女"],
+      ["魔法书房少女", "烛光书房中施法的精灵少女"],
+    ],
+    "illustrious-xl-uncensored": [
+      ["清透学院少女", "夕阳教室窗边的日系少女微笑"],
+      ["星空魔法使", "悬浮在星河中的蓝发魔法少女"],
+      ["动态战斗立绘", "跃起挥剑的红瞳双马尾少女"],
+      ["和风庭院少女", "锦鲤池边撑油纸伞的浴衣少女"],
+    ],
+    "rouwei-08-epsilon": [
+      ["赛璐璐偶像舞台", "聚光灯下挥手的粉发偶像少女"],
+      ["清透夏海少女", "蓝天白云下海边奔跑的少女"],
+      ["和风庭院特写", "红枫下的狐耳巫女回眸"],
+      ["废土机甲少女", "黄昏废墟中手持步枪的少女"],
+    ],
+    "noctq-v4-qwen-image-21": [
+      ["暗调电影雨夜", "赛博朋克黑猫在东京雨夜"],
+      ["霓虹巷弄独行", "雨衣少女在昏暗蓝调街巷驻足"],
+      ["月光古堡人像", "烛光古堡长廊中的黑礼服女性"],
+      ["暗黑战斗特写", "女战士在雷暴废墟中迎击巨兽"],
+    ],
+    "moss-image-sft": [
+      ["2.5D 史诗战斗", "女奥特曼被怪兽揍到翻白眼"],
+      ["古风山河剧场", "云海悬崖上舞剑的白衣女侠"],
+      ["幻想巨兽对决", "银发女骑士在暴风雨中直面火龙"],
+      ["电影感雨夜肖像", "霓虹车窗旁的少女侧脸特写"],
+    ],
+    "pornmaster-moss-turbo-v3": [
+      ["暖光私房人像", "落地窗前暖光下的成人女性肖像"],
+      ["都市夜景氛围", "高空公寓夜景边的长发女性"],
+      ["落日海边写真", "夕阳余晖下的自然肤质半身像"],
+      ["丝绸柔光特写", "暖黄台灯下眼神慵懒的成熟女性"],
+    ],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -211,6 +285,32 @@
     if (!rawRatio) return null;
     const norm = rawRatio.replace(/[ \t]*[:：][ \t]*/g, ":");
     return STANDARD_RATIO_SIZES[norm] ? norm : null;
+  }
+
+  const HERO_IP_RE = /奥特曼|机甲|假面|骑士|战士|英雄|皮套|铠甲|装甲|特摄|超人|cosplay|\b(?:ultraman|kamen[ \t]+rider|mecha|superhero|knight|power[ \t]+ranger)\b/i;
+  const HELMET_REQ_RE = /戴头盔|戴着头盔|金属头套|蒙面|全遮面|面具遮脸|头套遮脸|helmet[ \t]+on|full[ \t]+helmet|wearing[ \t]+a?[ \t]*helmet|masked/i;
+  const FACE_LOCK_RE = /未戴[^。.;；\n]{0,10}头盔|不戴[^。.;；\n]{0,10}头盔|人类面容|精致[^。.;；\n]{0,8}面容|成年女性面容|露脸|\b(?:unmasked|no[ \t]+helmet|bare[ \t]+face|beautiful[ \t]+(?:human|female|adult)[ \t]+face|human[ \t]+face)\b/i;
+  const DETAIL_MARKER_RE = /单幅|特写|全身|半身|俯拍|仰拍|光影|逆光|边缘光|伦勃朗|胶片|镜头|景深|虚化|85mm|35mm|50mm|\b(?:sunrise|sunset|dawn|dusk|golden[ \t]+hour|mist|fog|morning[ \t]+light|daylight|moonlight|bokeh|cinematic|lighting|lens|depth[ \t]+of[ \t]+field|close-up|full[ \t]+body|upper[ \t]+body|rim[ \t]+light|film[ \t]+grain|masterpiece|best[ \t]+quality|photorealistic|single[ \t]+illustration|no[ \t]+comic)\b/i;
+
+  function inspectPromptSparsity(cleanPrompt, mode = "txt2img") {
+    const clean = String(cleanPrompt || "").trim();
+    const cjkCount = (clean.match(/[\u4e00-\u9fff]/g) || []).length;
+    const enWords = (clean.match(/[A-Za-z0-9]+(?:'[A-Za-z]+)?/g) || []).length;
+    const hasDetailMarkers = DETAIL_MARKER_RE.test(clean);
+    const hasHeroIp = HERO_IP_RE.test(clean);
+    const hasHelmetReq = HELMET_REQ_RE.test(clean);
+    const hasFaceLock = FACE_LOCK_RE.test(clean);
+    const isShortBare = Boolean(
+      clean && mode === "txt2img" && (
+        cjkCount >= 1
+          ? (cjkCount <= 20 && enWords < 12) && (cjkCount <= 14 || !hasDetailMarkers)
+          : (enWords >= 1 && enWords <= 6) && !hasDetailMarkers
+      )
+    );
+    const hasBareIpPrior = Boolean(
+      clean && mode === "txt2img" && hasHeroIp && !hasHelmetReq && !hasFaceLock && cjkCount < 60 && enWords < 45
+    );
+    return { isShortBare, hasBareIpPrior, cjkCount, enWords };
   }
 
   function getEffectiveCacheMode(sc) {
@@ -459,6 +559,34 @@
       });
     }
 
+    if (mode === "txt2img") {
+      const sp = inspectPromptSparsity(posBody, mode);
+      const flowOn = Boolean(state.flowAutoEnhance);
+      if (sp.hasBareIpPrior) {
+        issues.push({
+          code: "bare_ip_prior_risk",
+          severity: "warn",
+          title: flowOn ? "检测到裸特摄/英雄短词（Flow 将自动锁脸防头套）" : "裸特摄/英雄短词易触发「灰头套/少年化」先验",
+          message: flowOn
+            ? "已开启 Flow 智能扩写，送模时会自动补全成年面容、物理受击与防放射线约束；也可点击立即扩写到输入框继续微调。"
+            : "未锁脸且未要求戴头盔的短词在 Turbo CFG 1.0 下易退化成头套/漫画放射线/乱码。建议开启 Flow 智能扩写并生成，或一键扩写后微调。",
+          action: "flow_expand_prompt",
+          payload: { suggested_action: "enable_flow_enhance", reason: "bare_ip_prior" },
+        });
+      } else if (sp.isShortBare) {
+        issues.push({
+          code: "short_bare_prompt_risk",
+          severity: "info",
+          title: flowOn ? "短句已交给 Flow 智能扩写（保留原意）" : "超短裸句易出画面单薄或随机先验",
+          message: flowOn
+            ? "生成时将自动补全画风、构图、光影与防乱码约束（长句或改图模式不会乱改）；点击可立即预览或锁定到输入框。"
+            : "仅十几个字在 Turbo 模型上容易随机飘先验。推荐开启 Flow 智能扩写，或一键扩写为完整提示词。",
+          action: "flow_expand_prompt",
+          payload: { suggested_action: "enable_flow_enhance", reason: "short_bare_prompt" },
+        });
+      }
+    }
+
     const sevRank = { high: 0, warn: 1, info: 2 };
     const codeRank = {
       nan_white_image_combo: -1,
@@ -468,11 +596,13 @@
       inline_negative_block: 0,
       turbo_steps_out_of_range: 1,
       negative_prompt_risk: 1,
+      bare_ip_prior_risk: 18,
       sdxl_cjk_prompt: 20,
       nsfw_armor_priming: 21,
       inline_negated_anatomy: 22,
       extreme_resolution_risk: 25,
       aspect_ratio_mismatch: 30,
+      short_bare_prompt_risk: 30,
       easycache_complex_pose: 31,
       crossed_hands_risk: 32,
       contradictory_thumb_anchor: 33,
@@ -533,6 +663,31 @@
     if (!promptEl) return false;
     if (action === "optimize_to_english") {
       handleOptimizePrompt();
+      return true;
+    }
+    if (action === "flow_expand_prompt") {
+      const andGenerate = Boolean(payload && payload.andGenerate);
+      const lockOnly = Boolean(payload && payload.lockOnly);
+      if (andGenerate) {
+        state.flowAutoEnhance = true;
+        syncFlowToggleUI();
+        persistFlowAutoEnhance(true);
+        fetchFlowPreview().finally(() => handleGenerate());
+        return true;
+      }
+      if (lockOnly || state.flowAutoEnhance) {
+        state.flowAutoEnhance = true;
+        syncFlowToggleUI();
+        fetchFlowPreview().then(() => lockFlowPreviewToInput());
+        return true;
+      }
+      state.flowAutoEnhance = true;
+      syncFlowToggleUI();
+      persistFlowAutoEnhance(true);
+      state.flowPreviewExpanded = true;
+      if ($("flowPreviewDrawer")) $("flowPreviewDrawer").classList.remove("hidden");
+      fetchFlowPreview();
+      if (!quiet) toast("已开启 ✨ Flow 智能扩写，已为你展开实际送模词预览。", "ok", 2800);
       return true;
     }
     if (action === "strip_inline_negative") {
@@ -746,13 +901,29 @@
         fix_thumb_anchor: "修正表述",
         append_hands_separated: "补双手分离",
         hint_bare_first: "查看建议",
+        flow_expand_prompt: state.flowAutoEnhance ? "立即扩写到输入框" : "开启 Flow 扩写并生成",
       };
       const fixBtn = document.createElement("button");
       fixBtn.type = "button";
-      fixBtn.className = `btn xs ${it.severity === "high" ? "primary" : "ghost"}`;
+      fixBtn.className = `btn xs ${it.severity === "high" || (it.action === "flow_expand_prompt" && !state.flowAutoEnhance) ? "primary" : "ghost"}`;
       fixBtn.textContent = labelMap[it.action] || "一键修复";
-      fixBtn.onclick = () => applyGuardAction(it.action, it.payload);
+      fixBtn.onclick = () => {
+        if (it.action === "flow_expand_prompt") {
+          applyGuardAction(it.action, state.flowAutoEnhance ? { lockOnly: true } : { andGenerate: true });
+        } else {
+          applyGuardAction(it.action, it.payload);
+        }
+      };
       acts.appendChild(fixBtn);
+
+      if (it.action === "flow_expand_prompt" && !state.flowAutoEnhance) {
+        const expandOnlyBtn = document.createElement("button");
+        expandOnlyBtn.type = "button";
+        expandOnlyBtn.className = "btn xs ghost";
+        expandOnlyBtn.textContent = "一键扩写";
+        expandOnlyBtn.onclick = () => applyGuardAction("flow_expand_prompt", { lockOnly: true });
+        acts.appendChild(expandOnlyBtn);
+      }
 
       if (it.action === "strip_inline_negative" && isSdxl && it.payload && it.payload.inlineNegText) {
         const moveBtn = document.createElement("button");
@@ -1204,6 +1375,8 @@
       }
       updateEditCompatibilityBanner();
       updateNegPromptLabel();
+      syncFlowToggleUI();
+      scheduleFlowPreview(120);
       renderPromptGuard();
     } else if (tab === "gallery") {
       refreshGalleryStats();
@@ -1370,6 +1543,9 @@
     updateEditCompatibilityBanner();
     populateCuratedLoras(state.curatedLoras || []);
     renderMagicTags();
+    renderFlowQuickStarters(sc);
+    syncFlowToggleUI();
+    scheduleFlowPreview(120);
     if (state.editIntent && ["img2img", "inpaint", "edit"].includes(state.activeTab)) {
       applyEditIntent(state.editIntent, { switchMode: false });
     }
@@ -1493,6 +1669,18 @@
       sp.textContent = b;
       badges.appendChild(sp);
     });
+    if (sc.capabilities && sc.capabilities.edit === false) {
+      const noEdit = document.createElement("span");
+      noEdit.className = "badge warn-cap";
+      noEdit.textContent = "不支持改图";
+      badges.appendChild(noEdit);
+    }
+    if (sc.prompt_lang === "english_clip") {
+      const enOnly = document.createElement("span");
+      enOnly.className = "badge warn-cap";
+      enOnly.textContent = "仅英文(Flow可译)";
+      badges.appendChild(enOnly);
+    }
 
     const eta = document.createElement("div");
     eta.className = "scenario-eta";
@@ -1500,6 +1688,12 @@
     eta.textContent = /GiB/i.test(etaText) ? etaText : `${etaText} · 预计 ${sc.estimated_vram_gib} GiB`;
 
     card.append(title, sub, badges, eta);
+    if (sc.lock_steps_hint) {
+      const boundary = document.createElement("div");
+      boundary.className = "scenario-boundary";
+      boundary.textContent = `边界：${sc.lock_steps_hint}`;
+      card.appendChild(boundary);
+    }
     return card;
   }
 
@@ -1673,8 +1867,66 @@
       ? ` ⚠️ 步数失配！` : "";
     const negStr = String(item.negative_prompt || "").trim();
     const negTxt = negStr ? ` | 负向词(${negStr.length}字): ${negStr.slice(0, 36)}${negStr.length > 36 ? "…" : ""}` : "";
-    $("stageMeta").textContent =
-      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps}${actualTxt}${ecTxt}${mismatchWarn} | CFG: ${item.cfg_scale}${negTxt} | 提示词: ${item.prompt || "(空)"}`;
+    const isFlowEnhanced = Boolean(item.flow_enhanced);
+    const displayPrompt = isFlowEnhanced ? (item.raw_prompt || item.prompt || "(空)") : (item.prompt || "(空)");
+    const metaEl = $("stageMeta");
+    metaEl.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "stage-meta-row";
+    if (isFlowEnhanced) {
+      const badge = document.createElement("span");
+      badge.className = "flow-mini-badge";
+      badge.textContent = "✨ Flow 扩写";
+      row.appendChild(badge);
+    }
+    const metaTxt = document.createElement("span");
+    metaTxt.textContent =
+      `尺寸: ${item.width}×${item.height} | 耗时: ${item.elapsed_sec}s | Seed: ${item.seed} | Steps: ${item.steps}${actualTxt}${ecTxt}${mismatchWarn} | CFG: ${item.cfg_scale}${negTxt} | ${isFlowEnhanced ? "原句" : "提示词"}: ${displayPrompt}`;
+    row.appendChild(metaTxt);
+    metaEl.appendChild(row);
+    if (isFlowEnhanced && item.prompt && item.prompt !== item.raw_prompt) {
+      const det = document.createElement("details");
+      det.className = "stage-actual-details";
+      const sum = document.createElement("summary");
+      const notesTxt = Array.isArray(item.flow_notes) && item.flow_notes.length ? ` · ${item.flow_notes.join(" / ")}` : "";
+      sum.textContent = `展开实际送模提示词${notesTxt}`;
+      const box = document.createElement("div");
+      box.className = "stage-actual-box";
+      box.textContent = item.prompt;
+      const actRow = document.createElement("div");
+      actRow.className = "inline-actions mt-8";
+      const cpBtn = document.createElement("button");
+      cpBtn.type = "button";
+      cpBtn.className = "btn xs ghost";
+      cpBtn.textContent = "复制实际送模词";
+      cpBtn.onclick = () => {
+        navigator.clipboard.writeText(item.prompt || "");
+        toast("已复制实际送模提示词。", "ok", 2000);
+      };
+      const fillRawBtn = document.createElement("button");
+      fillRawBtn.type = "button";
+      fillRawBtn.className = "btn xs ghost";
+      fillRawBtn.textContent = "回填原句微调";
+      fillRawBtn.onclick = () => {
+        $("promptInput").value = item.raw_prompt || item.prompt || "";
+        renderPromptGuard();
+        scheduleFlowPreview(80);
+        toast("已回填原始短句。", "ok", 2000);
+      };
+      const fillActBtn = document.createElement("button");
+      fillActBtn.type = "button";
+      fillActBtn.className = "btn xs ghost";
+      fillActBtn.textContent = "回填扩写词精修";
+      fillActBtn.onclick = () => {
+        $("promptInput").value = item.prompt || "";
+        renderPromptGuard();
+        scheduleFlowPreview(80);
+        toast("已回填扩写词，可继续精修。", "ok", 2000);
+      };
+      actRow.append(cpBtn, fillRawBtn, fillActBtn);
+      det.append(sum, box, actRow);
+      metaEl.appendChild(det);
+    }
     const cmpBtn = $("btnCompareBeforeAfter");
     if (cmpBtn) {
       const parentRec = item.parent_id ? state.gallery.find((g) => g.id === item.parent_id) : null;
@@ -2097,12 +2349,14 @@
     refreshGalleryStats();
   }
 
-  function reuseGalleryItemParams(it) {
+  function reuseGalleryItemParams(it, promptOverride = null) {
     if (!it) return;
     if (it.scenario_id && state.scenarios.some((s) => s.id === it.scenario_id)) {
       selectScenario(it.scenario_id, false);
     }
-    $("promptInput").value = it.prompt || "";
+    $("promptInput").value = promptOverride != null
+      ? String(promptOverride)
+      : (it.flow_enhanced && it.raw_prompt ? it.raw_prompt : (it.prompt || ""));
     $("negPromptInput").value = it.negative_prompt || "";
     $("seedInput").value = it.seed ?? -1;
     $("stepsSlider").value = it.steps || 12;
@@ -2143,7 +2397,59 @@
     $("gdTagsInput").value = (it.tags || []).join(", ");
     $("gdFavCheck").checked = Boolean(it.favorite);
     $("gdNsfwCheck").checked = Boolean(it.is_nsfw);
-    $("gdPromptBox").textContent = it.prompt || "(无提示词)";
+    const isFlowEnhanced = Boolean(it.flow_enhanced);
+    const rawText = String(it.raw_prompt || "").trim();
+    const actualText = String(it.prompt || "").trim();
+    const hasDualTrack = isFlowEnhanced && Boolean(rawText) && rawText !== actualText;
+    if ($("gdPromptLabel")) {
+      $("gdPromptLabel").textContent = hasDualTrack ? "你输入的原句" : "提示词";
+    }
+    if ($("gdFlowBadge")) {
+      $("gdFlowBadge").classList.toggle("hidden", !isFlowEnhanced);
+    }
+    $("gdPromptBox").textContent = hasDualTrack ? rawText : (actualText || "(无提示词)");
+    const gdActualWrap = $("gdActualPromptWrap");
+    const gdToggleActualBtn = $("gdToggleActualPromptBtn");
+    const gdActualBox = $("gdActualPromptBox");
+    const gdFlowNotes = $("gdFlowNotes");
+    if (gdActualWrap && gdToggleActualBtn && gdActualBox) {
+      gdActualWrap.classList.add("hidden");
+      gdToggleActualBtn.classList.toggle("hidden", !hasDualTrack);
+      gdToggleActualBtn.textContent = "展开实际送模词";
+      gdActualBox.textContent = actualText;
+      if (gdFlowNotes) {
+        const notesStr = Array.isArray(it.flow_notes) ? it.flow_notes.filter(Boolean).join(" · ") : String(it.flow_notes || "").trim();
+        gdFlowNotes.textContent = notesStr ? `扩写说明：${notesStr}` : "";
+        gdFlowNotes.classList.toggle("hidden", !notesStr);
+      }
+      gdToggleActualBtn.onclick = () => {
+        const nextHidden = !gdActualWrap.classList.contains("hidden");
+        gdActualWrap.classList.toggle("hidden", nextHidden);
+        gdToggleActualBtn.textContent = nextHidden ? "展开实际送模词" : "收起送模词";
+      };
+    }
+    if ($("gdCopyActualPromptBtn")) {
+      $("gdCopyActualPromptBtn").onclick = () => {
+        navigator.clipboard.writeText(actualText);
+        toast("已复制实际送模提示词。", "ok", 2000);
+      };
+    }
+    if ($("gdFillRawBtn")) {
+      $("gdFillRawBtn").classList.toggle("hidden", !hasDualTrack);
+      $("gdFillRawBtn").onclick = () => {
+        dlg.close();
+        reuseGalleryItemParams(it, rawText);
+        toast("已回填你输入的原句，可继续微调。", "ok", 2400);
+      };
+    }
+    if ($("gdFillActualBtn")) {
+      $("gdFillActualBtn").classList.toggle("hidden", !hasDualTrack);
+      $("gdFillActualBtn").onclick = () => {
+        dlg.close();
+        reuseGalleryItemParams(it, actualText);
+        toast("已回填实际送模扩写词，可继续精修。", "ok", 2400);
+      };
+    }
     const gdNegWrap = $("gdNegPromptWrap");
     const gdNegBox = $("gdNegPromptBox");
     if (gdNegWrap && gdNegBox) {
@@ -2207,8 +2513,9 @@
     $("gdFavCheck").onchange = () => patchItem({ favorite: $("gdFavCheck").checked });
     $("gdNsfwCheck").onchange = () => patchItem({ is_nsfw: $("gdNsfwCheck").checked });
     $("gdCopyPromptBtn").onclick = () => {
-      navigator.clipboard.writeText(it.prompt || "");
-      toast("已复制正向提示词。", "ok", 2000);
+      const copyText = hasDualTrack ? rawText : actualText;
+      navigator.clipboard.writeText(copyText || "");
+      toast(hasDualTrack ? "已复制原始提示词。" : "已复制正向提示词。", "ok", 2000);
     };
     $("gdReuseBtn").onclick = () => {
       dlg.close();
@@ -2296,9 +2603,20 @@
       const meta = document.createElement("div");
       meta.className = "gal-meta";
 
+      const pRow = document.createElement("div");
+      pRow.className = "gal-prompt-row";
       const p = document.createElement("div");
       p.className = "gal-prompt";
-      p.textContent = it.prompt || "(无提示词)";
+      const cardDisplayPrompt = it.flow_enhanced && it.raw_prompt ? it.raw_prompt : (it.prompt || "(无提示词)");
+      p.textContent = cardDisplayPrompt;
+      p.title = it.flow_enhanced && it.raw_prompt ? `原句：${it.raw_prompt}\n实际送模：${it.prompt || ""}` : cardDisplayPrompt;
+      pRow.appendChild(p);
+      if (it.flow_enhanced) {
+        const fBadge = document.createElement("span");
+        fBadge.className = "flow-mini-badge";
+        fBadge.textContent = "Flow 扩写";
+        pRow.appendChild(fBadge);
+      }
 
       const sub = document.createElement("div");
       sub.className = "gal-sub";
@@ -2331,7 +2649,7 @@
       btnPoster.onclick = () => window.PosterOverlayStudio && window.PosterOverlayStudio.open(it.url);
 
       acts.append(btnDetail, btnReuse, btnEdit, btnPoster);
-      meta.append(p, sub, acts);
+      meta.append(pRow, sub, acts);
       card.append(media, meta);
       grid.appendChild(card);
     });
@@ -2561,6 +2879,8 @@
       strength: parseFloat($("strengthSlider").value || "0.75"),
       loras: collectLoras(),
       mode,
+      flow_auto_enhance: Boolean(state.flowAutoEnhance),
+      edit_intent: ["img2img", "inpaint", "edit"].includes(mode) ? (state.editIntent || "") : "",
     };
 
     if (mode === "comfy_workflow") {
@@ -2729,6 +3049,232 @@
     updateCivitaiGuideBanner();
   }
 
+  function renderFlowQuickStarters(sc) {
+    const bar = $("flowQuickStarters");
+    const box = $("flowQuickStarterChips");
+    if (!bar || !box) return;
+    const scId = (sc && sc.id) || state.selectedScenarioId;
+    const list = FLOW_QUICK_STARTERS[scId] || [];
+    box.innerHTML = "";
+    if (!list.length || state.activeTab !== "txt2img") {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    list.slice(0, 4).forEach(([label, text]) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "flow-starter-chip";
+      chip.textContent = label;
+      chip.title = `一键填入：${text}`;
+      chip.onclick = () => {
+        const promptEl = $("promptInput");
+        if (!promptEl) return;
+        promptEl.value = text;
+        hideOptNoteBar();
+        renderPromptGuard();
+        scheduleFlowPreview(0);
+        toast(`已填入灵感短句「${label}」`, "info", 2000);
+      };
+      box.appendChild(chip);
+    });
+  }
+
+  function syncFlowToggleUI() {
+    const bar = $("flowEnhanceBar");
+    const chk = $("flowAutoEnhanceCheck");
+    const badge = $("flowModeBadge");
+    const hint = $("flowPreviewHint");
+    const lockBtn = $("btnFlowLockToInput");
+    const lockDrawerBtn = $("btnFlowLockFromDrawer");
+    const isEditMode = ["img2img", "inpaint", "edit"].includes(state.activeTab);
+    if (chk) chk.checked = Boolean(state.flowAutoEnhance);
+    if (bar) {
+      bar.classList.toggle("is-off", !state.flowAutoEnhance);
+      bar.classList.toggle("is-edit-mode", isEditMode);
+    }
+    if (badge) {
+      if (!state.flowAutoEnhance) {
+        badge.className = "flow-enhance-badge off";
+        badge.textContent = "已关闭 · 直出原句";
+      } else if (isEditMode) {
+        badge.className = "flow-enhance-badge bypass";
+        badge.textContent = "改图意图路由";
+      } else {
+        badge.className = "flow-enhance-badge on";
+        badge.textContent = "自动防崩";
+      }
+    }
+    if (hint && !state.flowPreview) {
+      if (!state.flowAutoEnhance) {
+        hint.textContent = "已关闭自动扩写：点「开始生成」将原样直出你输入的文字。";
+      } else if (isEditMode) {
+        hint.textContent = "改图/重绘模式：默认尊重你的改图意图直通原指令，不乱加文生图模板。";
+      } else {
+        hint.textContent = "将自动补全画风/构图/动作/防乱码约束，保留原意（点击查看实际送模词）";
+      }
+    }
+    const canLock = Boolean(state.flowPreview && state.flowPreview.applied && state.flowPreview.prompt);
+    if (lockBtn) lockBtn.classList.toggle("hidden", !canLock);
+    if (lockDrawerBtn) lockDrawerBtn.classList.toggle("hidden", !canLock);
+    renderFlowQuickStarters(getActiveRuntimeScenario());
+  }
+
+  async function persistFlowAutoEnhance(enabled) {
+    try {
+      const res = await api("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ flow_auto_enhance: Boolean(enabled) }),
+      });
+      if (res && res.config) state.config = res.config;
+    } catch (e) {
+      toast(`保存 Flow 开关状态失败: ${e.message}`, "warn", 3200);
+    }
+  }
+
+  function renderFlowPreview(data) {
+    state.flowPreview = data || null;
+    const hint = $("flowPreviewHint");
+    const meta = $("flowPreviewMeta");
+    const promptBox = $("flowPreviewPrompt");
+    const negWrap = $("flowPreviewNegWrap");
+    const negBox = $("flowPreviewNeg");
+    const lockBtn = $("btnFlowLockToInput");
+    const lockDrawerBtn = $("btnFlowLockFromDrawer");
+    const badge = $("flowModeBadge");
+    const isEditMode = ["img2img", "inpaint", "edit"].includes(state.activeTab);
+
+    if (!data || data.reason === "empty_prompt") {
+      if (hint) {
+        if (!state.flowAutoEnhance) hint.textContent = "已关闭自动扩写：点「开始生成」将原样直出你输入的文字。";
+        else if (isEditMode) hint.textContent = "改图/重绘模式：默认尊重你的改图意图直通原指令，不乱加文生图模板。";
+        else hint.textContent = "将自动补全画风/构图/动作/防乱码约束，保留原意（点击查看实际送模词）";
+      }
+      if (meta) meta.textContent = "";
+      if (promptBox) promptBox.textContent = "";
+      if (negWrap) negWrap.classList.add("hidden");
+      if (lockBtn) lockBtn.classList.add("hidden");
+      if (lockDrawerBtn) lockDrawerBtn.classList.add("hidden");
+      return;
+    }
+
+    const applied = Boolean(data.applied);
+    const reasonMap = {
+      disabled: "已关闭 Flow 扩写 · 原样直出",
+      edit_mode_passthrough: "改图/重绘模式 · 尊重原指令直通",
+      already_detailed: "检测到长段详尽描述 · 原样直通不覆盖",
+      short_bare_prompt: "短句已自动补全画风/构图/防乱码约束",
+      bare_ip_prior: "裸特摄/英雄词已自动锁脸、补受击与防放射线",
+      abstract_action_or_expr: "抽象动作/表情已拆解为可渲染微细节",
+      sdxl_cjk_compile: "SDXL 中文已自动编译为英文标签与推荐负向词",
+      needs_enrichment: "已自动补全构图与光影细节",
+      forced: "已强制执行 Flow 扩写",
+    };
+    const reasonTxt = reasonMap[data.reason] || data.notes || (applied ? "已准备 Flow 扩写词" : "原样直通");
+    if (hint) {
+      hint.textContent = applied
+        ? `✨ ${reasonTxt}（点击展开/锁定实际送模词）`
+        : `${reasonTxt}`;
+    }
+    if (badge && state.flowAutoEnhance) {
+      if (applied) {
+        badge.className = "flow-enhance-badge on";
+        badge.textContent = "将自动扩写";
+      } else {
+        badge.className = "flow-enhance-badge bypass";
+        badge.textContent = isEditMode ? "改图意图路由" : "原样直通";
+      }
+    }
+    if (meta) {
+      const notesRaw = String(data.notes || "").trim();
+      const notes = notesRaw && notesRaw !== reasonTxt && !notesRaw.includes(reasonTxt) && !(data.reason === "disabled" && notesRaw.includes("已关闭"))
+        ? ` · ${notesRaw}`
+        : "";
+      const warns = Array.isArray(data.warnings) && data.warnings.length ? ` · ⚠️ ${data.warnings.join(" / ")}` : "";
+      meta.textContent = `${applied ? "✨ 实际将送给模型（Flow 扩写）" : "原样送模"}：${reasonTxt}${notes}${warns}`;
+    }
+    if (promptBox) promptBox.textContent = data.prompt || data.raw_prompt || "";
+    if (negWrap && negBox) {
+      const curNeg = ($("negPromptInput") && $("negPromptInput").value.trim()) || "";
+      const nextNeg = String(data.negative_prompt || "").trim();
+      const showNeg = Boolean(applied && nextNeg && nextNeg !== curNeg);
+      negWrap.classList.toggle("hidden", !showNeg);
+      negBox.textContent = nextNeg;
+    }
+    if (lockBtn) lockBtn.classList.toggle("hidden", !applied);
+    if (lockDrawerBtn) lockDrawerBtn.classList.toggle("hidden", !applied);
+  }
+
+  async function fetchFlowPreview() {
+    const promptEl = $("promptInput");
+    const rawPrompt = promptEl ? promptEl.value : "";
+    if (!rawPrompt.trim()) {
+      renderFlowPreview({ applied: false, reason: "empty_prompt", prompt: "", raw_prompt: "" });
+      return null;
+    }
+    const seq = ++state.flowPreviewSeq;
+    const sc = getActiveRuntimeScenario();
+    const scId = (sc && sc.id) || state.selectedScenarioId;
+    try {
+      const res = await api("/api/prompt/flow-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: rawPrompt,
+          negative_prompt: $("negPromptInput") ? $("negPromptInput").value : "",
+          scenario_id: scId,
+          mode: state.activeTab || "txt2img",
+          edit_intent: ["img2img", "inpaint", "edit"].includes(state.activeTab) ? (state.editIntent || "") : "",
+          enabled: Boolean(state.flowAutoEnhance),
+          style: ($("optStyleSelect") && $("optStyleSelect").value) || "auto",
+          shot: ($("optShotSelect") && $("optShotSelect").value) || "auto",
+          safety_mode: ($("optSafetySelect") && $("optSafetySelect").value) || "uncensored",
+          text_free_poster: Boolean($("optTextFreePosterCheck") && $("optTextFreePosterCheck").checked),
+        }),
+      });
+      if (seq !== state.flowPreviewSeq) return null;
+      renderFlowPreview(res);
+      return res;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function scheduleFlowPreview(delayMs = 260) {
+    if (state.flowPreviewTimer) clearTimeout(state.flowPreviewTimer);
+    if (delayMs <= 0) {
+      state.flowPreviewTimer = null;
+      return fetchFlowPreview();
+    }
+    state.flowPreviewTimer = setTimeout(() => {
+      state.flowPreviewTimer = null;
+      fetchFlowPreview();
+    }, delayMs);
+    return null;
+  }
+
+  function lockFlowPreviewToInput() {
+    const pv = state.flowPreview;
+    const promptEl = $("promptInput");
+    const negEl = $("negPromptInput");
+    if (!pv || !pv.applied || !pv.prompt || !promptEl) {
+      toast("当前暂无需要锁定的扩写结果。", "info", 2400);
+      return false;
+    }
+    state.lastPromptBeforeOptimize = { prompt: promptEl.value, negative: negEl ? negEl.value : "" };
+    promptEl.value = pv.prompt;
+    if (negEl && typeof pv.negative_prompt === "string" && pv.negative_prompt !== negEl.value) {
+      negEl.value = pv.negative_prompt;
+    }
+    if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.remove("hidden");
+    updateNegPromptLabel();
+    renderPromptGuard();
+    scheduleFlowPreview(0);
+    toast("已锁定扩写结果到输入框，可继续微调（随时可点「↩ 还原原句」）。", "ok", 3200);
+    return true;
+  }
+
   async function handleOptimizePrompt() {
     const promptEl = $("promptInput");
     const negEl = $("negPromptInput");
@@ -2822,6 +3368,7 @@
     state.proGpus = boot.pro_gpus || ["L4", "T4", "G4", "A100", "H100"];
     state.singleShapeGpus = boot.single_shape_gpus || ["G4", "H100", "L4"];
     state.selectedScenarioId = state.config.active_scenario || state.defaultScenarioId;
+    state.flowAutoEnhance = state.config.flow_auto_enhance !== false;
     state.gallery = boot.gallery || [];
 
     $("modeSelect").value = state.config.preferred_mode || "free";
@@ -2910,6 +3457,47 @@
     $("btnSwapWH").onclick = () => setSize(parseInt($("heightSlider").value, 10), parseInt($("widthSlider").value, 10));
 
     // 提示词、优化器与标签
+    if ($("flowAutoEnhanceCheck")) {
+      $("flowAutoEnhanceCheck").checked = Boolean(state.flowAutoEnhance);
+      $("flowAutoEnhanceCheck").onchange = (e) => {
+        state.flowAutoEnhance = Boolean(e.target.checked);
+        syncFlowToggleUI();
+        persistFlowAutoEnhance(state.flowAutoEnhance);
+        renderPromptGuard();
+        scheduleFlowPreview(0);
+        toast(state.flowAutoEnhance ? "已开启 ✨ Flow 智能扩写（仅短句/风险词自动增强）" : "已关闭 Flow 自动扩写：将原样直出你输入的文字。", "info", 2600);
+      };
+    }
+    if ($("btnFlowTogglePreview")) {
+      $("btnFlowTogglePreview").onclick = () => {
+        state.flowPreviewExpanded = !state.flowPreviewExpanded;
+        if ($("flowPreviewDrawer")) $("flowPreviewDrawer").classList.toggle("hidden", !state.flowPreviewExpanded);
+        $("btnFlowTogglePreview").textContent = state.flowPreviewExpanded ? "收起预览" : "查看实际送模词";
+        if (state.flowPreviewExpanded) fetchFlowPreview();
+      };
+    }
+    if ($("flowPreviewHint")) {
+      $("flowPreviewHint").onclick = () => {
+        if (!state.flowAutoEnhance) return;
+        state.flowPreviewExpanded = !state.flowPreviewExpanded;
+        if ($("flowPreviewDrawer")) $("flowPreviewDrawer").classList.toggle("hidden", !state.flowPreviewExpanded);
+        if ($("btnFlowTogglePreview")) $("btnFlowTogglePreview").textContent = state.flowPreviewExpanded ? "收起预览" : "查看实际送模词";
+        if (state.flowPreviewExpanded) fetchFlowPreview();
+      };
+    }
+    if ($("btnFlowLockToInput")) $("btnFlowLockToInput").onclick = () => lockFlowPreviewToInput();
+    if ($("btnFlowLockFromDrawer")) $("btnFlowLockFromDrawer").onclick = () => lockFlowPreviewToInput();
+    if ($("btnCopyFlowPreview")) {
+      $("btnCopyFlowPreview").onclick = () => {
+        const text = (state.flowPreview && state.flowPreview.prompt) || ($("flowPreviewPrompt") && $("flowPreviewPrompt").textContent) || "";
+        if (!text) return;
+        navigator.clipboard.writeText(text);
+        toast("已复制实际送模提示词。", "ok", 2000);
+      };
+    }
+    ["optStyleSelect", "optShotSelect", "optSafetySelect", "optTextFreePosterCheck"].forEach((id) => {
+      if ($(id)) $(id).onchange = () => scheduleFlowPreview(100);
+    });
     if ($("btnOptimizePrompt")) $("btnOptimizePrompt").onclick = () => handleOptimizePrompt();
     if ($("btnUndoOptimize")) {
       $("btnUndoOptimize").onclick = () => {
@@ -2918,6 +3506,7 @@
         $("negPromptInput").value = state.lastPromptBeforeOptimize.negative;
         updateNegPromptLabel();
         renderPromptGuard();
+        scheduleFlowPreview(0);
         state.lastPromptBeforeOptimize = null;
         $("btnUndoOptimize").classList.add("hidden");
         if ($("optNoteBar")) $("optNoteBar").classList.add("hidden");
@@ -2926,18 +3515,19 @@
     }
     if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
-    $("promptInput").oninput = () => { hideOptNoteBar(); schedulePromptGuard(120); };
+    $("promptInput").oninput = () => { hideOptNoteBar(); schedulePromptGuard(120); scheduleFlowPreview(260); };
     if (typeof $("promptInput").addEventListener === "function") {
       $("promptInput").addEventListener("paste", () => {
         setTimeout(() => {
           const rep = schedulePromptGuard(0);
+          scheduleFlowPreview(120);
           if (rep && rep.hasInlineNeg) {
             toast("检测到粘贴内容含「NEGATIVE PROMPT:」段落，建议点击下方提示条一键剥离！", "warn", 5000);
           }
         }, 0);
       });
     }
-    $("negPromptInput").oninput = () => { updateNegPromptLabel(); schedulePromptGuard(120); };
+    $("negPromptInput").oninput = () => { updateNegPromptLabel(); schedulePromptGuard(120); scheduleFlowPreview(260); };
     $("btnClearPrompt").onclick = () => {
       $("promptInput").value = "";
       state.lastPromptBeforeOptimize = null;
@@ -2945,6 +3535,7 @@
       if ($("btnUndoOptimize")) $("btnUndoOptimize").classList.add("hidden");
       hideOptNoteBar();
       renderPromptGuard();
+      scheduleFlowPreview(0);
     };
     $("btnFillNegPreset").onclick = () => {
       hideOptNoteBar();
@@ -3668,6 +4259,7 @@
         prompt_llm_enabled: Boolean($("promptLlmEnabledCheck") && $("promptLlmEnabledCheck").checked),
         prompt_llm_base_url: ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "",
         prompt_llm_model: ($("promptLlmModel") && $("promptLlmModel").value.trim()) || "",
+        flow_auto_enhance: Boolean(state.flowAutoEnhance),
       };
       if (modeVal === "pro") cfgBody.pro_idle_stop_minutes = idleVal;
       else cfgBody.free_idle_stop_minutes = idleVal;

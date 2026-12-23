@@ -34,6 +34,7 @@ try:
     )
     from .storage_utils import append_bounded_log, atomic_write_json, safe_read_json
     from .prompt_guard import apply_safe_ahegao_expansion
+    from .prompt_optimizer import compile_flow_prompt
 except (ImportError, ValueError):
     from core.bridge_adapter import is_transport_error  # type: ignore
     from core.engine_base import GenerateRequest, GeneratedImage  # type: ignore
@@ -51,6 +52,7 @@ except (ImportError, ValueError):
     )
     from core.storage_utils import append_bounded_log, atomic_write_json, safe_read_json  # type: ignore
     from core.prompt_guard import apply_safe_ahegao_expansion  # type: ignore
+    from core.prompt_optimizer import compile_flow_prompt  # type: ignore
 
 DEFAULT_PREBUILT_RELEASE_URL_TEMPLATE = (
     "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz"
@@ -1178,7 +1180,15 @@ class RuntimeManager:
             if tick % 3 == 0:
                 self._poll_telemetry_once()
 
-    def generate_images(self, req: GenerateRequest, on_image: Optional[Callable[[GeneratedImage, int, int], None]] = None) -> List[GeneratedImage]:
+    def generate_images(
+        self,
+        req: GenerateRequest,
+        on_image: Optional[Callable[[GeneratedImage, int, int], None]] = None,
+        *,
+        flow_auto_enhance: Optional[bool] = None,
+        edit_intent: str = "",
+        safety_mode: str = "uncensored",
+    ) -> List[GeneratedImage]:
         """Run 1..N images serially on the single active GPU node, returning each as soon as completed."""
         st = self.get_public_status()
         if not st.get("ready") or not st.get("account"):
@@ -1214,17 +1224,63 @@ class RuntimeManager:
                 active_scenario = (self._active_plan.get("scenario") if isinstance(self._active_plan.get("scenario"), dict) else None) or get_scenario(str(st.get("scenario_id") or ""))
                 default_sigmas = str(self._active_plan.get("sigmas") or active_scenario.get("default_sigmas") or "").strip()
                 auto_expand = bool(self.cfg.get("auto_expand_ahegao", True))
+                eff_flow_enhance = bool(self.cfg.get("flow_auto_enhance", True)) if flow_auto_enhance is None else bool(flow_auto_enhance)
+                llm_cfg = {
+                    "enabled": bool(self.cfg.get("prompt_llm_enabled", False)),
+                    "base_url": str(self.cfg.get("prompt_llm_base_url") or "").strip(),
+                    "api_key": str(self.cfg.get("prompt_llm_api_key") or "").strip(),
+                    "model": str(self.cfg.get("prompt_llm_model") or "").strip(),
+                }
                 for idx in range(count):
                     cur_req = GenerateRequest(**req.__dict__)
                     if cur_req.seed >= 0 and idx > 0:
                         cur_req.seed = cur_req.seed + idx
                     send_req = GenerateRequest(**cur_req.__dict__)
-                    expanded_prompt, did_expand = apply_safe_ahegao_expansion(
-                        send_req.prompt, active_scenario, enabled=auto_expand
-                    )
-                    if did_expand:
-                        send_req.prompt = expanded_prompt
-                        self.append_log("已自动安全展开「阿黑颜」以防中文模型误涂黑（可在配置中关闭 auto_expand_ahegao）。")
+                    raw_prompt_text = cur_req.prompt
+                    flow_enhanced = False
+                    flow_notes: List[str] = []
+                    flow_reason = "disabled"
+                    flow_intent = ""
+                    if eff_flow_enhance and send_req.mode != "comfy_workflow":
+                        try:
+                            flow_res = compile_flow_prompt(
+                                send_req.prompt,
+                                scenario=active_scenario,
+                                mode=send_req.mode,
+                                edit_intent=edit_intent,
+                                safety_mode=safety_mode,
+                                enabled=True,
+                                current_negative=send_req.negative_prompt,
+                                llm_cfg=llm_cfg if llm_cfg["enabled"] else None,
+                            )
+                            flow_reason = str(flow_res.get("reason") or "")
+                            flow_intent = str(flow_res.get("intent") or "")
+                            if flow_res.get("applied") and str(flow_res.get("prompt") or "").strip():
+                                send_req.prompt = str(flow_res["prompt"])
+                                if not (send_req.negative_prompt or "").strip() and str(flow_res.get("negative_prompt") or "").strip():
+                                    send_req.negative_prompt = str(flow_res["negative_prompt"])
+                                flow_enhanced = True
+                                raw_notes = flow_res.get("notes")
+                                if isinstance(raw_notes, str):
+                                    flow_notes = [raw_notes.strip()] if raw_notes.strip() else []
+                                elif isinstance(raw_notes, (list, tuple)):
+                                    flow_notes = [str(x).strip() for x in raw_notes if str(x).strip()]
+                                else:
+                                    flow_notes = []
+                                summary_note = "；".join(flow_notes[:3]) if flow_notes else flow_reason
+                                self.append_log(
+                                    f"已启用 Flow 智能扩写（{summary_note}），已保留原句用于画廊对比（可在输入框旁随时关闭）。"
+                                )
+                        except Exception as exc:
+                            flow_reason = "error_fallback"
+                            self.append_log(f"Flow 智能扩写跳过，已回退原句直出：{exc}", level="warn")
+                    if not flow_enhanced:
+                        expanded_prompt, did_expand = apply_safe_ahegao_expansion(
+                            send_req.prompt, active_scenario, enabled=auto_expand
+                        )
+                        if did_expand:
+                            send_req.prompt = expanded_prompt
+                            self.append_log("已自动安全展开「阿黑颜」以防中文模型误涂黑（可在配置中关闭 auto_expand_ahegao）。")
                     if (
                         send_req.mode == "inpaint"
                         and not default_sigmas
@@ -1342,8 +1398,13 @@ class RuntimeManager:
                     actual_steps = info.get("actual_steps")
                     ec_skipped = info.get("easycache_skipped")
                     if isinstance(actual_steps, int) and cur_req.mode in {"txt2img", "img2img", "inpaint", "edit"}:
+                        fixed_sigmas_steps = 8 if default_sigmas == "qwen-image-2.1-turbo" else None
                         if cur_req.mode in {"img2img", "inpaint"}:
-                            expected_steps = max(1, round(int(send_req.steps) * float(send_req.strength)))
+                            base_steps = fixed_sigmas_steps if fixed_sigmas_steps is not None else int(send_req.steps)
+                            expected_steps = max(1, round(base_steps * float(send_req.strength)))
+                            steps_mismatch = abs(actual_steps - expected_steps) > 1
+                        elif fixed_sigmas_steps is not None:
+                            expected_steps = fixed_sigmas_steps
                             steps_mismatch = abs(actual_steps - expected_steps) > 1
                         else:
                             expected_steps = int(send_req.steps)
@@ -1364,13 +1425,20 @@ class RuntimeManager:
                         height=out_h,
                         elapsed_sec=float(info.get("elapsed_sec") or 0.0),
                         metadata={
-                            "prompt": cur_req.prompt,
-                            "negative_prompt": cur_req.negative_prompt,
+                            "prompt": send_req.prompt,
+                            "raw_prompt": raw_prompt_text,
+                            "flow_enhanced": bool(flow_enhanced),
+                            "flow_notes": flow_notes,
+                            "flow_reason": flow_reason,
+                            "flow_intent": flow_intent,
+                            "negative_prompt": send_req.negative_prompt,
                             "steps": cur_req.steps,
                             "actual_steps": actual_steps,
                             "easycache_skipped": ec_skipped,
                             "cfg_scale": cur_req.cfg_scale,
                             "sampler": cur_req.sampler,
+                            "scheduler": send_req.scheduler or str(active_scenario.get("default_scheduler") or ""),
+                            "clip_skip": (int(send_req.clip_skip) if send_req.clip_skip is not None else active_scenario.get("clip_skip")),
                             "mode": cur_req.mode,
                             "scenario_id": st.get("scenario_id"),
                             "engine": st.get("engine"),

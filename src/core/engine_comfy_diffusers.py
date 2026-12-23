@@ -165,12 +165,14 @@ PIPE_META = {
     "default_clip_skip": int(os.environ.get("CIS_CLIP_SKIP", "1") or "1"),
 }
 
-def _apply_scheduler(pipe, sampler: str):
+def _apply_scheduler(pipe, sampler: str, scheduler: str = ""):
     global BASE_SCHED_CFG, CUR_SAMPLER
     key = str(sampler or "euler_a").strip().lower()
+    sched = str(scheduler or "").strip().lower()
+    cache_key = f"{key}:{sched}"
     if BASE_SCHED_CFG is None:
         BASE_SCHED_CFG = dict(pipe.scheduler.config)
-    if key == CUR_SAMPLER:
+    if cache_key == CUR_SAMPLER:
         return
     from diffusers import (
         DDIMScheduler,
@@ -182,14 +184,23 @@ def _apply_scheduler(pipe, sampler: str):
         LCMScheduler,
     )
     cfg = dict(BASE_SCHED_CFG)
+    use_karras = (sched == "karras") if sched else True
     if key == "euler_a":
         pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(cfg)
     elif key == "euler":
-        pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
+        pipe.scheduler = EulerDiscreteScheduler.from_config(cfg, use_karras_sigmas=(sched == "karras")) if sched == "karras" else EulerDiscreteScheduler.from_config(cfg)
     elif key in ("dpm++2m", "dpm++2mv2"):
-        pipe.scheduler = DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=True, algorithm_type="dpmsolver++")
+        pipe.scheduler = (
+            DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=True, algorithm_type="dpmsolver++")
+            if use_karras
+            else DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=False, algorithm_type="dpmsolver++")
+        )
     elif key in ("dpm++2s_a", "dpm2"):
-        pipe.scheduler = DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=True)
+        pipe.scheduler = (
+            DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=True)
+            if use_karras
+            else DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=False)
+        )
     elif key == "heun":
         pipe.scheduler = HeunDiscreteScheduler.from_config(cfg)
     elif key == "ddim_trailing":
@@ -198,7 +209,7 @@ def _apply_scheduler(pipe, sampler: str):
         pipe.scheduler = LCMScheduler.from_config(cfg)
     else:
         pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(cfg)
-    CUR_SAMPLER = key
+    CUR_SAMPLER = cache_key
 
 def load_pipe():
     global PIPE
@@ -275,6 +286,7 @@ class GenPayload(BaseModel):
     steps: int = 24
     cfg_scale: float = 6.5
     sampler: str = "euler_a"
+    scheduler: str = ""
     clip_skip: int = 1
     seed: int = -1
     mode: str = "txt2img"
@@ -391,7 +403,7 @@ def generate(req: GenPayload):
         p = _get_i2i_pipe()
     else:
         p = load_pipe()
-    _apply_scheduler(p, req.sampler)
+    _apply_scheduler(p, req.sampler, req.scheduler)
 
     embeds_kw = None
     try:
@@ -628,6 +640,11 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
 
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
         port = int(plan.get("diffusers_port") or 8090)
+        req_clip_skip = getattr(req, "clip_skip", None)
+        if req_clip_skip is None:
+            req_clip_skip = plan.get("clip_skip")
+        if req_clip_skip is None and isinstance(plan.get("scenario"), dict):
+            req_clip_skip = plan["scenario"].get("clip_skip")
         body_json = json.dumps({
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt,
@@ -636,7 +653,8 @@ class DiffusersZeroBuildEngine(ImageEngineAdapter):
             "steps": int(req.steps),
             "cfg_scale": float(req.cfg_scale),
             "sampler": str(req.sampler or "euler_a"),
-            "clip_skip": int(plan.get("clip_skip") or 1),
+            "scheduler": str(getattr(req, "scheduler", "") or plan.get("scheduler") or ""),
+            "clip_skip": int(req_clip_skip or 1),
             "seed": int(req.seed),
             "mode": str(req.mode or "txt2img"),
             "strength": float(req.strength),

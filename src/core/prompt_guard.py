@@ -65,6 +65,94 @@ _SDXL_PORTRAIT_POSE_RE = re.compile(
     r"(?i)(?:\b(?:kneeling|sitting|boudoir|bed|thighs|legs[ \t]+spread|spread[ \t]+legs|full[ \t]+body)\b|"
     r"跪姿|坐在|私房|大腿|双腿分开)"
 )
+_HERO_IP_RE = re.compile(
+    r"(?i)(?:奥特曼|机甲|假面|骑士|战士|英雄|皮套|铠甲|装甲|特摄|超人|cosplay|"
+    r"\b(?:ultraman|kamen[ \t]+rider|mecha|superhero|knight|power[ \t]+ranger)\b)"
+)
+_HELMET_REQ_RE = re.compile(
+    r"(?i)(?:戴头盔|戴着头盔|金属头套|蒙面|全遮面|面具遮脸|头套遮脸|helmet[ \t]+on|full[ \t]+helmet|wearing[ \t]+a?[ \t]*helmet|masked)"
+)
+_FACE_LOCK_RE = re.compile(
+    r"(?i)(?:未戴[^。.;；\n]{0,10}头盔|不戴[^。.;；\n]{0,10}头盔|人类面容|精致[^。.;；\n]{0,8}面容|成年女性面容|露脸|"
+    r"\b(?:unmasked|no[ \t]+helmet|bare[ \t]+face|beautiful[ \t]+(?:human|female|adult)[ \t]+face|human[ \t]+face)\b)"
+)
+_DETAIL_MARKER_RE = re.compile(
+    r"(?i)(?:单幅|特写|全身|半身|俯拍|仰拍|光影|逆光|边缘光|伦勃朗|胶片|镜头|景深|虚化|85mm|35mm|50mm|"
+    r"\b(?:sunrise|sunset|dawn|dusk|golden[ \t]+hour|mist|fog|morning[ \t]+light|daylight|moonlight|bokeh|cinematic|lighting|lens|depth[ \t]+of[ \t]+field|close-up|full[ \t]+body|upper[ \t]+body|rim[ \t]+light|film[ \t]+grain|masterpiece|best[ \t]+quality|photorealistic|single[ \t]+illustration|no[ \t]+comic)\b)"
+)
+_ABSTRACT_ACTION_OR_EXPR_RE = re.compile(
+    r"(?i)(?:被.{0,12}(?:揍|打|击中|拳击|踢|踹|撞|扇|抽|砸|轰|拍飞|缚|捆绑|缠绕|束缚|按|压|抓|咬|追|凌辱)|"
+    r"翻白眼|阿黑颜|高潮|吐舌|生无可恋|惊恐|\b(?:ahegao|rolling[ \t]+eyes|orgasm|punched|tentacle)\b)"
+)
+
+
+def inspect_prompt_sparsity(
+    prompt: str,
+    *,
+    scenario: Optional[Dict[str, Any]] = None,
+    mode: str = "txt2img",
+) -> Dict[str, Any]:
+    """Classify whether a txt2img prompt is bare/short or contains unanchored IP/action priors (SSOT for guard & compiler)."""
+    sections = strip_inline_sections(prompt)
+    clean = str(sections["cleaned_prompt"] or "").strip()
+    cjk_count = len(_CJK_RE.findall(clean))
+    en_words = len(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?", clean))
+    clause_count = len([p for p in re.split(r"[,，;；。.\n]+", clean) if p.strip()])
+    has_detail_markers = bool(_DETAIL_MARKER_RE.search(clean))
+    has_hero_ip = bool(_HERO_IP_RE.search(clean))
+    has_helmet_req = bool(_HELMET_REQ_RE.search(clean))
+    has_face_lock = bool(_FACE_LOCK_RE.search(clean))
+    has_abstract_core = bool(_ABSTRACT_ACTION_OR_EXPR_RE.search(clean))
+    sc = scenario or {}
+    prompt_lang = str(sc.get("prompt_lang") or "bilingual_llm").lower()
+
+    is_empty = not clean
+    is_short_bare = False
+    if not is_empty and mode == "txt2img":
+        if cjk_count >= 1:
+            is_short_bare = (cjk_count <= 20 and en_words < 12) and (cjk_count <= 14 or not has_detail_markers)
+        else:
+            is_short_bare = (1 <= en_words <= 6) and not has_detail_markers
+
+    has_bare_ip_prior = (
+        not is_empty
+        and mode == "txt2img"
+        and has_hero_ip
+        and not has_helmet_req
+        and not has_face_lock
+        and cjk_count < 60
+        and en_words < 45
+    )
+
+    is_already_detailed = False
+    if not is_empty and mode == "txt2img":
+        if prompt_lang == "english_clip" and cjk_count == 0:
+            is_already_detailed = (
+                en_words >= 18
+                or (clause_count >= 5 and en_words >= 12)
+                or (en_words >= 8 and has_detail_markers)
+            ) and not has_bare_ip_prior and not (has_abstract_core and en_words < 18)
+        elif prompt_lang == "english_clip" and cjk_count >= 2:
+            is_already_detailed = cjk_count >= 45 and clause_count >= 3
+        else:
+            is_already_detailed = (
+                cjk_count >= 36
+                or en_words >= 28
+                or (clause_count >= 3 and (cjk_count >= 24 or len(clean) >= 60))
+                or (cjk_count == 0 and en_words >= 8 and has_detail_markers)
+            ) and not ("阿黑颜" in clean and cjk_count < 60)
+
+    return {
+        "clean": clean,
+        "cjk_count": cjk_count,
+        "en_words": en_words,
+        "clause_count": clause_count,
+        "has_detail_markers": has_detail_markers,
+        "has_abstract_core": has_abstract_core,
+        "is_short_bare": is_short_bare,
+        "has_bare_ip_prior": has_bare_ip_prior,
+        "is_already_detailed": is_already_detailed,
+    }
 
 
 def strip_leading_prompt_label(prompt: str) -> Tuple[str, bool]:
@@ -449,6 +537,34 @@ def analyze_prompt_risks(
             "payload": {"anchor_text": "arms wide apart, hands separated, five distinct fingers"},
         })
 
+    if mode == "txt2img" and pos_body.strip():
+        sparsity = inspect_prompt_sparsity(pos_body, scenario=sc, mode=mode)
+        if sparsity["has_bare_ip_prior"]:
+            issues.append({
+                "code": "bare_ip_prior_risk",
+                "severity": "warn",
+                "title": "英雄/特摄短句易触发「灰头套/漫画放射线」先验",
+                "message": (
+                    "未锁定人类面容的英雄/机甲/特摄/奥特曼词在 Turbo 低 CFG 模型下极易默认戴灰头套、"
+                    "丢性别或退化成漫画背景。建议开启「Flow 智能扩写」或点击一键扩写补全人类面容与物理动作。"
+                ),
+                "action": "flow_expand_prompt",
+                "payload": {"suggested_action": "enable_flow_enhance", "reason": "bare_ip_prior"},
+            })
+        if sparsity["is_short_bare"]:
+            issues.append({
+                "code": "short_bare_prompt_risk",
+                "severity": "info",
+                "title": "超短裸句建议开启 Flow 智能扩写",
+                "message": (
+                    f"当前仅 {sparsity['cjk_count'] or sparsity['en_words']} "
+                    f"{'字' if sparsity['cjk_count'] else '词'}，在 Turbo CFG 1.0 下易退化成默认先验"
+                    "（如放射线漫画背景、乱码文字或动作无接触）。建议开启「Flow 智能扩写」自动补全细节（不改变原意）。"
+                ),
+                "action": "flow_expand_prompt",
+                "payload": {"suggested_action": "enable_flow_enhance", "reason": "short_bare_prompt"},
+            })
+
     code_rank = {
         "nan_white_image_combo": -1,
         "incompatible_lcm_sampler": -1,
@@ -458,6 +574,7 @@ def analyze_prompt_risks(
         "turbo_steps_out_of_range": 1,
         "negative_prompt_risk": 1,
         "ahegao_black_char_risk": 2,
+        "bare_ip_prior_risk": 19,
         "sdxl_cjk_prompt": 20,
         "nsfw_armor_priming": 21,
         "inline_negated_anatomy": 22,
@@ -466,6 +583,7 @@ def analyze_prompt_risks(
         "easycache_complex_pose": 31,
         "crossed_hands_risk": 32,
         "contradictory_thumb_anchor": 33,
+        "short_bare_prompt_risk": 35,
         "leading_prompt_label": 40,
     }
     sev_rank = {"high": 0, "warn": 1, "info": 2}

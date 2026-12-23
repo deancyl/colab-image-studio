@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.3.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.1" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -78,7 +78,7 @@
           <div class="model-strip-badges" id="activeScenarioBadges"></div>
         </div>
 
-        <!-- 提示词区 -->
+          <!-- 提示词区 -->
         <div class="card prompt-card">
           <div class="card-head">
             <label for="promptInput" id="promptLangLabel">正向提示词 (Prompt · 无审查直通)</label>
@@ -89,6 +89,12 @@
               <button class="btn xs ghost" id="btnToggleTags" type="button">✨ 快捷标签</button>
               <button class="btn xs ghost" id="btnClearPrompt" type="button">清空</button>
             </div>
+          </div>
+
+          <!-- Flow 灵感短句胶囊（按当前模型动态渲染最强赛道） -->
+          <div id="flowQuickStarters" class="flow-starters-bar hidden">
+            <span class="flow-starters-label">灵感短句</span>
+            <div id="flowQuickStarterChips" class="flow-starter-chips"></div>
           </div>
 
           <!-- 提示词优化器偏好条（可折叠，零配置即用） -->
@@ -130,6 +136,35 @@
           <div id="optNoteBar" class="opt-note hidden"></div>
 
           <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
+
+          <!-- Flow 智能扩写透明开关与预览条（对标 Google Flow / Nano Banana Pro） -->
+          <div id="flowEnhanceBar" class="flow-enhance-bar">
+            <div class="flow-enhance-head">
+              <label class="flow-enhance-toggle" title="默认开启：仅在短句或易翻车裸词时自动补全画风/构图/动作/防乱码约束，保留原意；长句与改图模式自动直通">
+                <input type="checkbox" id="flowAutoEnhanceCheck" checked />
+                <span>✨ Flow 智能扩写</span>
+              </label>
+              <span id="flowModeBadge" class="flow-enhance-badge on">自动防崩</span>
+              <div class="inline-actions flow-enhance-actions">
+                <button class="btn xs ghost" id="btnFlowTogglePreview" type="button">查看实际送模词</button>
+                <button class="btn xs primary hidden" id="btnFlowLockToInput" type="button" title="把扩写后的提示词填入输入框方便继续微调（支持撤销）">锁定扩写词到输入框</button>
+              </div>
+            </div>
+            <div id="flowPreviewHint" class="flow-enhance-hint">将自动补全画风/构图/动作/防乱码约束，保留原意（点击查看实际送模词）</div>
+            <div id="flowPreviewDrawer" class="flow-preview-drawer hidden">
+              <div id="flowPreviewMeta" class="flow-preview-meta"></div>
+              <pre id="flowPreviewPrompt" class="flow-preview-box"></pre>
+              <div id="flowPreviewNegWrap" class="flow-preview-neg hidden">
+                <span class="muted-text">推荐负向词（随本次扩写生效）：</span>
+                <pre id="flowPreviewNeg" class="flow-preview-box"></pre>
+              </div>
+              <div class="inline-actions flow-preview-foot">
+                <button class="btn xs ghost" id="btnCopyFlowPreview" type="button">复制实际送模词</button>
+                <button class="btn xs primary hidden" id="btnFlowLockFromDrawer" type="button">锁定到输入框继续微调</button>
+              </div>
+            </div>
+          </div>
+
           <!-- 主动防护提示条：输入/粘贴后即时预警，支持一键修复与撤销 -->
           <div id="promptGuardBar" class="guard-bar hidden" role="status" aria-live="polite"></div>
 
@@ -821,13 +856,30 @@
           <label class="check-inline"><input type="checkbox" id="gdNsfwCheck" /> 标记为 NSFW</label>
           <button class="btn xs ghost hidden" id="gdJumpParentBtn" type="button">↖ 查看原图</button>
         </div>
-        <div class="gd-prompt-box" id="gdPromptBox"></div>
+        <div class="gd-prompt-section">
+          <div class="gd-prompt-head">
+            <span id="gdPromptLabel" class="muted-text">提示词</span>
+            <span id="gdFlowBadge" class="flow-mini-badge hidden">✨ Flow 扩写</span>
+            <button class="btn xs ghost hidden" id="gdToggleActualPromptBtn" type="button">展开实际送模词</button>
+          </div>
+          <div class="gd-prompt-box" id="gdPromptBox"></div>
+          <div class="gd-actual-wrap hidden" id="gdActualPromptWrap">
+            <div class="gd-flow-notes hidden" id="gdFlowNotes"></div>
+            <div class="gd-prompt-head">
+              <span class="muted-text">实际送模提示词</span>
+              <button class="btn xs ghost" id="gdCopyActualPromptBtn" type="button">复制扩写词</button>
+            </div>
+            <div class="gd-actual-box" id="gdActualPromptBox"></div>
+          </div>
+        </div>
         <div class="gd-neg-wrap hidden" id="gdNegPromptWrap">
           <div class="muted-text">负向提示词</div>
           <div class="gd-neg-box" id="gdNegPromptBox"></div>
         </div>
         <div class="gd-actions">
           <button class="btn xs ghost" id="gdCopyPromptBtn" type="button">复制提示词</button>
+          <button class="btn xs ghost hidden" id="gdFillRawBtn" type="button">回填原句微调</button>
+          <button class="btn xs ghost hidden" id="gdFillActualBtn" type="button">回填扩写词精修</button>
           <button class="btn xs ghost" id="gdReuseBtn" type="button">复用参数</button>
           <button class="btn xs ghost" id="gdSendI2IBtn" type="button">图生图</button>
           <button class="btn xs ghost" id="gdSendInpaintBtn" type="button">局部重绘</button>
@@ -893,8 +945,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.3.0"></script>
-  <script src="/static/poster_overlay.js?v=1.3.0"></script>
-  <script src="/static/app.js?v=1.3.0"></script>
+  <script src="/static/canvas_mask.js?v=1.3.1"></script>
+  <script src="/static/poster_overlay.js?v=1.3.1"></script>
+  <script src="/static/app.js?v=1.3.1"></script>
 </body>
 </html>

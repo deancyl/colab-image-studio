@@ -38,7 +38,7 @@ try:
         recommend_edit_settings,
         recommend_intent_route,
     )
-    from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection
+    from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, compile_flow_prompt, optimize_prompt, test_llm_connection
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
     from core.bridge_adapter import detect_colab_cli_version  # type: ignore
@@ -61,7 +61,7 @@ except (ImportError, ValueError):
         recommend_edit_settings,
         recommend_intent_route,
     )
-    from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection  # type: ignore
+    from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, compile_flow_prompt, optimize_prompt, test_llm_connection  # type: ignore
     from core.storage_utils import atomic_write_json  # type: ignore
 
 
@@ -94,6 +94,9 @@ class GenerateBody(BaseModel):
     mode: str = Field(default="txt2img")
     parent_id: str = Field(default="")
     is_nsfw: Optional[bool] = None
+    flow_auto_enhance: Optional[bool] = Field(default=None)
+    edit_intent: str = Field(default="")
+    safety_mode: str = Field(default="uncensored")
     comfy_workflow: Optional[Dict[str, Any]] = None
 
 
@@ -119,6 +122,8 @@ def _sanitize_config_for_ui(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
     safe["has_civitai_api_key"] = bool(civitai)
     safe["has_hf_token"] = bool(hf_tok)
     safe["has_prompt_llm_api_key"] = bool(llm_key)
+    safe["flow_auto_enhance"] = bool(raw_cfg.get("flow_auto_enhance", True))
+    safe["auto_expand_ahegao"] = bool(raw_cfg.get("auto_expand_ahegao", True))
     return safe
 
 
@@ -362,6 +367,8 @@ def build_studio_router(
             "prompt_llm_enabled",
             "prompt_llm_base_url",
             "prompt_llm_model",
+            "flow_auto_enhance",
+            "auto_expand_ahegao",
         }
         for k, v in payload.items():
             if k in allowed_keys:
@@ -412,6 +419,42 @@ def build_studio_router(
                 llm_cfg=llm_cfg,
             )
             return {"ok": True, **res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @router.post("/api/prompt/flow-preview")
+    def api_prompt_flow_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = payload or {}
+        st_cur = runtime_mgr.get_public_status()
+        scenario_id = str(body.get("scenario_id") or (st_cur.get("scenario_id") if st_cur.get("ready") else "") or cfg.get("active_scenario") or get_default_scenario_id())
+        scenario = get_scenario(scenario_id)
+        raw_prompt = str(body.get("prompt") or "")
+        default_enabled = bool(cfg.get("flow_auto_enhance", True))
+        enabled = default_enabled if body.get("enabled") is None else bool(body.get("enabled"))
+        llm_cfg = {
+            "enabled": bool(cfg.get("prompt_llm_enabled", False)),
+            "base_url": str(cfg.get("prompt_llm_base_url") or "").strip(),
+            "api_key": str(cfg.get("prompt_llm_api_key") or "").strip(),
+            "model": str(cfg.get("prompt_llm_model") or "").strip(),
+        }
+        try:
+            res = compile_flow_prompt(
+                raw_prompt,
+                scenario=scenario,
+                mode=str(body.get("mode") or "txt2img"),
+                edit_intent=str(body.get("edit_intent") or ""),
+                safety_mode=str(body.get("safety_mode") or "uncensored"),
+                enabled=enabled,
+                force=bool(body.get("force", False)),
+                style=str(body.get("style") or "auto"),
+                shot=str(body.get("shot") or "auto"),
+                text_free_poster=bool(body.get("text_free_poster", False)),
+                current_negative=str(body.get("negative_prompt") or ""),
+                llm_cfg=llm_cfg if llm_cfg["enabled"] else None,
+            )
+            return {"ok": True, "scenario_id": scenario["id"], "flow_auto_enhance_default": default_enabled, **res}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -509,6 +552,7 @@ def build_studio_router(
             scenario=sc,
             width=int(body.get("width") or 1024),
             height=int(body.get("height") or 1024),
+            steps=(int(body["steps"]) if body.get("steps") is not None else int(sc.get("default_steps") or 12)),
             cfg_scale=float(body.get("cfg_scale") if body.get("cfg_scale") is not None else (sc.get("default_cfg") if sc.get("default_cfg") is not None else 1.0)),
             mode=str(body.get("mode") or "txt2img"),
             cache_mode=eff_cache,
@@ -573,6 +617,7 @@ def build_studio_router(
                 scenario=active_sc,
                 width=body.width,
                 height=body.height,
+                steps=int(body.steps),
                 cfg_scale=float(body.cfg_scale),
                 mode=body.mode,
                 cache_mode=eff_cache_mode,
@@ -623,11 +668,18 @@ def build_studio_router(
             })
             saved_records.append(gallery.save_image(item.png_bytes, meta))
 
+        eff_flow = bool(cfg.get("flow_auto_enhance", True)) if body.flow_auto_enhance is None else bool(body.flow_auto_enhance)
         try:
-            runtime_mgr.generate_images(req, on_image=_on_img)
+            runtime_mgr.generate_images(
+                req,
+                on_image=_on_img,
+                flow_auto_enhance=eff_flow,
+                edit_intent=body.edit_intent,
+                safety_mode=body.safety_mode,
+            )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return {"ok": True, "items": saved_records, "warnings": gen_warnings}
+        return {"ok": True, "items": saved_records, "warnings": gen_warnings, "flow_auto_enhance": eff_flow}
 
     @router.get("/api/gallery")
     def api_gallery(

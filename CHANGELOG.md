@@ -4,6 +4,47 @@
 
 ---
 
+## v1.3.1 (2026-12-23)
+
+> 本版带来 **Google Flow / Nano Banana Pro 级智能生图体验**：上线默认开启、透明可预览/可关闭/可回填的 **「✨ Flow 智能扩写」** 离线编译器，彻底解决“短句直出撞上 Turbo CFG 1.0 漫画/铁头套/乱码先验”的顽疾；同步校准全部 13 个模型预设与真实冷热耗时，修复 `NameError`、`flow_notes` 逐字拆分、`poster` 反向乱码等 7 处实锤缺陷。
+> 经全量单测 **`136/136 PASS`**、1280×800 真实无头 Chromium E2E 与免费 Colab T4 两轮真机盲审验证（零 Pro CCU 消耗、临时节点零残留）。
+
+### 小白能直接感知的变化
+- **随口写一句短句也能直出大片，不再需要懂 Prompt 工程**：
+  - 默认开启 **「✨ Flow 智能扩写」** 开关（可随时一键关闭直出原句）：系统会在不审查、不淡化你原意的前提下，自动补全画风、单幅构图、光影、物理接触与五官微细节，并主动规避黄红漫画放射线、乱码字母和奥特曼灰皮金属头套等不良先验；
+  - **真机实测飞跃**：`MOSS-Image Turbo` 同题「女奥特曼被怪兽揍到翻白眼」从 **`3.0/10` → `9.3/10 (+6.3)`**（灰头套、放射线、`MCF` 乱码、飘头与三胸畸变全灭）；`Z-Image-Turbo 6B`「霜华纪元电影海报」从 **`7.8/10` → `5.5/10`（抓获负优化并热修）→ `9.2/10 (+1.4)`**（唯一金属烫金主标题锐利端正，零乱码副标题）；`Qwen-Image-2.1 Turbo`「赛博朋克黑猫在东京雨夜」从 **`8.2/10` → `9.1/10 (+0.9)`**（零人体词污染）。
+- **全程透明，不搞黑盒改写**：
+  - 输入框下方可随时展开「**查看实际送模提示词**」预览抽屉，也能一键「**锁定扩写词到输入框**」继续微调；
+  - 关闭 Flow 开关时，若你输入超短裸词或强先验 IP 词（如奥特曼/机甲），主动弹出提醒条并提供一键「开启 Flow 扩写并生成 / 一键扩写」（`edit`/`inpaint`/`img2img` 模式下零误报）；
+  - 画廊卡片与详情页新增 **`Flow 扩写`** 徽章，默认显示你输入的原句，可展开复制实际送模提示词并一键「回填原句微调 / 回填扩写词精修」。
+- **11 个可用模型开箱即好选、耗时更诚实**：
+  - 每个模型卡片动态匹配 3~4 个「**灵感短句胶囊**」，点一下即可体验该模型最强赛道，并清晰标注能力边界（如「不支持改图」「仅英文(Flow可译)」）；
+  - 模型卡片耗时改为真实冷热数据（如 `MOSS-Image Turbo` 实测冷启 `~68s` / 热机 `~40s` / 局部重绘 `~54s`，不再虚标 `27–40s`）；`Z-Image-Turbo` 与 `FLUX.2 Klein` 补齐官方 `simple + flow_shift=3.0`（FLUX.2 调优默认 `8` 步），`CyberRealistic XL` 默认升级为 `dpm++2m / karras / CFG 5.0 / clip_skip=2`。
+
+### 技术细节
+- **Flow 级离线提示词编译器与主动防护（`src/core/prompt_optimizer.py` / `src/core/prompt_guard.py`）**：
+  - 新增 `compile_flow_prompt()`、`should_auto_expand_prompt()`、`detect_prompt_intent()` 与全 11 个非退役模型 `_MODEL_PROFILES`；区分 `logo`/`poster`/`animal`/`object_scene`/`comic`/`nsfw`/`human_action`/`human`/`general`/`edit` 意图；
+  - 非人主体（`animal`/`object_scene`/`logo` 及无人 `poster`）切换至 `_NEUTRAL_ZH_LIGHT` / `_NEUTRAL_ZH_TONE_MAP`，彻底杜绝 `肤质/汗渍/身体曲线` 渗漏；
+  - `poster` 分支剔除正向否定词（「严禁/乱码/副标题/小字」）与易印字词（「高端院线」），改为纯正面史诗主视觉构图 + 唯一金属烫金主标题；
+  - 英雄/怪兽对抗强化非人形生物巨兽（兽角、獠牙巨口、琥珀兽瞳、爬虫鳞甲）防金属头盔先验串染，女战士补 `胸部对称自然`，受击/表情拆解为可渲染五官与物理接触点；
+  - 修复致命 Bug：`_extract_bilingual_tags`（未定义 `NameError`）→ `_strip_existing_cn_to_en`；扩充 `_CN_EN_DICT`；复用 `apply_safe_ahegao_expansion()` 且自检零误报；
+  - `prompt_guard.py` 新增 `inspect_prompt_sparsity()`、`bare_ip_prior_risk`（`warn`）与 `short_bare_prompt_risk`（`info`），均仅在 `mode == "txt2img"` 触发，不阻塞生成。
+- **服务端接入、参数校准与双轨持久化（`src/core/model_catalog.py` / `runtime_manager.py` / `engine_comfy_diffusers.py` / `studio_router.py` / `gallery_store.py`）**：
+  - 新增 `POST /api/prompt/flow-preview`；`GET /api/bootstrap`、`POST /api/config`、`POST /api/generate` 接入 `flow_auto_enhance`（默认 `true`，原子持久化）；`/api/prompt/inspect` 与 `/api/generate` 补齐 `steps=` 透传（激活 `turbo_steps_out_of_range`）；
+  - 双轨落盘 `raw_prompt`、`prompt`、`flow_enhanced`、`flow_notes`、`scheduler`、`clip_skip` 至 `gallery.json`、PNG `tEXt` metadata、画廊搜索与 ZIP `metadata.json`；
+  - 修复 `runtime_manager.py` 将字符串 `notes` 逐字拆分成单字数组的契约 Bug（兼容 `str`/`list`/`tuple`）；修复 `Qwen-Image-2.1 Turbo` 固定 8 步 `sigmas` 在 `txt2img`/`img2img` 下误报 `actual_steps`；
+  - `engine_comfy_diffusers.py` 补齐 `GenPayload.scheduler` 与 `req.clip_skip` 优先级透传；
+  - `model_catalog.py` 为 `z-image-turbo` / `flux2-klein-photo` 补齐 `default_scheduler="simple"` + `default_flow_shift=3.0`（FLUX.2 `default_steps=8`, 区间 `4–12`），`cyberrealistic-xl-nsfw` 校准为 `dpm++2m`/`karras`/`CFG 5.0`/`clip_skip=2`，全部 13 场景校准实测冷热 `t4_eta_text` 与 `lock_steps_hint`。
+- **WebUI 交互升级与版本同步（`src/static/index.html` / `app.js` / `styles.css` / `src/main.py`）**：
+  - 新增 `#flowQuickStarters`、`#flowEnhanceBar`、`#flowAutoEnhanceCheck`、`#flowPreviewDrawer`、`#btnFlowLockToInput` 与画廊双轨面板（`#gdFlowBadge`/`#gdToggleActualPromptBtn`/`#gdFillRawBtn`/`#gdFillActualBtn`）；
+  - 客户端镜像 `bare_ip_prior_risk`/`short_bare_prompt_risk` 与一键动作，修复关闭 Flow 时 `flowPreviewMeta` 重复拼接；完整保留全部 v1.3.0 防护（无 `LCM`、步数钳制、`MOSS 0.55`、`MAGIC_TAG_GROUPS` 拦截、Pre-tint `0/2 ↔ 4/10`）；
+  - `APP_VERSION = "1.3.1"`，静态资源版本升至 `?v=1.3.1`。
+- **自动化测试矩阵（`tests/`）**：
+  - 新增 `tests/test_flow_prompt_compiler.py`、`tests/test_v131_flow_runtime.py`、`tests/test_flow_presets_matrix.py`；修正 `tests/test_v120_behavioral_guards.py` 旧占位步数 `8→20` 与 `tests/test_v124_ux_clarity.py` 版本断言；全量单测 **`136/136 PASS`**。
+- **已知非阻塞后续项**：`src/routers/openai_images_router.py` 暂未同步补传 `steps`/`scheduler`/`clip_skip`，留待下个小迭代补齐。
+
+---
+
 ## v1.3.0 (2026-12-23)
 
 > 本版完成了 **`v1.3.0` 全链路大收口**：**4 大通用意图一键路由（SFW/NSFW 通用）**、**全新主力 `MommyMia 2.5D` 模型**、**`Z-Image-Turbo` / `FLUX.2 Klein` 免 Key 复活（修复 Gated VAE）**、**Pre-tint v3 一键换色从 `4.4 FAIL` 跃升至 `9.3/10.0 PASS`**、**全部 13 个模型 WebUI 预设防出坏图硬加固**、**画布椭圆/矩形框选与反选**，以及 **LoRA 热刷新免重启**。

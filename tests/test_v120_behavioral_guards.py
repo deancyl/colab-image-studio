@@ -478,7 +478,7 @@ class TestV120BehavioralGuards(unittest.TestCase):
             rm._update_state(ready=True, account="free_a", session_name="image-studio", scenario_id="moss-image-sft")
 
             # Short EN preset -> no risk warning log
-            r1 = client.post("/api/generate", json={"prompt": "t", "negative_prompt": short_moss_en, "width": 512, "height": 512, "steps": 8, "cfg_scale": 3.0})
+            r1 = client.post("/api/generate", json={"prompt": "t", "negative_prompt": short_moss_en, "width": 512, "height": 512, "steps": 20, "cfg_scale": 3.0})
             self.assertEqual(r1.status_code, 200)
             logs1 = rm.get_logs(since_seq=0)["items"]
             self.assertFalse(any("风险提醒" in x["raw"] for x in logs1))
