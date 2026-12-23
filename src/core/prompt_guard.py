@@ -170,6 +170,27 @@ def get_negative_risk(
     return None
 
 
+_SAFE_AHEGAO_REPLACEMENT = "翻白眼、张嘴吐舌、双颊潮红、细密汗珠与口水丝、眼神迷离失神"
+
+
+def apply_safe_ahegao_expansion(
+    prompt: str,
+    scenario: Dict[str, Any],
+    *,
+    enabled: bool = True,
+) -> tuple[str, bool]:
+    """Expand bare '阿黑颜' on CJK LLM image models to avoid dark-skin corruption from the char '黑'."""
+    text = str(prompt or "")
+    if not enabled or "阿黑颜" not in text:
+        return text, False
+    sc = scenario if isinstance(scenario, dict) else {}
+    sc_family = str(sc.get("family") or "").strip().lower()
+    sc_lang = str(sc.get("prompt_lang") or "").strip().lower()
+    if sc_family in {"qwen-image-2.1", "moss", "qwen", "qwen-image"} or sc_lang == "bilingual_llm":
+        return text.replace("阿黑颜", _SAFE_AHEGAO_REPLACEMENT), True
+    return text, False
+
+
 def analyze_prompt_risks(
     prompt: str,
     *,
@@ -184,6 +205,7 @@ def analyze_prompt_risks(
     sampler: str = "",
     scheduler: str = "",
     clip_skip: Optional[int] = None,
+    steps: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run all active prompt safety checks without mutating user input."""
     sc = scenario or {}
@@ -313,8 +335,72 @@ def analyze_prompt_risks(
     eff_sampler = str(sampler or sc.get("default_sampler") or "").strip().lower()
     eff_sched = str(scheduler or sc.get("default_scheduler") or "").strip().lower()
     eff_clip_skip = int(clip_skip) if clip_skip is not None else int(sc.get("clip_skip") or 1)
+    def_sampler = str(sc.get("default_sampler") or "euler").strip().lower()
+    def_sched = str(sc.get("default_scheduler") or "").strip().lower()
+    def_cfg = float(sc["default_cfg"]) if sc.get("default_cfg") is not None else None
+    def_steps = int(sc["default_steps"]) if sc.get("default_steps") is not None else None
+
+    if eff_sampler == "lcm":
+        issues.append({
+            "code": "incompatible_lcm_sampler",
+            "severity": "high",
+            "title": "LCM 采样器与当前模型不兼容",
+            "message": "当前内置模型均非 LCM 蒸馏权重，使用 LCM 采样器必然导致噪点或崩坏图！请一键恢复模型默认采样器。",
+            "action": "fix_param_preset",
+            "payload": {"sampler": def_sampler, "scheduler": def_sched},
+        })
+
+    if def_cfg is not None and def_cfg <= 1.1 and float(cfg_scale) > 1.5:
+        issues.append({
+            "code": "turbo_cfg_overcook",
+            "severity": "high",
+            "title": f"蒸馏极速模型 CFG 过高（{float(cfg_scale):.1f}）会过曝崩坏",
+            "message": f"[{sc.get('title') or sc.get('id') or '当前模型'}] 为低 CFG 蒸馏模型（推荐 {def_cfg:.1f}），CFG > 1.5 极易出现焦黑/高饱和过烤坏图！",
+            "action": "fix_param_preset",
+            "payload": {"cfg_scale": def_cfg},
+        })
+
+    if str(sc.get("prompt_lang") or "") == "english_clip" and float(cfg_scale) < 2.5:
+        rec_cfg = def_cfg if def_cfg is not None else 4.5
+        issues.append({
+            "code": "sdxl_low_cfg",
+            "severity": "high",
+            "title": f"SDXL CFG 过低（{float(cfg_scale):.1f}）会发灰糊成一团",
+            "message": f"[{sc.get('title') or sc.get('id') or 'SDXL'}] 需要更高提示词引导（推荐 {rec_cfg:.1f}），低于 2.5 极易失焦模糊。",
+            "action": "fix_param_preset",
+            "payload": {"cfg_scale": rec_cfg},
+        })
+
+    if steps is not None and def_steps is not None:
+        min_s = int(sc.get("recommended_min_steps") if sc.get("recommended_min_steps") is not None else (def_steps if def_steps <= 12 else max(18, round(def_steps * 0.75))))
+        max_s = int(sc.get("recommended_max_steps") if sc.get("recommended_max_steps") is not None else min(45, round(def_steps * 1.35)))
+        if int(steps) < min_s or int(steps) > max_s:
+            dev = max(min_s - int(steps), int(steps) - max_s)
+            sev = "high" if (sc.get("default_sigmas") or dev >= 6) else "warn"
+            issues.append({
+                "code": "turbo_steps_out_of_range",
+                "severity": sev,
+                "title": f"步数 {int(steps)} 超出当前模型安全区间（{min_s}–{max_s}）",
+                "message": f"[{sc.get('title') or sc.get('id') or '当前模型'}] 实测安全步数为 {min_s}–{max_s}（默认 {def_steps}），过低不收敛、过高易过拟合畸变。",
+                "action": "fix_param_preset",
+                "payload": {"steps": def_steps},
+            })
+
+    if int(width) * int(height) > 1474560:
+        def_w = int(sc.get("default_width") or 1024)
+        def_h = int(sc.get("default_height") or 1024)
+        issues.append({
+            "code": "extreme_resolution_risk",
+            "severity": "warn",
+            "title": f"超高分辨率（{int(width)}×{int(height)}）易爆显存或重影多头",
+            "message": "像素总量超过 1.47MP 在 T4 上易触发 OOM，且 SDXL 容易出现双头/连体重复构图，建议恢复模型推荐画幅。",
+            "action": "fix_param_preset",
+            "payload": {"width": def_w, "height": def_h},
+        })
+
     if (
-        str(sc.get("id") or "") == "illustrious-xl-uncensored"
+        str(sc.get("family") or "").lower() == "sdxl"
+        and str(sc.get("engine") or "").lower() == "sd-cpp"
         and eff_sampler == "dpm++2m"
         and eff_sched == "karras"
         and eff_clip_skip == 1
@@ -323,7 +409,7 @@ def analyze_prompt_risks(
             "code": "nan_white_image_combo",
             "severity": "high",
             "title": "高危参数组合会导致纯白 NaN 崩坏图",
-            "message": "实测 Illustrious XL 在 sd-cpp 下使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出 35KB 纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
+            "message": "实测 sd-cpp 下 SDXL 使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
             "action": "fix_illustrious_nan_combo",
             "payload": {"sampler": "euler_a", "scheduler": "beta", "clip_skip": 2},
         })
@@ -365,12 +451,17 @@ def analyze_prompt_risks(
 
     code_rank = {
         "nan_white_image_combo": -1,
+        "incompatible_lcm_sampler": -1,
+        "turbo_cfg_overcook": 0,
+        "sdxl_low_cfg": 0,
         "inline_negative_block": 0,
+        "turbo_steps_out_of_range": 1,
         "negative_prompt_risk": 1,
         "ahegao_black_char_risk": 2,
         "sdxl_cjk_prompt": 20,
         "nsfw_armor_priming": 21,
         "inline_negated_anatomy": 22,
+        "extreme_resolution_risk": 25,
         "aspect_ratio_mismatch": 30,
         "easycache_complex_pose": 31,
         "crossed_hands_risk": 32,

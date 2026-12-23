@@ -46,6 +46,7 @@ class GenerateRequest:
     strength: float = 0.75
     init_image_b64: Optional[str] = None
     mask_image_b64: Optional[str] = None
+    pose_ref_image_b64: Optional[str] = None
     mask_dilate_px: int = 4
     mask_blur_px: int = 10
     inpaint_only_masked: bool = True

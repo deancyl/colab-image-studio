@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.9" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.0" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -163,6 +163,20 @@
             </div>
           </div>
 
+          <div id="editIntentBar" class="intent-bar mt-8">
+            <span class="strip-label">改图意图</span>
+            <div class="ratio-pills" id="editIntentPills">
+              <button class="ratio-btn intent-pill" data-intent="keep_pose" type="button" title="锁定原图姿势与机位，只换衣服、背景或材质">👗 原位换装/背景</button>
+              <button class="ratio-btn intent-pill" data-intent="change_pose" type="button" title="打破原站姿，重构身体动作、视角或互动（延续原角色）">🏃 换姿势/改动作</button>
+              <button class="ratio-btn intent-pill" data-intent="local_detail" type="button" title="框选脸部或局部重绘，蒙版外 100% 不动">😮 局部改表情/细节</button>
+              <button class="ratio-btn intent-pill" data-intent="recolor" type="button" title="自动色域抠图 + 低幅度重绘换色">🎨 一键换色</button>
+            </div>
+          </div>
+          <div id="editIntentHintBar" class="opt-note intent-hint-bar hidden mt-8" role="status" aria-live="polite">
+            <span id="editIntentHintText"></span>
+            <button class="btn xs primary hidden" id="btnIntentSwitchModel" type="button">切换推荐模型</button>
+          </div>
+
           <div id="dropZone" class="drop-zone">
             <div id="dropPlaceholder" class="drop-placeholder">
               点击右上角选择图片、直接拖到此处，或按 Ctrl+V 粘贴剪贴板图片（也可从右侧生成图一键「发送」过来）
@@ -170,10 +184,16 @@
             <img id="initImgPreview" class="init-preview hidden" alt="参考底图" />
             <div id="maskCanvasWrap" class="mask-wrap hidden">
               <div class="mask-toolbar">
-                <span>用画笔涂抹要重绘的区域（白色区域将被重新绘制）</span>
+                <span>涂抹或框选要重绘的区域（白色区域将被重新绘制，建议椭圆框紧贴脸部防扫衣领）</span>
                 <div class="inline-actions">
+                  <div class="mask-tool-group">
+                    <button class="btn xs primary" id="btnMaskToolBrush" type="button" title="自由画笔">🖌️ 画笔</button>
+                    <button class="btn xs ghost" id="btnMaskToolEllipse" type="button" title="拖拽椭圆精准框脸（不扫衣领）">⭕ 椭圆框选</button>
+                    <button class="btn xs ghost" id="btnMaskToolRect" type="button" title="拖拽矩形框选局部">▭ 矩形框选</button>
+                  </div>
                   <label class="mini-slider">笔刷 <input type="range" id="brushSize" min="8" max="96" value="32" /></label>
                   <button class="btn xs ghost" id="btnMaskEraser" type="button">橡皮擦: 关</button>
+                  <button class="btn xs ghost" id="btnMaskInvert" type="button" title="反转选区：先框住原脸/主体，再反选重绘全身或背景">⇄ 反选</button>
                   <button class="btn xs ghost" id="btnMaskUndo" type="button" title="Ctrl+Z" disabled>撤销</button>
                   <button class="btn xs ghost" id="btnMaskRedo" type="button" title="Ctrl+Shift+Z" disabled>重做</button>
                   <button class="btn xs ghost" id="btnMaskZoom" type="button">放大涂抹</button>
@@ -239,7 +259,7 @@
               <span>重绘幅度（越高改动越大，换色推荐 0.45~0.55）</span>
               <strong id="strengthVal">0.75</strong>
             </div>
-            <input type="range" id="strengthSlider" min="0.05" max="1.0" step="0.05" value="0.75" />
+            <input type="range" id="strengthSlider" min="0.05" max="1.0" step="0.01" value="0.75" />
           </div>
         </div>
 
@@ -248,9 +268,9 @@
           <div class="ratio-bar">
             <span class="strip-label">出图档位</span>
             <div class="ratio-pills" id="qualityPresets">
-              <button class="ratio-btn" data-quality="fast" type="button" title="更快出图，适合构图试错">⚡ 极速草图</button>
-              <button class="ratio-btn active" data-quality="balanced" type="button" title="默认推荐，速度与画质最佳平衡">✨ 均衡推荐</button>
-              <button class="ratio-btn" data-quality="hd" type="button" title="更高迭代步数，细节更丰富">🎨 高清精绘</button>
+              <button class="ratio-btn" data-quality="fast" type="button" title="按当前模型安全下限加速（不会让 SDXL 欠收敛或破坏 Turbo 步数表）">⚡ 极速草图</button>
+              <button class="ratio-btn active" data-quality="balanced" type="button" title="使用当前模型实测最优默认步数与 CFG">✨ 均衡推荐</button>
+              <button class="ratio-btn" data-quality="hd" type="button" title="按当前模型安全上限提升细节（不会让蒸馏 Turbo 过烤崩坏）">🎨 高清精绘</button>
             </div>
           </div>
 
@@ -274,11 +294,25 @@
             <input type="range" id="batchSlider" min="1" max="8" step="1" value="1" />
           </div>
 
+          <div id="curatedLoraQuickBar" class="curated-lora-bar mt-8">
+            <div class="card-head">
+              <span class="strip-label">外挂 LoRA（按当前模型自动过滤 · 免 Key 热加载）</span>
+              <button class="btn xs ghost" id="btnAddLora" type="button">+ 自定义 LoRA</button>
+            </div>
+            <div class="inline-actions mt-4">
+              <select id="curatedLoraSelect" class="select-sm">
+                <option value="">选择精选免 Key 姿势 / 风格 LoRA...</option>
+              </select>
+              <button class="btn xs primary" id="btnAddCuratedLora" type="button">一键填入</button>
+            </div>
+            <div id="loraList" class="lora-list"></div>
+          </div>
+
           <!-- 高级生成参数折叠区（小白免管，老手展开全掌控） -->
           <details class="sub-drawer mt-8" id="advancedParamsDrawer">
             <summary>
-              <span>高级参数微调（宽高 / 步数 / CFG / 采样器 / 种子 / LoRA）</span>
-              <span class="muted-text">点击展开</span>
+              <span>高级参数微调（宽高 / 步数 / CFG / 采样器 / 种子）</span>
+              <span class="muted-text" id="advancedDrawerHint">点击展开</span>
             </summary>
             <div class="sub-drawer-body">
               <div class="grid-2">
@@ -313,7 +347,6 @@
                     <option value="dpm++2m_sde_bt">DPM++ 2M SDE BT（动漫线条细腻）</option>
                     <option value="dpm++2m">DPM++ 2M</option>
                     <option value="dpm++2s_a">DPM++ 2S a</option>
-                    <option value="lcm">LCM</option>
                   </select>
                 </div>
                 <div class="field">
@@ -324,7 +357,7 @@
                     <option value="beta">Beta（二次元 Illustrious 推荐）</option>
                     <option value="simple">Simple（Qwen2.1 推荐）</option>
                     <option value="discrete">Discrete</option>
-                    <option value="karras">Karras（⚠️ 动漫模型易出白图）</option>
+                    <option value="karras">Karras（配合 clip_skip=2 推荐；clip_skip=1 动漫易出白图）</option>
                   </select>
                 </div>
               </div>
@@ -336,18 +369,6 @@
                   <button class="btn xs ghost" id="btnReuseLastSeed" title="复用上一张种子" type="button">♻️</button>
                 </div>
               </div>
-
-              <div class="card-head mt-8">
-                <span class="muted-text">LoRA 权重挂载（存放于 Drive `ColabImageStudio/loras/`，支持 HuggingFace 免 Key 自动拉取）</span>
-                <button class="btn xs ghost" id="btnAddLora" type="button">+ 添加 LoRA</button>
-              </div>
-              <div class="inline-actions mt-4">
-                <select id="curatedLoraSelect" class="select-sm">
-                  <option value="">选择精选免 Key NSFW / 姿势 LoRA...</option>
-                </select>
-                <button class="btn xs ghost" id="btnAddCuratedLora" type="button">一键填入</button>
-              </div>
-              <div id="loraList" class="lora-list"></div>
             </div>
           </details>
         </div>
@@ -788,6 +809,13 @@
             <button class="btn xs primary" id="gdSaveTagsBtn" type="button">保存</button>
           </div>
         </label>
+        <div class="gd-quick-tags" id="gdQuickTagsRow">
+          <span class="muted-text">快捷终审：</span>
+          <button class="btn xs ghost gd-qtag" data-tag="满意" type="button">👍 满意</button>
+          <button class="btn xs ghost gd-qtag" data-tag="姿势锁死" type="button">🔒 姿势锁死</button>
+          <button class="btn xs ghost gd-qtag" data-tag="没改动" type="button">💤 没改动</button>
+          <button class="btn xs ghost gd-qtag" data-tag="诡异坏图" type="button">👻 诡异坏图</button>
+        </div>
         <div class="inline-actions">
           <label class="check-inline"><input type="checkbox" id="gdFavCheck" /> 收藏 ★</label>
           <label class="check-inline"><input type="checkbox" id="gdNsfwCheck" /> 标记为 NSFW</label>
@@ -865,8 +893,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.2.9"></script>
-  <script src="/static/poster_overlay.js?v=1.2.9"></script>
-  <script src="/static/app.js?v=1.2.9"></script>
+  <script src="/static/canvas_mask.js?v=1.3.0"></script>
+  <script src="/static/poster_overlay.js?v=1.3.0"></script>
+  <script src="/static/app.js?v=1.3.0"></script>
 </body>
 </html>

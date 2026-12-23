@@ -457,7 +457,7 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         self.assertGreater(idx_prev, 0)
         self.assertLess(idx_prev, idx_boot)
 
-        # img2img / inpaint / edit must use multipart/form-data to /v1/images/edits
+        # img2img / inpaint / edit must all use native JSON /sdcpp/v1/img_gen (ref_images=[] on inpaint)
         req_edit = GenerateRequest(
             prompt="change background to beach",
             mode="inpaint",
@@ -467,11 +467,11 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         )
         gen_code = eng.build_generate_code(req_edit, {"sd_server_port": 8088}, "/tmp/out.png")
         ast.parse(gen_code)
-        self.assertIn("/v1/images/edits", gen_code)
-        self.assertIn("multipart/form-data", gen_code)
-        self.assertIn("sd_cpp_extra_args", gen_code)
-        self.assertIn('image[]', gen_code)
-        self.assertIn('"mask"', gen_code)
+        self.assertIn("/sdcpp/v1/img_gen", gen_code)
+        self.assertIn('"init_image"', gen_code)
+        self.assertIn('"mask_image"', gen_code)
+        self.assertIn('"ref_images": []', gen_code)
+        self.assertNotIn("/v1/images/edits", gen_code)
 
     def test_v111_diffusers_gguf_guard_img2img_and_shared_telemetry(self) -> None:
         import ast
@@ -835,7 +835,9 @@ class TestCrossSessionEnhancements(unittest.TestCase):
             "/tmp/out.png",
         )
         ast.parse(edit_code)
-        self.assertIn("<lora:armV5-moss-edit-lora:1.0>", edit_code)
+        self.assertIn("armV5-moss-edit-lora.safetensors", edit_code)
+        self.assertIn('"lora"', edit_code)
+        self.assertNotIn("<lora:armV5-moss-edit-lora", edit_code)
 
         # 3) Diffusers long-prompt chunking & (word:weight) emphasis parser
         diff_eng = DiffusersZeroBuildEngine()
@@ -1383,21 +1385,21 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         # 5) SessionNotFoundError resets stale ready=True green dot on both telemetry poll & generate
         class _GoneStub:
             def exec_code(self, **_kw):
-                raise RuntimeError("SessionNotFoundError: No matching active session on account 'priscsavalia' and auto_create=False.")
+                raise RuntimeError("SessionNotFoundError: No matching active session on account 'free_acc_a' and auto_create=False.")
 
             def close(self):
                 pass
 
         with tempfile.TemporaryDirectory() as tmp:
             rm_g = RuntimeManager(adapter=_GoneStub(), data_dir=Path(tmp), cfg={})
-            rm_g._update_state(ready=True, stage="ready", account="priscsavalia", session_name="image-studio", engine="sd-cpp")
+            rm_g._update_state(ready=True, stage="ready", account="free_acc_a", session_name="image-studio", engine="sd-cpp")
             rm_g._poll_telemetry_once()
             st_after_poll = rm_g.get_public_status()
             self.assertFalse(st_after_poll["ready"])
             self.assertEqual(st_after_poll["stage"], "idle")
             self.assertEqual(st_after_poll["account"], "")
 
-            rm_g._update_state(ready=True, stage="ready", account="priscsavalia", session_name="image-studio", engine="sd-cpp")
+            rm_g._update_state(ready=True, stage="ready", account="free_acc_a", session_name="image-studio", engine="sd-cpp")
             with self.assertRaises(RuntimeError) as ctx:
                 rm_g.generate_images(GenerateRequest(prompt="test", width=768, height=1024, steps=8))
             self.assertIn("已离线或被外部回收", str(ctx.exception))
@@ -1466,7 +1468,8 @@ class TestCrossSessionEnhancements(unittest.TestCase):
         code = eng.build_generate_code(req, {"sd_server_port": 8088, "scenario": qt, "model_spec": qt["model_spec"]}, "/content/out.png")
         ast.parse(code)
         self.assertNotIn("armV5-moss-edit-lora", code)
-        self.assertIn("640x1120", code)
+        self.assertIn('"width": 640', code)
+        self.assertIn('"height": 1120', code)
 
     def test_v118_gallery_management_api(self) -> None:
         import io

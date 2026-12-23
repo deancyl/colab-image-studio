@@ -4,6 +4,47 @@
 
 ---
 
+## v1.3.0 (2026-12-23)
+
+> 本版完成了 **`v1.3.0` 全链路大收口**：**4 大通用意图一键路由（SFW/NSFW 通用）**、**全新主力 `MommyMia 2.5D` 模型**、**`Z-Image-Turbo` / `FLUX.2 Klein` 免 Key 复活（修复 Gated VAE）**、**Pre-tint v3 一键换色从 `4.4 FAIL` 跃升至 `9.3/10.0 PASS`**、**全部 13 个模型 WebUI 预设防出坏图硬加固**、**画布椭圆/矩形框选与反选**，以及 **LoRA 热刷新免重启**。
+> 经免费 Colab T4 全部 13 模型闭环审计 + 严格 10 分制视觉盲审 + 真实浏览器 E2E 核验，零 Pro CCU 消耗，全量单测 **`118/118 PASS`**。
+
+### 小白能直接感知的变化
+- **不用再背「改图该选哪个模式」了**：底图区新增 **4 个通用意图按钮**（`原位换装/换背景` / `换姿势/改动作` / `局部改表情/修细节` / `一键换色`），点一下自动切好最合适的模式、推荐幅度与提醒；遇到不擅长的模型（如用 `MOSS Turbo` 大改姿势或局部改脸）会主动拦截并给一键切模型按钮。
+- **一键换色彻底告别“墙面染粉、窗台染红、裙褶死黑”**：Pre-tint 升级到 v3，自动切断裙摆与窗台粘连、填充暗褶孔洞、保护裸露肤色并吸收高光边缘。在 `CyberRealistic XL` 实测中，严格盲审从 **`4.4/10 FAIL` → `7.8/10 WARN` → `9.3/10 PASS`**，背景墙/窗台/人脸 **零改动（`MAD = 0.0000`）**。
+- **主界面更清爽，6 主力卡片分工零重叠**：新增 2.5D 改图多面手 **`MommyMia 2.5D`**；把过慢/已淘汰的 `MOSS-Image Edit` 与 `Qwen-Image-Edit` 从 UI 隐藏（历史画廊旧图仍正常可看）；**`Z-Image-Turbo 6B`**（中英海报标杆，中文「霜华纪元」100% 精准）与 **`FLUX.2 Klein 4B`**（写实自然光街拍冠军 `9.7/10`）修复 VAE 后彻底免 Key 可跑！
+- **所有预设按钮再也点不出坏图**：
+  - 「极速草图 / 高清精绘」按每个模型的安全步数区间自动钳制（`Qwen-Image-2.1 Turbo` 锁定 `8` 步并提示，`Illustrious XL` 不会再跌破 `22` 步）；
+  - 移除没有匹配权重的陷阱采样器 **`LCM`**；
+  - 实时拦截 `Turbo CFG > 1.5` 过烤、`SDXL CFG < 2.5` 发灰、步数越界、超高分辨率（`>1.47MP`）与 `sdxl+sd-cpp` `DPM++2M+Karras+clip_skip=1` 白图组合，滑块拖动**零延迟**弹窗并提供一键「恢复安全预设」；
+  - 快捷标签自动屏蔽不兼容分类（写实模型拦 `二次元动漫`、非 NSFW 模型拦 `成人自由标签`）；
+  - `RouWei 0.8` 默认 `CFG` 由 `5.5` 下调至 **`4.5`** 减少过锐噪点；`MOSS Turbo` 局部重绘幅度封顶 **`0.55`**。
+- **局部重绘画布更顺手**：新增 **椭圆框选**（紧贴脸部不扫衣领）、**矩形框选** 与 **反选**（均接入撤销/重做）；重绘幅度滑块精度提至 `0.01`；精选 LoRA 上移至主参数区按模型族自动过滤（无匹配时自动禁用按钮）；Toast 挪至右上角不再遮挡日志按钮；顶部下拉单行不撑高；高级参数与折叠卡片对齐精修。
+
+### 技术细节
+- **引擎层与 `clip_skip` 三层兜底（`src/core/engine_base.py` / `engine_sdcpp.py` / `runtime_manager.py` / `studio_router.py`）**：
+  - `sd-cpp` 全 4 模式（`txt2img` / `img2img` / `inpaint` / `edit`）统一走 `POST /sdcpp/v1/img_gen`，强制 `img2img`/`inpaint` 下 `"ref_images": []`，`edit_lora_name` 走结构化 `lora`，支持 `pose_ref_image_b64`；
+  - 修复 WebUI `handleGenerate()` → `api_generate()` → `engine_sdcpp` 全链路 `clip_skip` 静默丢失，彻底消除 `MommyMia`/`RouWei`/`Illustrious` 白图 NaN 风险；
+  - `build_lora_ensure_script()` 优先调用 `POST /sdcpp/v1/models/refresh` 热刷新索引（免重启），失败再回退 `/proc` 重启；修复固定 `default_sigmas` 模型被误补步数及 `img2img`/`inpaint` 误报 `actual_steps` 警告；`download_asset()` 增加 ASCII 安全文件名清洗。
+- **Pre-tint v3 分割与抗晕边管线（`src/core/image_edit_utils.py`）**：
+  - `_filter_foreground_components()` 新增 `MinFilter(5)` 腐蚀断桥 + 角点屏障（`MaxFilter(7)`）无界测地重建 + 暖肤色保护（非红/粉/黄源色时跳过 `r >= g - 4` 且 `r - b >= 22`）的底边封口与 `MaxFilter(9).MinFilter(9)` 暗褶闭合 + 4 边 BFS 洪泛填洞；
+  - 新增 `<= 6px` 邻接背光丝绸高光吸收（`lum>=130, delta>=22, sat>=0.14`；绿色模式下限定 `b>=r+8, h∈[115°,188°]`）；
+  - 默认收紧至 `dilate_px=2, feather_px=2`；`core_mask` 外加中性墙面/非源色肤色防晕门控，`core_mask` 内有色暗褶保底 `>=75%` 着色并抬升 `burgundy` 暗部基底 `(1.72, 0.26, 0.44, 24.0, 6.0, 11.0)`；
+  - 新增 `EDIT_INTENTS`、`recommend_intent_route()`、双档 `recommended_inpaint_strength_color` / `recommended_inpaint_strength_structure`，并将 `moss-image-sft-turbo` 结构重绘上限收紧至 `0.55`。
+- **模型目录与 Gated VAE 修复（`src/core/model_catalog.py`）**：
+  - `z-image-turbo` 修复为 `z_image_turbo-Q4_K.gguf` + `Comfy-Org/z_image_turbo` / `split_files/vae/ae.safetensors`；`flux2-klein-photo` 改用 `Comfy-Org/MOSS-Image` / `vae/flux2-vae.safetensors` 并启用 `capabilities["edit"] = True`；
+  - 新增 `semireal-illustrious-25d`（`75dhsx7/mommymia` / `semiRealIllustrious_v20.safetensors`, `dpm++2m`/`karras`/`clip_skip=2`）；`tier` 增加 `"retired"`（`list_scenarios(include_retired=False)` 隐藏，`get_scenario()` 兼容历史画廊）；
+  - 全部 13 模型补齐 `recommended_min_steps` / `recommended_max_steps`（`qwen-image-21-turbo-uncensored` 锁定 `8–8`），`rouwei-08-epsilon` 默认 `CFG` 由 `5.5` → `4.5`；`CURATED_LORAS` 增加 `families` 过滤字段。
+- **全栈提示词与参数安全防护（`src/core/prompt_guard.py` / `prompt_optimizer.py` / `src/static/app.js` / `index.html` / `styles.css`）**：
+  - `prompt_guard.py` 新增 `apply_safe_ahegao_expansion()` 与可选 `steps` 参数，落地 `incompatible_lcm_sampler`、`turbo_cfg_overcook`、`sdxl_low_cfg`、`turbo_steps_out_of_range`、`extreme_resolution_risk`，扩展 `nan_white_image_combo` 至全部 `sdxl + sd-cpp`；
+  - `prompt_optimizer.py` 与 `main.py` 同步 `APP_VERSION = "1.3.0"`，新增 `edit_intent` 双轨优化；
+  - `canvas_mask.js` 新增 `setTool("brush"|"ellipse"|"rect")` 与 `invertMask()`；`app.js` 同步移除 `LCM`、镜像 5 条参数守卫与即时 `renderPromptGuard()`、支持 `fix_param_preset` / `expand_ahegao_safe` / `fix_illustrious_nan_combo`、`getMagicTagIncompatReason()` 拦截、Pre-tint 自动设 `dilate=0px / blur=2px`（清空/还原复原 `4px / 10px`）、`#gdQuickTagsRow` 快捷标签、Toast 顶右移位与 `.more-scenarios-drawer` 0px 齐平。
+- **评测与自动化测试（`scripts/eval_bench.py` / `tests/`）**：
+  - `eval_bench.py` 新增 `--mask` 门禁（`inside_mask_mad` / `outside_mask_mad`），改进 `_face_box_luma()` 为中心脸部 p75+ 亮像素均值消除暗光误报；
+  - 新增 `tests/test_v130_p0_closure.py` 与 `tests/test_v130_intent_and_ui.py`（覆盖 Pre-tint v3 断桥/填洞/抗晕边、13 模型预设不变量、后端参数守卫、Node.js 前端 `applyQualityPreset` 全 13×3 验证、Canvas 形状/反选、`clip_skip` 继承）。
+
+---
+
 ## v1.2.9 (2026-12-23)
 
 > 本版一次性打通了 **`Ctrl+V` 直接粘贴图片改图、真正的潜空间 `img2img`（解锁 `strength` 滑块）、全路径结构化 LoRA + 自动下载重启索引、「阿黑颜」防涂黑语义展开、全新 `RouWei 0.8 Epsilon` 主力预设，以及纯 Pillow 客观量化评测脚本 `scripts/eval_bench.py`**。

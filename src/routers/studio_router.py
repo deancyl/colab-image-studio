@@ -32,7 +32,12 @@ try:
         list_scenarios,
     )
     from ..core.prompt_guard import analyze_prompt_risks
-    from ..core.image_edit_utils import generate_color_mask_and_pretint, recommend_edit_settings
+    from ..core.image_edit_utils import (
+        EDIT_INTENTS,
+        generate_color_mask_and_pretint,
+        recommend_edit_settings,
+        recommend_intent_route,
+    )
     from ..core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection
     from ..core.storage_utils import atomic_write_json
 except (ImportError, ValueError):
@@ -50,7 +55,12 @@ except (ImportError, ValueError):
         list_scenarios,
     )
     from core.prompt_guard import analyze_prompt_risks  # type: ignore
-    from core.image_edit_utils import generate_color_mask_and_pretint, recommend_edit_settings  # type: ignore
+    from core.image_edit_utils import (  # type: ignore
+        EDIT_INTENTS,
+        generate_color_mask_and_pretint,
+        recommend_edit_settings,
+        recommend_intent_route,
+    )
     from core.prompt_optimizer import SHOT_PRESETS, STYLE_PRESETS, optimize_prompt, test_llm_connection  # type: ignore
     from core.storage_utils import atomic_write_json  # type: ignore
 
@@ -160,6 +170,7 @@ def build_studio_router(
             "config": _sanitize_config_for_ui(cfg),
             "scenarios": list_scenarios(),
             "curated_loras": list_curated_loras(),
+            "edit_intents": [dict(x) for x in EDIT_INTENTS],
             "default_scenario_id": get_default_scenario_id(),
             "free_gpus": list(FREE_ALLOWED_GPUS),
             "pro_gpus": list(PRO_ALLOWED_GPUS),
@@ -389,6 +400,7 @@ def build_studio_router(
                 raw_prompt,
                 scenario=scenario,
                 mode=str(body.get("mode") or "txt2img"),
+                edit_intent=str(body.get("edit_intent") or ""),
                 style=str(body.get("style") or "auto"),
                 shot=str(body.get("shot") or "auto"),
                 single_frame=bool(body.get("single_frame", True)),
@@ -525,6 +537,17 @@ def build_studio_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/api/edit/intent-route")
+    def api_edit_intent_route(intent: str = "keep_pose", scenario_id: str = "") -> Dict[str, Any]:
+        st_cur = runtime_mgr.get_public_status()
+        sid = str(
+            scenario_id
+            or (st_cur.get("scenario_id") if st_cur.get("ready") else "")
+            or cfg.get("active_scenario")
+            or get_default_scenario_id()
+        )
+        return {"ok": True, "scenario_id": sid, "route": recommend_intent_route(sid, intent)}
+
     @router.post("/api/generate")
     def api_generate(body: GenerateBody) -> Dict[str, Any]:
         if body.mode != "comfy_workflow" and not body.prompt.strip():
@@ -572,7 +595,7 @@ def build_studio_router(
             cfg_scale=body.cfg_scale,
             sampler=body.sampler,
             scheduler=body.scheduler,
-            clip_skip=body.clip_skip,
+            clip_skip=(int(body.clip_skip) if body.clip_skip is not None else (int(active_sc["clip_skip"]) if body.mode in {"txt2img", "img2img", "inpaint", "edit"} and active_sc.get("clip_skip") is not None else None)),
             seed=body.seed,
             batch_count=body.batch_count,
             strength=body.strength,

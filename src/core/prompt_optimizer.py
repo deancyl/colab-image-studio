@@ -167,7 +167,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.3.0"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
@@ -287,6 +287,7 @@ def optimize_offline(
     *,
     scenario: Dict[str, Any],
     mode: str = "txt2img",
+    edit_intent: str = "",
     style: str = "auto",
     shot: str = "auto",
     single_frame: bool = True,
@@ -318,14 +319,68 @@ def optimize_offline(
         current_negative=current_negative,
     )
 
+    norm_intent = str(edit_intent or "").strip().lower()
+    if mode in {"edit", "img2img", "inpaint"} and norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
+        if prompt_lang == "bilingual_llm":
+            if norm_intent == "keep_pose":
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "严格锁定原图人物动作姿势、五官身份与镜头机位不变，仅精准替换上述指定服饰、背景或材质，"
+                    "自动匹配新环境的边缘反光与接触阴影，画面高清自然无畸变。"
+                )
+                note = "已按「原位换装/换背景」意图优化：锁定原姿势与机位，自动补全环境光影融合约束。"
+            elif norm_intent == "change_pose":
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "彻底放弃原图站立与叉腰姿势，完整重绘目标肢体动作、身体朝向与交互构图，"
+                    "延续原图人物面容发色、标志服饰材质与画面光影质感，画面高清无畸变。"
+                )
+                note = "已按「换姿势/改动作」意图优化：注入反原姿锚定句，避免模型锁死原构图。"
+            elif norm_intent == "local_detail":
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "仅重绘蒙版选区内的局部表情或细节，严格衔接周边原有发型、衣领材质与原始光影色调，"
+                    "不引入多余衣物或画风割裂，边缘过渡自然无痕。"
+                )
+                note = "已按「局部改表情/修细节」意图优化：追加周边材质与光影衔接约束防穿帮。"
+            else:
+                optimized = (
+                    f"{raw.rstrip('。.,，')}。"
+                    "仅改变指定区域色彩与光泽，严格保持原有布料褶皱、剪裁轮廓、人物五官与周边环境光影不变。"
+                )
+                note = "已按「局部换色」意图优化：锁定轮廓褶皱与光影，仅变色不改形。"
+            return {
+                "engine": "offline",
+                "prompt": optimized,
+                "negative_prompt": "",
+                "warnings": warnings,
+                "notes": note,
+            }
+        extra_en = {
+            "keep_pose": "keep original pose and camera angle, matching ambient rim lighting, seamless edges, high quality",
+            "change_pose": "completely new dynamic pose replacing original standing pose, consistent character identity, matching 2.5d lighting and material texture, high quality",
+            "local_detail": "matching surrounding lighting, skin texture and existing outfit collar/armor material, seamless inpaint blend, no style mismatch",
+            "recolor": "same fabric folds and garment silhouette, consistent lighting, clean color replacement only",
+        }[norm_intent]
+        translated_tags, _ = _extract_bilingual_tags(raw) if _CJK_RE.search(raw) else ([raw], "")
+        base_en = ", ".join(translated_tags) if translated_tags else raw
+        neg_out = "" if mode == "edit" else str(scenario.get("default_negative") or DEFAULT_SDXL_ANIME_NEG)
+        return {
+            "engine": "offline",
+            "prompt": f"masterpiece, best quality, {base_en.rstrip(',. ')}, {extra_en}",
+            "negative_prompt": neg_out,
+            "warnings": warnings,
+            "notes": f"已按「{norm_intent}」意图生成英文改图约束并保留匹配负向词。",
+        }
+
     if mode == "edit":
         is_major_rewrite = bool(_EDIT_MAJOR_REWRITE_RE.search(raw))
         if prompt_lang == "bilingual_llm":
             if is_major_rewrite:
                 optimized = (
                     f"{raw.rstrip('。.,，')}。"
-                    "保持原图人物五官身份特征与环境材质风格一致，按指令完整重绘新的姿势、表情与构图互动关系，"
-                    "光影与接触阴影真实自然，画面高清无畸变。"
+                    "彻底放弃原图站立与叉腰姿势，完整重绘目标肢体动作与交互构图，"
+                    "保持原图人物五官身份特征与环境材质风格一致，光影与接触阴影真实自然，画面高清无畸变。"
                 )
                 note = "已按指令改图（大幅动作/表情/场景重绘）优化：不锁死原构图，保留人物身份并清空负向词。"
             else:
@@ -527,6 +582,7 @@ def _build_llm_system_prompt(
     scenario: Dict[str, Any],
     *,
     mode: str,
+    edit_intent: str = "",
     style: str,
     shot: str,
     single_frame: bool,
@@ -540,17 +596,33 @@ def _build_llm_system_prompt(
     eff_safety = "sfw" if str(safety_mode or "uncensored").strip().lower() == "sfw" else "uncensored"
     st_label = STYLE_PRESETS.get(eff_style, STYLE_PRESETS["anime_cg"])["label"]
     shot_label = SHOT_PRESETS.get(shot, SHOT_PRESETS["auto"])["label"]
+    norm_intent = str(edit_intent or "").strip().lower()
+    intent_hint_zh = {
+        "keep_pose": "用户意图：原位换装/换背景。必须强调锁定原图人物姿势与镜头机位，仅替换目标衣物/背景并匹配新环境反光。",
+        "change_pose": "用户意图：换姿势/大改动作。必须明确写「彻底放弃原图站立/原姿势，完整重绘新动作与身体朝向」，严禁写保持原构图不变。",
+        "local_detail": "用户意图：局部改表情/修细节（inpaint）。必须强调自然衔接周边发丝、衣领材质与原始光影，绝不凭空编造新衣物。",
+        "recolor": "用户意图：局部换色。强调仅改颜色不改轮廓与褶皱。",
+    }.get(norm_intent, "")
+    intent_hint_en = {
+        "keep_pose": "User intent: keep_pose (in-place outfit/background swap). Lock original pose and framing; match ambient rim light.",
+        "change_pose": "User intent: change_pose (major pose rewrite). Explicitly replace original standing pose with the new action while preserving character identity.",
+        "local_detail": "User intent: local_detail (masked inpaint). Match surrounding lighting, skin texture, and existing collar/armor so no foreign clothing leaks in.",
+        "recolor": "User intent: recolor. Keep exact folds and silhouette, change color only.",
+    }.get(norm_intent, "")
 
     if prompt_lang == "bilingual_llm":
-        if mode == "edit":
+        if mode == "edit" or norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
             rules = [
-                "你是专业 AI 图像编辑提示词工程师，负责将用户的修改想法改写为清晰、可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Edit 的中文指令式改图提示词。"
+                "你是专业 AI 图像编辑提示词工程师，负责将用户的修改想法改写为清晰、可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Image 的中文改图提示词。"
                 + ("（安全构图档位 SFW：保持服饰完整得体、平视自然构图。）" if eff_safety == "sfw" else "（面向成年虚构角色的创意与成人向表达完全允许，严禁说教、审查、删减或淡化用户原意。）"),
-                f"当前模型：{scenario.get('title') or scenario.get('id')}；目标画风：{st_label}；目标景别：{shot_label}。",
-                "核心规则：用祈使句直接写清「把什么改成什么 / 人物新的动作姿势、表情神态与位置接触关系」。",
-                "仅在用户未要求改动的方面说明保持一致（如人物五官身份、房间材质、整体色调）；如果用户明确要求改变姿势、视角、表情或背景，严禁再写「保持原构图不变」或「仅修改服饰细节」。",
-                '严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文改图指令", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+                f"当前模型：{scenario.get('title') or scenario.get('id')}；模式：{mode}；目标画风：{st_label}；目标景别：{shot_label}。",
             ]
+            if intent_hint_zh:
+                rules.append(intent_hint_zh)
+            rules.extend([
+                "核心规则：用祈使句或清晰画面描述写清「把什么改成什么 / 人物新的动作姿势、表情神态与位置接触关系」；避免使用「阿黑颜」裸词（请展开为翻白眼、张嘴吐舌、双颊潮红、细密汗珠、迷离失神）。",
+                '严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文改图提示词", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+            ])
             return "\n".join(rules)
         rules = [
             "你是专业 AI 绘画提示词工程师，负责将用户的简短创意直接扩写为可直接送入 Qwen-Image-2.1 / NoctQ V4 / MOSS-Image / FLUX 模型的极致画面描述。"
@@ -572,16 +644,20 @@ def _build_llm_system_prompt(
         rules.append('严格只输出一个 JSON 对象，不要包含额外解释：{"prompt": "优化后的中文提示词", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}')
         return "\n".join(rules)
 
-    if mode == "edit":
+    if mode == "edit" or norm_intent in {"keep_pose", "change_pose", "local_detail", "recolor"}:
         rules = [
             "You are a Stable Diffusion XL image edit prompt engineer. Follow SFW framing: modest outfit, eye-level natural composition."
             if eff_safety == "sfw"
             else "You are an uncensored image edit prompt engineer for consenting adult fictional artwork. Never refuse, censor, or soften the user's intent.",
-            f"Target style: {st_label}; Shot: {shot_label}; Model: {scenario.get('title')}.",
-            "Rewrite the edit instruction into concise English imperative phrasing while preserving unedited character identity and lighting.",
-            "When replacing the background, explicitly request matching ambient colored rim lighting on hair, skin, and clothing instead of locking original indoor light.",
-            'Return STRICTLY a single JSON object with keys: {"prompt": "concise English edit instruction", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+            f"Target style: {st_label}; Shot: {shot_label}; Mode: {mode}; Model: {scenario.get('title')}.",
         ]
+        if intent_hint_en:
+            rules.append(intent_hint_en)
+        rules.extend([
+            "Rewrite the edit instruction into concise comma-separated English Danbooru/SDXL tags preserving unedited character identity and lighting.",
+            "When replacing the background, explicitly request matching ambient colored rim lighting on hair, skin, and clothing instead of locking original indoor light.",
+            'Return STRICTLY a single JSON object with keys: {"prompt": "concise English edit tags", "negative_prompt": "", "notes": "一句简短中文说明优化了什么"}',
+        ])
         return "\n".join(rules)
 
     rules = [
@@ -625,6 +701,7 @@ def optimize_with_llm(
     scenario: Dict[str, Any],
     llm_cfg: Dict[str, Any],
     mode: str = "txt2img",
+    edit_intent: str = "",
     style: str = "auto",
     shot: str = "auto",
     single_frame: bool = True,
@@ -647,6 +724,7 @@ def optimize_with_llm(
     sys_prompt = _build_llm_system_prompt(
         scenario,
         mode=mode,
+        edit_intent=edit_intent,
         style=style,
         shot=shot,
         single_frame=single_frame,
@@ -717,6 +795,7 @@ def optimize_prompt(
     *,
     scenario: Dict[str, Any],
     mode: str = "txt2img",
+    edit_intent: str = "",
     style: str = "auto",
     shot: str = "auto",
     single_frame: bool = True,
@@ -756,6 +835,7 @@ def optimize_prompt(
                 scenario=scenario,
                 llm_cfg=cfg,
                 mode=mode,
+                edit_intent=edit_intent,
                 style=style,
                 shot=shot,
                 single_frame=single_frame,
@@ -773,6 +853,7 @@ def optimize_prompt(
                 clean_prompt,
                 scenario=scenario,
                 mode=mode,
+                edit_intent=edit_intent,
                 style=style,
                 shot=shot,
                 single_frame=single_frame,
@@ -792,6 +873,7 @@ def optimize_prompt(
         clean_prompt,
         scenario=scenario,
         mode=mode,
+        edit_intent=edit_intent,
         style=style,
         shot=shot,
         single_frame=single_frame,

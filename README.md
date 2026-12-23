@@ -1,6 +1,6 @@
 # Colab Image Studio
 
-[![Version](https://img.shields.io/badge/version-v1.2.9-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.0-blue.svg)](https://github.com/deancyl/colab-image-studio/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -18,23 +18,22 @@
 - **🚀 PyTorch Diffusers 免编译（方案 2）**：直接复用 Colab 自带 PyTorch + CUDA，20~40 秒装完轻量依赖即在容器 `127.0.0.1:8090` 启动零隧道推理服务；T4 显存充足时默认全 GPU 常驻提速 2~3 倍，内置真实采样器切换（`Euler a` / `DPM++ 2M Karras` 等）、`clip_skip` 以及**突破 77-token 截断的分块长提示词与 `(词:1.3)` 加权解析**。
 - **进阶引擎 `ComfyUI Headless API`**：仅监听 Colab 容器内部 `127.0.0.1:8188`，零公网隧道风控，支持导入标准 `workflow_api.json` 执行复杂工作流。
 
-### 2. 全场景模型生态（7 主力推荐 + 5 折叠旧版兼容 · Free T4 精确核算）
-严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`）。界面默认展示 **7 张主力推荐卡片**，并将 5 套旧版/重叠预设收进可折叠的 **「更多 / 旧版兼容模型」** 抽屉，同时支持自由自定义权重源（HuggingFace / Civitai）及精选免 Key LoRA 一键挂载：
+### 2. 全场景模型生态（6 主力推荐 + 5 折叠旧版兼容 · Free T4 精确核算）
+严格采用二进制显存换算（`15360 MiB = 15.00 GiB`，扣除 `0.75 GiB` CUDA/驱动隐形占用后净预算 `14.25 GiB`）。界面默认展示 **6 张零重叠主力推荐卡片**，并将 5 套专精/旧版预设收进可折叠的 **「更多 / 旧版兼容模型」** 抽屉（2 套已退役旧改图模型自动从 UI 隐藏但兼容历史画廊），同时支持自由自定义权重源（HuggingFace / Civitai）及按模型族过滤的免 Key LoRA 热加载：
 
-| 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 推荐步数 |
+| 分组 | 预设场景 | 推荐模型 | 实测 / 预计性能 | 安全步数 / 默认 |
 | :--- | :--- | :--- | :--- | :--- |
-| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测 8.50/10（文生图）· 9.2/10（改图 ~59–71s）· 局部改表情最无痕（`~56s`）** | 8 步 |
-| **主力** | **RouWei 0.8 Epsilon** | `Minthy/RouWei-0.8`（`rouwei_080_epsilon_fp16.safetensors`，免 Key） | **实测锐度第一（`50.75`）· `~63s`（`i2i s=0.80`）/ `~96s`（`t2i`）**；`dpm++2m + karras / CFG 5.5` | 32 步 |
-| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key 直连） | **实测 9.00/10（~40–69s）· 9.0/10（HSV 预着色重绘）**；`sgm_uniform / fs=3.5` | 10 步 |
-| **主力** | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（仅非商用） | **实测 2.5D 质感巅峰（~180s 文生图/改图，需 CPU 卸载）**；高保真写实成人与日英 UI 改图 | 25 步 |
-| **主力** | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot` + `Qwen3.5-9B`（需免费 Civitai Key） | 预计 ~25–35s/张（768×1024 · 8 步 CFG 1.0）；专修 NSFW 解剖（缺 Key 暂未实测） | 8 步 |
-| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测 8.67/10（~33s）· 9.0/10（HSV 预着色重绘 ~19.7s）**；偏欧美真人摄影风格 | 32 步 |
-| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **实测 8.67/10（~45–71s）· 纯 2D 显式动作首选（`s=0.80 dpm++2m/karras`）** | 28 步 |
-| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测 `t2i` 细腻但慢（`~167s`）· Spectrum 加速 `~83s`** | 20 步 |
-| 折叠兼容 | **MOSS-Image Edit (旧版改图)** | `MOSS-Image SFT` + `Qwen3.5 视觉投影`（已默认关 EasyCache） | 实测 `282s` 且易退化为噪点素描；改图请改用 `Qwen-Image-2.1 Turbo` | 20 步 |
-| 折叠兼容 | **Z-Image-Turbo 6B** | `Z-Image-Turbo 6B (GGUF Q4_K_M)` | ⚠️ 依赖 HF Gated `FLUX.1-schnell/ae.safetensors`（无 `HF_TOKEN` 部署失败） | 8 步 |
-| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (GGUF Q4_K_M)` | ⚠️ 依赖 HF Gated `FLUX.1-schnell/ae.safetensors`（无 `HF_TOKEN` 部署失败） | 12 步 |
-| 折叠兼容 | **Qwen-Image-Edit (旧版)** | `Qwen-Image-Edit (GGUF Q4_K_M)` | 预计 ~25–45s/张（1024² · 需 CPU 卸载） | 16 步 |
+| **主力** | **Qwen-Image-2.1 Turbo ★** | `Qwen-Image-2.1-Turbo (AD-Q4_K)` + 无审查 `Qwen3-VL-8B` + `mmproj`（免 Key） | **实测花房 9.5/10 · 锁姿换装 8.8/10（~15–73s）· 45s 真 i2i 改姿** | 锁定 8 步（CFG 1.0） |
+| **主力** | **MOSS-Image Turbo** | `moss_image_sft_turbo-Q4_K_M` + `Qwen3.5-9B`（免 Key） | **实测 SFW 9.3/10（~43–75s）**；2.5D 文生图首选（仅推荐文生图） | 8–10 步 / 默认 10 |
+| **主力** | **MommyMia 2.5D** | `75dhsx7/mommymia`（`semiRealIllustrious_v20.safetensors`，免 Key） | **实测微笑重绘 8.5/10 · NSFW i2i 8.1/10（~17–90s）**；兼容 Illustrious LoRA | 24–40 步 / 默认 32 |
+| **主力** | **Illustrious XL v16** | `WAI-NSFW-Illustrious-SDXL v16.0 (FP16)`（免编译） | **纯 2D 动漫 / 强动作 LoRA 首选（实测 ~69–87s，`cs2` 零白图）** | 22–36 步 / 默认 28 |
+| **主力** | **Z-Image-Turbo 6B** | `z_image_turbo-Q4_K.gguf` + `ae.safetensors`（免 Key 已修复） | **实测 8.3/10（~65s）· 中英海报标杆（中文 100% 精准，非 NSFW）** | 8–9 步 / 默认 8 |
+| **主力** | **CyberRealistic XL** | `CyberRealistic XL Play v10.0 (FP16)`（免编译） | **实测真人 9.1/10 · Pre-tint v3 一键换色 9.3/10（~22s）** | 24–40 步 / 默认 32 |
+| 折叠兼容 | **FLUX.2 Klein 4B** | `FLUX.2 Klein 4B (Q4_K_M)` + `flux2-vae`（免 Key 已修复） | **实测街拍冠军 9.7/10（~54s）· 锁主体换景 8.4/10（~91s）** | 8–12 步 / 默认 12 |
+| 折叠兼容 | **NoctQ V4 (Qwen 2.1)** | `NoctQ_V4_int8_convrot` + `qwen3vl_8b_int8_convrot`（非商用） | **实测暗调 2.5D 成人 CG 天花板 9.4/10（~178s，需 CPU 卸载）** | 20–32 步 / 默认 25 |
+| 折叠兼容 | **MOSS-Image SFT (慢档)** | `MOSS-Image SFT 5B` + `Qwen3.5-9B (IQ4_XS)`（免 Key） | **实测银发空灵 9.2/10（~83–184s，Spectrum 加速）** | 18–28 步 / 默认 20 |
+| 折叠兼容 | **RouWei 0.8 Epsilon** | `Minthy/RouWei-0.8`（`rouwei_080_epsilon_fp16.safetensors`） | 2.5D 细腻插画（默认 `CFG` 已下调至 `4.5` 防过锐噪点） | 24–40 步 / 默认 32 |
+| 折叠兼容 | **PornMaster Moss V3** | `PornMaster_Moss_MIX_Turbo_V3_int8_convrot`（需 Civitai Key） | 预计 ~25–35s/张（缺 Key 时前置拦截提示，未实测） | 8–10 步 / 默认 8 |
 
 ### 3. 多账号“仅抢单卡”算力调度与 `gpudock` 风格管家
 - **严格单活跃 GPU 节点**：多账号池仅用于抢占 **1 张**在线 GPU 卡——支持顺序容灾或 2×2 交错 `1.5s` 并发竞速；一旦抢到首张卡立即唤醒释放信号，对冗余抢到的实例原子调用 `stop_runtime` 归还额度。
@@ -75,7 +74,7 @@
 ## 快速开始
 
 ### 方式一：下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.1.5.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/deancyl/colab-image-studio/releases) 下载最新 `colab-image-studio-win-v1.3.0.zip` 并解压到任意目录。
 2. 首次运行右键「使用 PowerShell 运行」`run.ps1`（或在终端执行 `.\run.ps1`），脚本会自动创建独立 `.venv` 并安装依赖。
 3. 可选执行 `.\create-shortcut.ps1` 在桌面生成 **Colab Image Studio** 快捷方式（自动带应用图标）。
 4. 日常使用直接双击桌面快捷方式或 `run-gui.vbs` 即可无黑框启动。
@@ -126,7 +125,7 @@ colab-image-studio/
 │   │   ├── studio_router.py    # 工作台核心 REST API
 │   │   └── openai_images_router.py # OpenAI 兼容 /v1/images/* API
 │   └── static/                 # 前端页面 (index.html / styles.css / app.js / canvas_mask.js)
-├── tests/                      # 32 项单元与集成回归测试
+├── tests/                      # 118 项单元与集成回归测试
 ├── CHANGELOG.md                # 完整更新日志（大白话 + 技术细节）
 ├── create-shortcut.ps1         # 一键创建桌面快捷方式
 ├── requirements.txt            # Python 依赖清单

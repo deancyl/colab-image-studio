@@ -18,7 +18,7 @@ from core.prompt_guard import analyze_prompt_risks
 
 
 class TestV128ImgGenAndLora(unittest.TestCase):
-    def test_sdcpp_img2img_uses_native_img_gen_and_edit_keeps_edits(self) -> None:
+    def test_sdcpp_all_modes_use_native_img_gen_with_ref_isolation(self) -> None:
         eng = StableDiffusionCppEngine()
         plan = {"sd_server_port": 8088, "family": "sdxl", "model_spec": {}}
 
@@ -37,6 +37,7 @@ class TestV128ImgGenAndLora(unittest.TestCase):
         self.assertIn("/sdcpp/v1/img_gen", code_i2i)
         self.assertIn("poll_url", code_i2i)
         self.assertIn("0.68", code_i2i)
+        self.assertIn('"ref_images": []', code_i2i)
 
         req_edit = GenerateRequest(
             mode="edit",
@@ -50,7 +51,9 @@ class TestV128ImgGenAndLora(unittest.TestCase):
             sampler="euler",
         )
         code_edit = eng.build_generate_code(req_edit, plan, "/content/out2.png")
-        self.assertIn("/v1/images/edits", code_edit)
+        self.assertIn("/sdcpp/v1/img_gen", code_edit)
+        self.assertIn('"ref_images": ["aGVsbG8="]', code_edit)
+        self.assertNotIn("/v1/images/edits", code_edit)
 
         req_inp = GenerateRequest(
             mode="inpaint",
@@ -65,7 +68,10 @@ class TestV128ImgGenAndLora(unittest.TestCase):
             sampler="euler",
         )
         code_inp = eng.build_generate_code(req_inp, plan, "/content/out3.png")
-        self.assertIn("/v1/images/edits", code_inp)
+        self.assertIn("/sdcpp/v1/img_gen", code_inp)
+        self.assertIn('"ref_images": []', code_inp)
+        self.assertIn('"mask_image": "d29ybGQ="', code_inp)
+        self.assertNotIn("/v1/images/edits", code_inp)
 
     def test_ahegao_black_char_risk_on_qwen_and_moss(self) -> None:
         qwen_sc = {"id": "qwen-image-21-turbo-uncensored", "family": "qwen-image-2.1", "prompt_lang": "bilingual_llm"}
@@ -90,7 +96,7 @@ class TestV128ImgGenAndLora(unittest.TestCase):
         ids = {s["id"]: s for s in SCENARIO_PRESETS}
         self.assertIn("rouwei-08-epsilon", ids)
         rw = ids["rouwei-08-epsilon"]
-        self.assertEqual(rw["tier"], "primary")
+        self.assertEqual(rw["tier"], "legacy")
         self.assertEqual(rw["model_spec"]["checkpoint_repo"], "Minthy/RouWei-0.8")
         self.assertEqual(rw["model_spec"]["checkpoint_file"], "rouwei_080_epsilon_fp16.safetensors")
 

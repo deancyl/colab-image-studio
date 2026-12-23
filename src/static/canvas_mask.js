@@ -10,6 +10,9 @@
       this.maskCtx = maskCanvas.getContext("2d");
       this.drawing = false;
       this.lastPoint = null;
+      this.startPoint = null;
+      this._dragSnap = null;
+      this.tool = "brush"; // brush | ellipse | rect
       this.brushSize = 32;
       this.eraser = false;
       this.hasImage = false;
@@ -35,7 +38,7 @@
     }
 
     _updateCursor(e) {
-      if (!this.cursorEl || !this.hasImage) {
+      if (!this.cursorEl || !this.hasImage || this.tool !== "brush") {
         if (this.cursorEl) this.cursorEl.style.display = "none";
         return;
       }
@@ -70,25 +73,90 @@
       }
     }
 
+    setTool(tool) {
+      const t = String(tool || "brush").toLowerCase();
+      this.tool = (t === "ellipse" || t === "rect") ? t : "brush";
+      if (this.maskCanvas) {
+        this.maskCanvas.style.cursor = this.tool === "brush" ? "crosshair" : "cell";
+      }
+      if (this.tool !== "brush" && this.cursorEl) {
+        this.cursorEl.style.display = "none";
+      }
+      return this.tool;
+    }
+
+    _drawShape(x0, y0, x1, y1) {
+      const ctx = this.maskCtx;
+      ctx.fillStyle = this.eraser ? "#000000" : "#ffffff";
+      const minX = Math.min(x0, x1);
+      const minY = Math.min(y0, y1);
+      const w = Math.abs(x1 - x0);
+      const h = Math.abs(y1 - y0);
+      if (this.tool === "rect") {
+        ctx.fillRect(minX, minY, w, h);
+      } else if (this.tool === "ellipse") {
+        const cx = (x0 + x1) / 2;
+        const cy = (y0 + y1) / 2;
+        const rx = Math.max(1, w / 2);
+        const ry = Math.max(1, h / 2);
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    invertMask(recordHistory = true) {
+      if (!this.hasImage || !this.maskCanvas.width || !this.maskCanvas.height) return false;
+      if (recordHistory) this._pushHistory();
+      const imgData = this.maskCtx.getImageData(0, 0, this.maskCanvas.width, this.maskCanvas.height);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const inv = d[i] > 127 ? 0 : 255;
+        d[i] = inv;
+        d[i + 1] = inv;
+        d[i + 2] = inv;
+        d[i + 3] = 255;
+      }
+      this.maskCtx.putImageData(imgData, 0, 0);
+      this._emitMaskChange();
+      return true;
+    }
+
     _bind() {
       this.maskCanvas.addEventListener("pointerdown", (e) => {
         if (!this.hasImage) return;
         this._pushHistory();
         this.drawing = true;
-        this.maskCanvas.setPointerCapture(e.pointerId);
+        if (typeof this.maskCanvas.setPointerCapture === "function") {
+          this.maskCanvas.setPointerCapture(e.pointerId);
+        }
         const p = this._getPos(e);
+        this.startPoint = { x: p.x, y: p.y };
         this.lastPoint = { x: p.x, y: p.y };
-        this._paintDot(p.x, p.y);
+        if (this.tool === "brush") {
+          this._paintDot(p.x, p.y);
+        } else {
+          try {
+            this._dragSnap = this.maskCtx.getImageData(0, 0, this.maskCanvas.width, this.maskCanvas.height);
+          } catch (_err) {
+            this._dragSnap = null;
+          }
+        }
         this._updateCursor(e);
       });
       this.maskCanvas.addEventListener("pointermove", (e) => {
         this._updateCursor(e);
         if (!this.drawing) return;
         const p = this._getPos(e);
-        if (this.lastPoint) {
-          this._paintLine(this.lastPoint.x, this.lastPoint.y, p.x, p.y);
-        } else {
-          this._paintDot(p.x, p.y);
+        if (this.tool === "brush") {
+          if (this.lastPoint) {
+            this._paintLine(this.lastPoint.x, this.lastPoint.y, p.x, p.y);
+          } else {
+            this._paintDot(p.x, p.y);
+          }
+        } else if (this.startPoint) {
+          if (this._dragSnap) this.maskCtx.putImageData(this._dragSnap, 0, 0);
+          this._drawShape(this.startPoint.x, this.startPoint.y, p.x, p.y);
         }
         this.lastPoint = { x: p.x, y: p.y };
       });
@@ -96,6 +164,8 @@
         if (!this.drawing) return;
         this.drawing = false;
         this.lastPoint = null;
+        this.startPoint = null;
+        this._dragSnap = null;
         this._emitMaskChange();
       };
       this.maskCanvas.addEventListener("pointerup", stop);

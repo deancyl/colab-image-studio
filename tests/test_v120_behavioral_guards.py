@@ -181,7 +181,7 @@ class TestV120BehavioralGuards(unittest.TestCase):
 
         res_major = optimize_prompt("人物转身跪在玻璃前，阿黑颜表情，全身视角", scenario=edit_sc, mode="edit")
         self.assertNotIn("仅精准修改上述指定部位与服饰细节", res_major["prompt"])
-        self.assertIn("完整重绘新的姿势、表情与构图互动关系", res_major["prompt"])
+        self.assertIn("彻底放弃原图站立与叉腰姿势，完整重绘目标肢体动作与交互构图", res_major["prompt"])
 
         res_warn = optimize_prompt("把背景换成海边", scenario=sft_sc, mode="edit")
         self.assertTrue(any("capabilities.edit=false" in w for w in res_warn["warnings"]))
@@ -272,7 +272,9 @@ class TestV120BehavioralGuards(unittest.TestCase):
             init_image_b64=base64.b64encode(_tiny_png_bytes()).decode("ascii"),
         )
         code = eng.build_generate_code(req, {"sd_server_port": 8088, "model_spec": {"edit_lora_name": "my_edit"}}, "/tmp/o.png")
-        self.assertIn("hello <lora:my_edit:1.0>", code)
+        self.assertIn("my_edit.safetensors", code)
+        self.assertIn('"lora"', code)
+        self.assertNotIn("<lora:my_edit", code)
         self.assertIn(r're.findall(r"\|\s*(\d+)/(\d+)\s*-\s*[\d.]+\s*(?:s/it|it/s)", delta)', code)
         self.assertIn(r're.search(r"EasyCache skipped (\d+)/(\d+) steps", delta)', code)
         # Verify generated remote Python script compiles cleanly with zero SyntaxWarning

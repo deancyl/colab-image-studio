@@ -93,7 +93,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         plan_with_cli["_sd_server_cli_template"] = cli_template
         cfg_json = json.dumps(plan_with_cli, ensure_ascii=False)
         body = textwrap.dedent(f"""\
-            import concurrent.futures, contextlib, glob, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+            import concurrent.futures, contextlib, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
             from pathlib import Path
 
             CFG = json.loads({cfg_json!r})
@@ -377,7 +377,16 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
 
                 if not repo or not filename:
                     return None, None
-                safe_name = Path(filename).name if keep_basename else filename.replace("/", "_")
+                raw_name = Path(filename).name if keep_basename else filename.replace("/", "_")
+                if re.fullmatch(r"[A-Za-z0-9._-]+", raw_name):
+                    safe_name = raw_name
+                else:
+                    stem, dot, ext = raw_name.rpartition(".")
+                    ext_clean = re.sub(r"[^A-Za-z0-9]+", "", ext) if dot else ""
+                    stem_src = stem if dot else raw_name
+                    stem_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", stem_src).strip("._") or "asset"
+                    short_h = hashlib.sha1(filename.encode("utf-8", errors="replace")).hexdigest()[:8]
+                    safe_name = f"{{stem_clean}}_{{short_h}}.{{ext_clean}}" if ext_clean else f"{{stem_clean}}_{{short_h}}"
                 dst = target_dir / safe_name
                 if dst.is_file() and dst.stat().st_size >= min_bytes:
                     return dst, None
@@ -581,313 +590,155 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         """)
         return get_drive_rest_client_code() + "\n" + body
 
+    @staticmethod
+    def _strip_b64_prefix(val: Optional[str]) -> str:
+        s = str(val or "").strip()
+        if s.startswith("data:") and "," in s:
+            s = s.split(",", 1)[1].strip()
+        return s
+
     def build_generate_code(self, req: GenerateRequest, plan: Dict[str, Any], remote_out_path: str) -> str:
         port = int(plan.get("sd_server_port") or 8088)
         sampler = req.sampler if req.sampler in ALLOWED_SAMPLERS else "euler"
-        use_edits = bool(req.init_image_b64) and req.mode in {"img2img", "inpaint", "edit"}
-        use_native_img_gen = (
-            req.mode in {"txt2img", "img2img"}
-            and not req.mask_image_b64
-            and (
-                (req.mode == "img2img" and bool(req.init_image_b64) and str(plan.get("family") or "").strip().lower() not in {"qwen-image-2.1"})
-                or (req.mode == "txt2img" and bool(req.loras))
-            )
-        )
+        _family = str((plan.get("scenario") or {}).get("family") or plan.get("family") or "").strip().lower()
+        init_b64 = self._strip_b64_prefix(req.init_image_b64)
+        mask_b64 = self._strip_b64_prefix(req.mask_image_b64)
+        pose_ref_b64 = self._strip_b64_prefix(getattr(req, "pose_ref_image_b64", None))
         prompt_text = req.prompt
+
+        # Deduplicated structured LoRA array — works across ALL modes on /sdcpp/v1/img_gen.
         structured_loras: List[Dict[str, Any]] = []
+        seen_lora_paths: set[str] = set()
         for lora in req.loras:
             safe_fn = sanitize_lora_filename(lora.name)
-            if safe_fn:
+            if safe_fn and safe_fn not in seen_lora_paths:
+                seen_lora_paths.add(safe_fn)
                 structured_loras.append({"path": safe_fn, "multiplier": float(lora.weight)})
-            if not use_native_img_gen:
-                tag = f"<lora:{lora.name}:{lora.weight:.2f}>"
-                if tag not in prompt_text:
-                    prompt_text = f"{prompt_text}, {tag}" if prompt_text else tag
+
         edit_lora_name = str((plan.get("model_spec") or {}).get("edit_lora_name") or "").strip()
-        if req.mode == "edit" and use_edits and edit_lora_name and f"<lora:{edit_lora_name}:" not in prompt_text:
-            prompt_text = f"{prompt_text} <lora:{edit_lora_name}:1.0>" if prompt_text else f"<lora:{edit_lora_name}:1.0>"
+        if req.mode == "edit" and init_b64 and edit_lora_name:
+            safe_edit_fn = sanitize_lora_filename(edit_lora_name)
+            if safe_edit_fn and safe_edit_fn not in seen_lora_paths:
+                seen_lora_paths.add(safe_edit_fn)
+                structured_loras.append({"path": safe_edit_fn, "multiplier": 1.0})
 
-        extra_args: Dict[str, Any] = {
-            "negative_prompt": req.negative_prompt or "",
-            "seed": int(req.seed),
-            "sample_params": {
-                "sample_steps": int(req.steps),
-                "sample_method": sampler,
-                "guidance": {"txt_cfg": float(req.cfg_scale)},
-            },
-        }
         req_sched = str(getattr(req, "scheduler", "") or "").strip().lower()
-        if req_sched:
-            extra_args["sample_params"]["scheduler"] = req_sched
         req_clip_skip = getattr(req, "clip_skip", None)
-        if req_clip_skip is not None and int(req_clip_skip) >= 1:
-            extra_args["clip_skip"] = int(req_clip_skip)
-        if use_edits:
-            extra_args["strength"] = float(req.strength)
-        prompt_with_extra = f"{prompt_text} <sd_cpp_extra_args>{json.dumps(extra_args, ensure_ascii=False)}</sd_cpp_extra_args>"
-
-        if use_native_img_gen:
-            req_w = max(32, (int(req.width) // 32) * 32)
-            req_h = max(32, (int(req.height) // 32) * 32)
-            sample_params: Dict[str, Any] = {
-                "sample_steps": int(req.steps),
-                "sample_method": sampler,
-                "guidance": {"txt_cfg": float(req.cfg_scale)},
-            }
-            if req_sched:
-                sample_params["scheduler"] = req_sched
-            native_payload: Dict[str, Any] = {
-                "prompt": prompt_text,
-                "negative_prompt": req.negative_prompt or "",
-                "width": req_w,
-                "height": req_h,
-                "seed": int(req.seed),
-                "output_format": "png",
-                "sample_params": sample_params,
-            }
-            if req.mode == "img2img" and req.init_image_b64:
-                native_payload["init_image"] = req.init_image_b64
-                native_payload["strength"] = float(req.strength)
-            if req_clip_skip is not None and int(req_clip_skip) >= 1:
-                native_payload["clip_skip"] = int(req_clip_skip)
-            if structured_loras:
-                native_payload["lora"] = structured_loras
-            payload_json = json.dumps(native_payload, ensure_ascii=False)
-            return textwrap.dedent(f"""\
-                import base64, json, re, time, urllib.error, urllib.request
-                from pathlib import Path
-
-                t0 = time.time()
-                out = Path({remote_out_path!r})
-                out.parent.mkdir(parents=True, exist_ok=True)
-                for _old in out.parent.glob("out_*.png"):
-                    try:
-                        if time.time() - _old.stat().st_mtime > 180:
-                            _old.unlink()
-                    except Exception:
-                        pass
-                log_file = Path("/content/colab_image_studio/sd_server.log")
-                log_start = log_file.stat().st_size if log_file.is_file() else 0
-
-                def _tail_log(n=40):
-                    if not log_file.is_file():
-                        return "(sd_server.log missing)"
-                    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                    return "\\n".join(lines[-n:])
-
-                payload = json.loads({payload_json!r})
-                url = "http://127.0.0.1:{port}/sdcpp/v1/img_gen"
-                http_req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers={{"Content-Type": "application/json"}},
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(http_req, timeout=120) as resp:
-                        init_data = json.loads(resp.read().decode("utf-8"))
-                except Exception as exc:
-                    print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
-                    raise RuntimeError(f"sdcpp img_gen submit failed: {{exc}}")
-                b64_img = ""
-                if isinstance(init_data, dict) and init_data.get("poll_url"):
-                    poll_url = "http://127.0.0.1:{port}" + str(init_data["poll_url"])
-                    deadline = time.time() + 600
-                    while time.time() < deadline:
-                        time.sleep(2.0)
-                        print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
-                        with urllib.request.urlopen(poll_url, timeout=30) as pr:
-                            pdata = json.loads(pr.read().decode("utf-8"))
-                        st = str(pdata.get("status") or "").lower()
-                        if st in {{"done", "completed", "succeeded"}}:
-                            imgs = (pdata.get("result") or {{}}).get("images") or pdata.get("images") or []
-                            if imgs:
-                                item = imgs[0]
-                                b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
-                            break
-                        if st in {{"failed", "error", "cancelled"}}:
-                            print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
-                            raise RuntimeError(f"sdcpp img_gen failed: {{pdata}}")
-                elif isinstance(init_data, dict):
-                    imgs = init_data.get("images") or init_data.get("data") or []
-                    if imgs:
-                        item = imgs[0]
-                        b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
-                if not b64_img:
-                    print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
-                    raise RuntimeError(f"sdcpp img_gen returned no image: {{str(init_data)[:400]}}")
-                if b64_img.startswith("data:"):
-                    b64_img = b64_img.split(",", 1)[1]
-                out.write_bytes(base64.b64decode(b64_img))
-                actual_steps = None
-                ec_skipped = None
-                if log_file.is_file():
-                    with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
-                        lf.seek(log_start)
-                        delta = lf.read()
-                    ms = re.findall(r"\\|\\s*(\\d+)/(\\d+)\\s*-\\s*[\\d.]+\\s*(?:s/it|it/s)", delta)
-                    if ms:
-                        actual_steps = int(ms[-1][1])
-                    me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
-                    if me:
-                        ec_skipped = int(me.group(1))
-                    else:
-                        mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
-                        if mspec:
-                            ec_skipped = int(mspec.group(1))
-                print("IMAGE_GEN_RESULT:" + json.dumps({{
-                    "ok": True,
-                    "seed": int(payload.get("seed", -1)),
-                    "elapsed_sec": round(time.time() - t0, 2),
-                    "remote_path": str(out),
-                    "bytes": out.stat().st_size,
-                    "actual_steps": actual_steps,
-                    "easycache_skipped": ec_skipped,
-                    "endpoint": "/sdcpp/v1/img_gen",
-                }}, ensure_ascii=False))
-            """)
-
-        if use_edits:
-            req_w = max(32, (int(req.width) // 32) * 32)
-            req_h = max(32, (int(req.height) // 32) * 32)
-            edit_spec = {
-                "prompt": prompt_with_extra,
-                "size": f"{req_w}x{req_h}",
-                "n": "1",
-                "response_format": "b64_json",
-                "init_image_b64": req.init_image_b64 or "",
-                "mask_image_b64": req.mask_image_b64 or "",
-                "seed": int(req.seed),
-            }
-            spec_json = json.dumps(edit_spec, ensure_ascii=False)
-            return textwrap.dedent(f"""\
-                import base64, json, time, urllib.request, uuid
-                from pathlib import Path
-
-                t0 = time.time()
-                spec = json.loads({spec_json!r})
-                boundary = "----ColabImageStudio" + uuid.uuid4().hex
-                chunks = []
-
-                def _add_field(name, value):
-                    chunks.append(f"--{{boundary}}\\r\\n".encode("ascii"))
-                    chunks.append(f'Content-Disposition: form-data; name="{{name}}"\\r\\n\\r\\n'.encode("utf-8"))
-                    chunks.append(str(value).encode("utf-8") + b"\\r\\n")
-
-                def _add_file(name, filename, raw_bytes):
-                    chunks.append(f"--{{boundary}}\\r\\n".encode("ascii"))
-                    chunks.append(
-                        f'Content-Disposition: form-data; name="{{name}}"; filename="{{filename}}"\\r\\n'
-                        f"Content-Type: image/png\\r\\n\\r\\n".encode("utf-8")
-                    )
-                    chunks.append(raw_bytes + b"\\r\\n")
-
-                _add_field("prompt", spec["prompt"])
-                _add_field("size", spec["size"])
-                _add_field("n", spec["n"])
-                _add_field("response_format", spec["response_format"])
-                _add_file("image[]", "init.png", base64.b64decode(spec["init_image_b64"]))
-                if spec.get("mask_image_b64"):
-                    _add_file("mask", "mask.png", base64.b64decode(spec["mask_image_b64"]))
-                chunks.append(f"--{{boundary}}--\\r\\n".encode("ascii"))
-                body = b"".join(chunks)
-
-                url = "http://127.0.0.1:{port}/v1/images/edits"
-                http_req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={{"Content-Type": f"multipart/form-data; boundary={{boundary}}"}},
-                    method="POST",
-                )
-                import re, threading
-                log_file = Path("/content/colab_image_studio/sd_server.log")
-                log_start = log_file.stat().st_size if log_file.is_file() else 0
-                hb_stop = threading.Event()
-                def _hb():
-                    while not hb_stop.wait(15.0):
-                        print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
-                threading.Thread(target=_hb, daemon=True).start()
-                try:
-                    with urllib.request.urlopen(http_req, timeout=600) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                finally:
-                    hb_stop.set()
-                actual_steps = None
-                ec_skipped = None
-                cache_mode_used = {str(plan.get("cache_mode") or "").lower()!r}
-                if log_file.is_file():
-                    with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
-                        lf.seek(log_start)
-                        delta = lf.read()
-                    ms = re.findall(r"\\|\\s*(\\d+)/(\\d+)\\s*-\\s*[\\d.]+\\s*(?:s/it|it/s)", delta)
-                    if ms:
-                        actual_steps = int(ms[-1][1])
-                    me = re.search(r"EasyCache skipped (\\d+)/(\\d+) steps", delta)
-                    if me:
-                        ec_skipped = int(me.group(1))
-                    else:
-                        mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
-                        if mspec:
-                            ec_skipped = int(mspec.group(1))
-                items = data.get("data") or []
-                if not items or not items[0].get("b64_json"):
-                    raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
-                img_bytes = base64.b64decode(items[0]["b64_json"])
-                out_path = Path({remote_out_path!r})
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                now_ts = time.time()
-                for old_p in out_path.parent.glob("out_*.png"):
-                    try:
-                        if old_p != out_path and (now_ts - old_p.stat().st_mtime) > 180:
-                            old_p.unlink()
-                    except OSError:
-                        pass
-                out_path.write_bytes(img_bytes)
-                print("IMAGE_GEN_RESULT:" + json.dumps({{
-                    "ok": True,
-                    "remote_path": str(out_path),
-                    "bytes": len(img_bytes),
-                    "elapsed_sec": round(time.time() - t0, 2),
-                    "seed": items[0].get("seed", spec.get("seed", -1)),
-                    "actual_steps": actual_steps,
-                    "easycache_skipped": ec_skipped,
-                    "cache_mode": cache_mode_used,
-                }}, ensure_ascii=False))
-            """)
-
-        payload: Dict[str, Any] = {
-            "prompt": prompt_with_extra,
-            "negative_prompt": req.negative_prompt or "",
-            "size": f"{int(req.width)}x{int(req.height)}",
-            "n": 1,
-            "steps": int(req.steps),
-            "cfg_scale": float(req.cfg_scale),
-            "sampling_method": sampler,
-            "seed": int(req.seed),
-            "response_format": "b64_json",
+        if req_clip_skip is None:
+            raw_plan_cs = plan.get("clip_skip")
+            if raw_plan_cs is None and isinstance(plan.get("scenario"), dict):
+                raw_plan_cs = plan["scenario"].get("clip_skip")
+            if raw_plan_cs is not None:
+                req_clip_skip = int(raw_plan_cs)
+        req_w = max(32, (int(req.width) // 32) * 32)
+        req_h = max(32, (int(req.height) // 32) * 32)
+        sample_params: Dict[str, Any] = {
+            "sample_steps": int(req.steps),
+            "sample_method": sampler,
+            "guidance": {"txt_cfg": float(req.cfg_scale)},
         }
-        req_json = json.dumps(payload, ensure_ascii=False)
+        if req_sched:
+            sample_params["scheduler"] = req_sched
+
+        native_payload: Dict[str, Any] = {
+            "prompt": prompt_text,
+            "negative_prompt": req.negative_prompt or "",
+            "width": req_w,
+            "height": req_h,
+            "seed": int(req.seed),
+            "output_format": "png",
+            "sample_params": sample_params,
+        }
+        if req_clip_skip is not None and int(req_clip_skip) >= 1:
+            native_payload["clip_skip"] = int(req_clip_skip)
+        if structured_loras:
+            native_payload["lora"] = structured_loras
+
+        if req.mode == "img2img" and init_b64:
+            native_payload["init_image"] = init_b64
+            native_payload["strength"] = float(req.strength)
+            native_payload["ref_images"] = []
+        elif req.mode == "inpaint" and init_b64:
+            native_payload["init_image"] = init_b64
+            if mask_b64:
+                native_payload["mask_image"] = mask_b64
+            native_payload["strength"] = float(req.strength)
+            native_payload["ref_images"] = []
+        elif req.mode == "edit" and init_b64:
+            refs = [init_b64]
+            if pose_ref_b64:
+                refs.append(pose_ref_b64)
+            native_payload["ref_images"] = refs
+
+        # Keep metadata marker for family-aware telemetry without affecting sd-server payload.
+        _ = _family
+        payload_json = json.dumps(native_payload, ensure_ascii=False)
         return textwrap.dedent(f"""\
-            import base64, json, re, threading, time, urllib.request
+            import base64, json, re, time, urllib.error, urllib.request
             from pathlib import Path
 
             t0 = time.time()
-            payload = json.loads({req_json!r})
-            url = "http://127.0.0.1:{port}/v1/images/generations"
-            body = json.dumps(payload).encode("utf-8")
-            http_req = urllib.request.Request(url, data=body, headers={{"Content-Type": "application/json"}}, method="POST")
+            out = Path({remote_out_path!r})
+            out.parent.mkdir(parents=True, exist_ok=True)
+            for _old in out.parent.glob("out_*.png"):
+                try:
+                    if time.time() - _old.stat().st_mtime > 180:
+                        _old.unlink()
+                except Exception:
+                    pass
             log_file = Path("/content/colab_image_studio/sd_server.log")
             log_start = log_file.stat().st_size if log_file.is_file() else 0
-            hb_stop = threading.Event()
-            def _hb():
-                while not hb_stop.wait(15.0):
-                    print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
-            threading.Thread(target=_hb, daemon=True).start()
+
+            def _tail_log(n=40):
+                if not log_file.is_file():
+                    return "(sd_server.log missing)"
+                lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                return "\\n".join(lines[-n:])
+
+            payload = json.loads({payload_json!r})
+            url = "http://127.0.0.1:{port}/sdcpp/v1/img_gen"
+            http_req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={{"Content-Type": "application/json"}},
+                method="POST",
+            )
             try:
-                with urllib.request.urlopen(http_req, timeout=600) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            finally:
-                hb_stop.set()
+                with urllib.request.urlopen(http_req, timeout=120) as resp:
+                    init_data = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                raise RuntimeError(f"sdcpp img_gen submit failed: {{exc}}")
+            b64_img = ""
+            if isinstance(init_data, dict) and init_data.get("poll_url"):
+                poll_url = "http://127.0.0.1:{port}" + str(init_data["poll_url"])
+                deadline = time.time() + 600
+                while time.time() < deadline:
+                    time.sleep(2.0)
+                    print(f"HB_WAIT:{{int(time.time()-t0)}}s", flush=True)
+                    with urllib.request.urlopen(poll_url, timeout=30) as pr:
+                        pdata = json.loads(pr.read().decode("utf-8"))
+                    st = str(pdata.get("status") or "").lower()
+                    if st in {{"done", "completed", "succeeded"}}:
+                        imgs = (pdata.get("result") or {{}}).get("images") or pdata.get("images") or []
+                        if imgs:
+                            item = imgs[0]
+                            b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
+                        break
+                    if st in {{"failed", "error", "cancelled"}}:
+                        print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                        raise RuntimeError(f"sdcpp img_gen failed: {{pdata}}")
+            elif isinstance(init_data, dict):
+                imgs = init_data.get("images") or init_data.get("data") or []
+                if imgs:
+                    item = imgs[0]
+                    b64_img = item if isinstance(item, str) else ((item.get("b64_json") or item.get("data") or "") if isinstance(item, dict) else "")
+            if not b64_img:
+                print("SD_SERVER_LOG_TAIL:\\n" + _tail_log(), flush=True)
+                raise RuntimeError(f"sdcpp img_gen returned no image: {{str(init_data)[:400]}}")
+            if b64_img.startswith("data:"):
+                b64_img = b64_img.split(",", 1)[1]
+            out.write_bytes(base64.b64decode(b64_img))
             actual_steps = None
             ec_skipped = None
             cache_mode_used = {str(plan.get("cache_mode") or "").lower()!r}
@@ -905,29 +756,16 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     mspec = re.search(r"Spectrum(?:\\s+cache)?\\s+(?:skipped|reused)\\s+(\\d+)/(\\d+)\\s+steps", delta, re.IGNORECASE)
                     if mspec:
                         ec_skipped = int(mspec.group(1))
-            items = data.get("data") or []
-            if not items or not items[0].get("b64_json"):
-                raise RuntimeError(f"sd-server 未返回图像数据: {{str(data)[:400]}}")
-            img_bytes = base64.b64decode(items[0]["b64_json"])
-            out_path = Path({remote_out_path!r})
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            now_ts = time.time()
-            for old_p in out_path.parent.glob("out_*.png"):
-                try:
-                    if old_p != out_path and (now_ts - old_p.stat().st_mtime) > 180:
-                        old_p.unlink()
-                except OSError:
-                    pass
-            out_path.write_bytes(img_bytes)
             print("IMAGE_GEN_RESULT:" + json.dumps({{
                 "ok": True,
-                "remote_path": str(out_path),
-                "bytes": len(img_bytes),
+                "seed": int(payload.get("seed", -1)),
                 "elapsed_sec": round(time.time() - t0, 2),
-                "seed": items[0].get("seed", payload.get("seed", -1)),
+                "remote_path": str(out),
+                "bytes": out.stat().st_size,
                 "actual_steps": actual_steps,
                 "easycache_skipped": ec_skipped,
                 "cache_mode": cache_mode_used,
+                "endpoint": "/sdcpp/v1/img_gen",
             }}, ensure_ascii=False))
         """)
 

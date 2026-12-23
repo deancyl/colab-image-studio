@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import colorsys
+from collections import deque
 import io
 from typing import Any, Dict, Tuple
 
@@ -11,17 +12,17 @@ from PIL import Image, ImageFilter
 
 # Hue intervals in degrees [low, high] (supports wrap-around when low > high)
 SOURCE_COLOR_RANGES: Dict[str, Tuple[float, float, float]] = {
-    "green": (95.0, 205.0, 0.16),
-    "blue": (195.0, 265.0, 0.16),
-    "purple": (255.0, 325.0, 0.15),
-    "red": (335.0, 25.0, 0.18),
-    "yellow": (30.0, 80.0, 0.18),
-    "pink": (305.0, 355.0, 0.14),
+    "green": (88.0, 178.0, 0.28),
+    "blue": (195.0, 265.0, 0.25),
+    "purple": (255.0, 325.0, 0.24),
+    "red": (335.0, 25.0, 0.26),
+    "yellow": (30.0, 80.0, 0.26),
+    "pink": (305.0, 355.0, 0.22),
 }
 
 # Target RGB luminance multipliers (R_mul, G_mul, B_mul, R_bias, G_bias, B_bias)
 TARGET_COLOR_PROFILES: Dict[str, Tuple[float, float, float, float, float, float]] = {
-    "burgundy": (1.70, 0.24, 0.42, 16.0, 3.0, 8.0),
+    "burgundy": (1.72, 0.26, 0.44, 24.0, 6.0, 11.0),
     "red": (1.85, 0.26, 0.28, 22.0, 4.0, 4.0),
     "emerald": (0.28, 1.45, 0.72, 4.0, 14.0, 6.0),
     "blue": (0.30, 0.65, 1.75, 4.0, 8.0, 20.0),
@@ -45,6 +46,237 @@ def _hue_matches(h_deg: float, low: float, high: float) -> bool:
     return h_deg >= low or h_deg <= high
 
 
+def _filter_foreground_components(
+    mask_img: Image.Image,
+    src_img: Image.Image | None = None,
+    *,
+    protect_warm_skin: bool = True,
+) -> Image.Image:
+    """Keep dominant clothing/foreground components using erosion-disconnect, dark-fold closing, and hole-filling."""
+    w, h = mask_img.size
+    if w <= 0 or h <= 0:
+        return mask_img
+    max_dim = 256
+    scale = min(1.0, max_dim / float(max(w, h)))
+    sw = max(1, int(round(w * scale)))
+    sh = max(1, int(round(h * scale)))
+    small = mask_img.resize((sw, sh), Image.Resampling.NEAREST)
+    spx = small.tobytes()
+    small_lum_bytes = (
+        src_img.convert("L").resize((sw, sh), Image.Resampling.BILINEAR).tobytes()
+        if src_img is not None
+        else None
+    )
+    small_rgb_bytes = (
+        src_img.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR).tobytes()
+        if (src_img is not None and protect_warm_skin)
+        else None
+    )
+
+    def _is_warm_skin(pidx: int) -> bool:
+        if small_rgb_bytes is None:
+            return False
+        off = pidx * 3
+        rr, gg, bb = small_rgb_bytes[off], small_rgb_bytes[off + 1], small_rgb_bytes[off + 2]
+        return rr >= gg - 4 and (rr - bb) >= 22
+
+    # Erosion-disconnect before BFS so narrow hem-to-windowsill bridges snap cleanly
+    eroded = small.filter(ImageFilter.MinFilter(5))
+    epx = eroded.tobytes()
+    if not any(v >= 128 for v in epx):
+        eroded = small.filter(ImageFilter.MinFilter(3))
+        epx = eroded.tobytes()
+    if not any(v >= 128 for v in epx):
+        eroded = small
+        epx = spx
+
+    visited = bytearray(sw * sh)
+    comps = []  # (cid, area, touches_corner, pixels)
+
+    cid = 0
+    for y in range(sh):
+        row = y * sw
+        for x in range(sw):
+            idx = row + x
+            if visited[idx] or epx[idx] < 128:
+                continue
+            cid += 1
+            q = deque([(x, y)])
+            visited[idx] = 1
+            pixels = []
+            touches_corner = False
+            while q:
+                cx, cy = q.popleft()
+                pixels.append(cy * sw + cx)
+                if (cx <= 1 or cx >= sw - 2) and (cy <= 1 or cy >= sh - 2):
+                    touches_corner = True
+                if cx > 0:
+                    ni = cy * sw + (cx - 1)
+                    if not visited[ni] and epx[ni] >= 128:
+                        visited[ni] = 1
+                        q.append((cx - 1, cy))
+                if cx + 1 < sw:
+                    ni = cy * sw + (cx + 1)
+                    if not visited[ni] and epx[ni] >= 128:
+                        visited[ni] = 1
+                        q.append((cx + 1, cy))
+                if cy > 0:
+                    ni = (cy - 1) * sw + cx
+                    if not visited[ni] and epx[ni] >= 128:
+                        visited[ni] = 1
+                        q.append((cx, cy - 1))
+                if cy + 1 < sh:
+                    ni = (cy + 1) * sw + cx
+                    if not visited[ni] and epx[ni] >= 128:
+                        visited[ni] = 1
+                        q.append((cx, cy + 1))
+            comps.append((cid, len(pixels), touches_corner, pixels))
+
+    if not comps:
+        return mask_img
+
+    non_corner = [c for c in comps if not c[2]]
+    max_corner = max((c[1] for c in comps if c[2]), default=0)
+    max_non_corner = max((c[1] for c in non_corner), default=0)
+    if non_corner and (max_corner == 0 or max_non_corner >= max_corner * 0.25):
+        main_area = max_non_corner
+        keep_ids = {c[0] for c in non_corner if c[1] >= max(8, int(main_area * 0.20))}
+    else:
+        best = max(comps, key=lambda c: c[1])
+        main_area = best[1]
+        keep_ids = {c[0] for c in comps if c[1] >= max(8, int(main_area * 0.20)) and (not c[2] or c[0] == best[0])}
+
+    # Block geodesic reconstruction from re-entering dropped corner objects (e.g. windowsill)
+    dropped_corner_buf = bytearray(sw * sh)
+    for ccid, _area, tc, pixels in comps:
+        if tc and ccid not in keep_ids:
+            for pi in pixels:
+                dropped_corner_buf[pi] = 255
+    dropped_dilated = (
+        Image.frombytes("L", (sw, sh), bytes(dropped_corner_buf)).filter(ImageFilter.MaxFilter(7)).tobytes()
+    )
+
+    # Unbounded geodesic reconstruction inside original mask & outside dropped corner barrier
+    # Restores thin peaks, straps, and side-cutout wings eroded by MinFilter(5) without re-bridging corners
+    keep_buf = bytearray(sw * sh)
+    geo_q: deque[tuple[int, int]] = deque()
+    for ccid, _area, _tc, pixels in comps:
+        if ccid in keep_ids:
+            for pi in pixels:
+                keep_buf[pi] = 255
+                geo_q.append((pi % sw, pi // sw))
+
+    while geo_q:
+        cx, cy = geo_q.popleft()
+        if cx > 0:
+            ni = cy * sw + (cx - 1)
+            if not keep_buf[ni] and spx[ni] >= 128 and dropped_dilated[ni] == 0:
+                keep_buf[ni] = 255
+                geo_q.append((cx - 1, cy))
+        if cx + 1 < sw:
+            ni = cy * sw + (cx + 1)
+            if not keep_buf[ni] and spx[ni] >= 128 and dropped_dilated[ni] == 0:
+                keep_buf[ni] = 255
+                geo_q.append((cx + 1, cy))
+        if cy > 0:
+            ni = (cy - 1) * sw + cx
+            if not keep_buf[ni] and spx[ni] >= 128 and dropped_dilated[ni] == 0:
+                keep_buf[ni] = 255
+                geo_q.append((cx, cy - 1))
+        if cy + 1 < sh:
+            ni = (cy + 1) * sw + cx
+            if not keep_buf[ni] and spx[ni] >= 128 and dropped_dilated[ni] == 0:
+                keep_buf[ni] = 255
+                geo_q.append((cx, cy + 1))
+
+    # Seal narrow dark fold notches touching the bottom hem before hole-filling
+    if small_lum_bytes is not None and sh >= 2:
+        for yy in (sh - 2, sh - 1):
+            row = yy * sw
+            x = 0
+            while x < sw:
+                if keep_buf[row + x]:
+                    x += 1
+                    continue
+                start = x
+                while x < sw and not keep_buf[row + x]:
+                    x += 1
+                end = x  # gap is [start, end)
+                gap_w = end - start
+                if start > 0 and end < sw and gap_w <= 24:
+                    if all(
+                        small_lum_bytes[row + gx] < 75
+                        and dropped_dilated[row + gx] == 0
+                        and not _is_warm_skin(row + gx)
+                        for gx in range(start, end)
+                    ):
+                        for gx in range(start, end):
+                            keep_buf[row + gx] = 255
+
+    keep_small = Image.frombytes("L", (sw, sh), bytes(keep_buf))
+
+    # Dark-fold gated morphological closing: bridge deep vertical shadow gaps without crossing bare warm skin
+    closed_bytes = keep_small.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MinFilter(9)).tobytes()
+    for idx in range(sw * sh):
+        if keep_buf[idx]:
+            continue
+        if closed_bytes[idx] >= 128 and dropped_dilated[idx] == 0 and not _is_warm_skin(idx):
+            if small_lum_bytes is not None and small_lum_bytes[idx] < 115:
+                keep_buf[idx] = 255
+
+    # 4-border BFS flood-fill to fill all completely enclosed interior holes
+    ext_visited = bytearray(sw * sh)
+    bq: deque[tuple[int, int]] = deque()
+    for x in range(sw):
+        for y in (0, sh - 1):
+            idx = y * sw + x
+            if keep_buf[idx] == 0 and not ext_visited[idx]:
+                ext_visited[idx] = 1
+                bq.append((x, y))
+    for y in range(1, sh - 1):
+        for x in (0, sw - 1):
+            idx = y * sw + x
+            if keep_buf[idx] == 0 and not ext_visited[idx]:
+                ext_visited[idx] = 1
+                bq.append((x, y))
+    while bq:
+        cx, cy = bq.popleft()
+        if cx > 0:
+            ni = cy * sw + (cx - 1)
+            if keep_buf[ni] == 0 and not ext_visited[ni]:
+                ext_visited[ni] = 1
+                bq.append((cx - 1, cy))
+        if cx + 1 < sw:
+            ni = cy * sw + (cx + 1)
+            if keep_buf[ni] == 0 and not ext_visited[ni]:
+                ext_visited[ni] = 1
+                bq.append((cx + 1, cy))
+        if cy > 0:
+            ni = (cy - 1) * sw + cx
+            if keep_buf[ni] == 0 and not ext_visited[ni]:
+                ext_visited[ni] = 1
+                bq.append((cx, cy - 1))
+        if cy + 1 < sh:
+            ni = (cy + 1) * sw + cx
+            if keep_buf[ni] == 0 and not ext_visited[ni]:
+                ext_visited[ni] = 1
+                bq.append((cx, cy + 1))
+
+    for idx in range(sw * sh):
+        if keep_buf[idx] == 0 and not ext_visited[idx]:
+            keep_buf[idx] = 255
+
+    keep_small = Image.frombytes("L", (sw, sh), bytes(keep_buf))
+    core_small = keep_small.filter(ImageFilter.MinFilter(3))
+    keep_full = keep_small.resize((w, h), Image.Resampling.NEAREST)
+    core_full = core_small.resize((w, h), Image.Resampling.NEAREST)
+    kbytes = keep_full.tobytes()
+    cbytes = core_full.tobytes()
+    mbytes = mask_img.tobytes()
+    out_bytes = bytes(255 if (kv >= 128 and (mv >= 128 or cv >= 128)) else 0 for mv, kv, cv in zip(mbytes, kbytes, cbytes))
+    return Image.frombytes("L", (w, h), out_bytes)
+
+
 def generate_color_mask_and_pretint(
     image_b64: str,
     *,
@@ -52,8 +284,8 @@ def generate_color_mask_and_pretint(
     target_color: str = "burgundy",
     roi: str = "waist_to_hem",
     min_sat: float | None = None,
-    dilate_px: int = 5,
-    feather_px: int = 3,
+    dilate_px: int = 2,
+    feather_px: int = 2,
     tint_strength: float = 0.95,
 ) -> Dict[str, Any]:
     """Segment a clothing/region color via pure-Pillow HSV thresholding and pre-tint preserving folds/lineart."""
@@ -93,7 +325,7 @@ def generate_color_mask_and_pretint(
                 continue
             cmin = min(rr, gg, bb)
             delta = cmax - cmin
-            if delta < 4:
+            if delta < 18:
                 continue
             sat = delta / cmax
             if sat < sat_thr:
@@ -103,17 +335,75 @@ def generate_color_mask_and_pretint(
                 mask_px[xx, yy] = 255
                 matched += 1
 
+    if matched > 0:
+        mask_img = _filter_foreground_components(
+            mask_img,
+            src_img=img,
+            protect_warm_skin=(src_key not in {"red", "pink", "yellow"}),
+        )
+        # Bounded (<= 6px) adjacent backlit highlight absorption to capture desaturated silk rims
+        mpx2 = mask_img.load()
+        hl_visited = bytearray(w * h)
+        hl_q: deque[tuple[int, int, int]] = deque()
+        for yy in range(y0, y1):
+            for xx in range(x0, x1):
+                if mpx2[xx, yy] >= 128:
+                    hl_visited[yy * w + xx] = 1
+                    is_edge = (
+                        (xx > x0 and mpx2[xx - 1, yy] < 128)
+                        or (xx + 1 < x1 and mpx2[xx + 1, yy] < 128)
+                        or (yy > y0 and mpx2[xx, yy - 1] < 128)
+                        or (yy + 1 < y1 and mpx2[xx, yy + 1] < 128)
+                    )
+                    if is_edge:
+                        hl_q.append((xx, yy, 0))
+        while hl_q:
+            cx, cy, dist = hl_q.popleft()
+            if dist >= 6:
+                continue
+            nd = dist + 1
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if nx < x0 or nx >= x1 or ny < y0 or ny >= y1:
+                    continue
+                nidx = ny * w + nx
+                if hl_visited[nidx]:
+                    continue
+                hl_visited[nidx] = 1
+                rr, gg, bb = src_px[nx, ny]
+                cmax = max(rr, gg, bb)
+                delta = cmax - min(rr, gg, bb)
+                if delta < 22:
+                    continue
+                lum = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                sat_n = delta / max(1.0, float(cmax))
+                hh, _ss, _vv = colorsys.rgb_to_hsv(rr / 255.0, gg / 255.0, bb / 255.0)
+                h_deg = hh * 360.0
+                if src_key == "green":
+                    ok_hl = lum >= 130.0 and sat_n >= 0.14 and bb >= rr + 8 and 115.0 <= h_deg <= 188.0
+                else:
+                    ok_hl = lum >= 150.0 and sat_n >= 0.15 and _hue_matches(h_deg, low_h, high_h)
+                if ok_hl:
+                    mpx2[nx, ny] = 255
+                    hl_q.append((nx, ny, nd))
+        matched = sum(1 for v in mask_img.tobytes() if v >= 128)
+
     dp = max(0, min(15, int(dilate_px)))
-    if dp >= 3:
+    if dp == 1 or dp == 2:
+        mask_img = mask_img.filter(ImageFilter.MaxFilter(3))
+    elif dp >= 3:
         k = dp if dp % 2 == 1 else dp + 1
         mask_img = mask_img.filter(ImageFilter.MaxFilter(k))
+    core_mask = mask_img.copy()
     fp = max(0, min(15, int(feather_px)))
     if fp > 0:
         mask_img = mask_img.filter(ImageFilter.GaussianBlur(radius=fp))
 
     rm, gm, bm, rb, gb, bb_bias = TARGET_COLOR_PROFILES[tgt_key]
+    ext_low_h = (low_h - 25.0) % 360.0
+    ext_high_h = (high_h + 25.0) % 360.0
     out_img = img.copy()
     out_px = out_img.load()
+    core_px = core_mask.load()
     soft_px = mask_img.load()
     for yy in range(y0, y1):
         for xx in range(x0, x1):
@@ -122,8 +412,19 @@ def generate_color_mask_and_pretint(
                 continue
             rr, gg, bb = src_px[xx, yy]
             lum = 0.299 * rr + 0.587 * gg + 0.114 * bb
-            # Preserve dark anime ink outlines while tinting fabric midtones & highlights
-            is_ink = max(0.0, min(1.0, (lum - 24.0) / 40.0))
+            cmax_px = max(rr, gg, bb)
+            delta_px = cmax_px - min(rr, gg, bb)
+            if core_px[xx, yy] < 128:
+                # Anti-halo gate: outside un-feathered core, skip neutral walls & non-source skin tones
+                if delta_px < 14 or (lum > 205.0 and (delta_px / max(1.0, float(cmax_px))) < 0.22):
+                    continue
+                hh, _ss, _vv = colorsys.rgb_to_hsv(rr / 255.0, gg / 255.0, bb / 255.0)
+                if not _hue_matches(hh * 360.0, ext_low_h, ext_high_h):
+                    continue
+                is_ink = max(0.0, min(1.0, (lum - 16.0) / 36.0))
+            else:
+                # Ensure colored dark folds (e.g. deep emerald troughs) get >=75% target tint instead of staying olive
+                is_ink = max(0.75 if delta_px >= 8 else 0.40, min(1.0, (lum - 8.0) / 28.0))
             wt = (mv / 255.0) * is_ink * t_str
             tr = max(0.0, min(255.0, lum * rm + rb))
             tg = max(0.0, min(255.0, lum * gm + gb))
@@ -315,9 +616,23 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
             "requires_mask": False,
             "recommended_strength": 0.75,
             "recommended_inpaint_strength": 0.55,
+            "recommended_inpaint_strength_color": 0.52,
+            "recommended_inpaint_strength_structure": 0.85,
             "recommended_sampler": "euler",
-            "note": "实测免蒙版中文指令换装达 9.2/10（身份 10/10，~59s）；材质精细换色可选 RES 2S。",
-            "inpaint_hint": "该模型原生支持免蒙版「指令改图」，改形态/姿势/衣物建议直接切到指令改图（效果更稳、不会错位）。",
+            "note": "中文文生图/原位换装/双图姿势迁移佳；单图指令改图默认保原站姿，大改姿势建议改用 Illustrious XL (i2i s=0.80 + LoRA) 或双图姿势参考。",
+            "inpaint_hint": "换色/微调建议 0.48~0.55；改表情/结构建议抬至 0.82~0.90（固定 8 步 sigmas，已阻断原图 ref_images 泄露）。",
+        }
+    if sid == "noctq-v4-qwen-image-21":
+        return {
+            "recommended_mode": "edit",
+            "requires_mask": False,
+            "recommended_strength": 0.78,
+            "recommended_inpaint_strength": 0.55,
+            "recommended_inpaint_strength_color": 0.52,
+            "recommended_inpaint_strength_structure": 0.85,
+            "recommended_sampler": "euler",
+            "note": "2.5D 文生图质感强但 T4 慢 (~3m)；单图改图同样保原站姿，大改姿势建议双图参考或 Illustrious XL。",
+            "inpaint_hint": "局部改表情/结构建议 0.82~0.90，换色保持 0.48~0.55。",
         }
     if sid == "moss-image-sft-turbo":
         return {
@@ -326,9 +641,11 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
             "use_pretint": True,
             "recommended_strength": 0.50,
             "recommended_inpaint_strength": 0.50,
+            "recommended_inpaint_strength_color": 0.50,
+            "recommended_inpaint_strength_structure": 0.55,
             "recommended_sampler": "euler",
-            "note": "MOSS Turbo 为 10 步蒸馏文生图模型，局部重绘幅度建议 0.45~0.55，提示词请保留周边结构描述。",
-            "inpaint_hint": "蒸馏模型 CFG 1.0 对高幅度敏感：建议重绘幅度 ≤0.55（过高易长出重复五官/错位），改形态建议切到「Qwen-Image-2.1 Turbo 指令改图」。",
+            "note": "2.5D 顶级画质文生图首选；不推荐大改图/高幅度局部改脸（易拉长变形或出多肢），请改用 Qwen 2.1 / MommyMia 2.5D。",
+            "inpaint_hint": "MOSS Turbo 局部重绘已安全限制在 0.55 以内（高幅度易畸形）；大改表情/结构建议切到 MommyMia 2.5D 或 Qwen 2.1。",
         }
     if sid == "moss-image-sft":
         return {
@@ -337,9 +654,11 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
             "use_pretint": True,
             "recommended_strength": 0.55,
             "recommended_inpaint_strength": 0.55,
+            "recommended_inpaint_strength_color": 0.52,
+            "recommended_inpaint_strength_structure": 0.72,
             "recommended_sampler": "euler",
-            "note": "非蒸馏 20 步支持负向词，局部重绘推荐 0.50~0.60 并写清周边保留物体。",
-            "inpaint_hint": "建议重绘幅度 0.50~0.60，并搭配负向词抑制接缝与多余结构。",
+            "note": "非蒸馏 20 步支持负向词，但 T4 较慢且不推荐大改图。",
+            "inpaint_hint": "换色建议 0.50~0.58，改表情/结构建议 0.68~0.78，并搭配负向词抑制接缝与畸形。",
         }
     if sid == "cyberrealistic-xl-nsfw":
         return {
@@ -348,20 +667,50 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
             "use_pretint": True,
             "recommended_strength": 0.46,
             "recommended_inpaint_strength": 0.48,
+            "recommended_inpaint_strength_color": 0.48,
+            "recommended_inpaint_strength_structure": 0.62,
             "recommended_sampler": "euler_a",
-            "note": "实测配合「智能色域蒙版 & 预着色」达 9.0/10（身份/解剖 10/10，仅 ~19s）。",
-            "inpaint_hint": "写实局部重绘推荐幅度 0.45~0.58，换色建议先点「一键换色预览」。",
+            "note": "欧美真人摄影/换色专用（不适合二次元/2.5D），配合智能色域蒙版与预着色约 ~19s。",
+            "inpaint_hint": "写实换色推荐幅度 0.45~0.55；结构/表情微调建议 0.58~0.68。",
         }
     if sid == "illustrious-xl-uncensored":
         return {
-            "recommended_mode": "inpaint",
-            "requires_mask": True,
+            "recommended_mode": "img2img",
+            "requires_mask": False,
             "use_pretint": True,
-            "recommended_strength": 0.55,
+            "recommended_strength": 0.80,
             "recommended_inpaint_strength": 0.55,
-            "recommended_sampler": "euler_a",
-            "note": "实测配合「智能色域蒙版 & 预着色」达 7.0/10（身份/解剖 10/10，~34s）。",
-            "inpaint_hint": "二次元局部重绘推荐幅度 0.48~0.60，并搭配负向词防接缝与畸形。",
+            "recommended_inpaint_strength_color": 0.50,
+            "recommended_inpaint_strength_structure": 0.62,
+            "recommended_sampler": "dpm++2m",
+            "note": "成人显式动作 / 大改姿势改图首选（推荐 i2i s=0.80 + dpm++2m/karras + 精选 LoRA）。",
+            "inpaint_hint": "换色建议 0.48~0.55；改表情/结构建议 0.58~0.66，大改姿势请切到图生图 s=0.80 + 姿势 LoRA。",
+        }
+    if sid == "semireal-illustrious-25d":
+        return {
+            "recommended_mode": "img2img",
+            "requires_mask": False,
+            "use_pretint": True,
+            "recommended_strength": 0.80,
+            "recommended_inpaint_strength": 0.60,
+            "recommended_inpaint_strength_color": 0.50,
+            "recommended_inpaint_strength_structure": 0.60,
+            "recommended_sampler": "dpm++2m",
+            "note": "2.5D 半写实全能改图首选（兼容 Illustrious LoRA）：大改姿势用 i2i s=0.80，纯脸表情重绘用小椭圆蒙版 s=0.60。",
+            "inpaint_hint": "2.5D 脸部融合自然无贴纸感；请用椭圆框选紧贴脸部（勿扫到衣领），并在提示词保留周边服饰材质描述。",
+        }
+    if sid == "rouwei-08-epsilon":
+        return {
+            "recommended_mode": "img2img",
+            "requires_mask": False,
+            "use_pretint": True,
+            "recommended_strength": 0.82,
+            "recommended_inpaint_strength": 0.55,
+            "recommended_inpaint_strength_color": 0.50,
+            "recommended_inpaint_strength_structure": 0.62,
+            "recommended_sampler": "dpm++2m",
+            "note": "2.5D 细腻插画（dpm++2m/karras），大改姿势推荐 i2i s=0.82~0.88 + 触手/姿势 LoRA。",
+            "inpaint_hint": "换色建议 0.48~0.55；改表情/结构建议 0.58~0.66。",
         }
     if sid == "moss-image-edit":
         return {
@@ -369,9 +718,11 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
             "requires_mask": False,
             "recommended_strength": 0.75,
             "recommended_inpaint_strength": 0.55,
+            "recommended_inpaint_strength_color": 0.52,
+            "recommended_inpaint_strength_structure": 0.80,
             "recommended_sampler": "euler",
-            "note": "免费 T4 开启 CPU 卸载下较慢（单张 >5 分钟），日常改图建议优先用 Qwen-Image-2.1 Turbo。",
-            "inpaint_hint": "T4 下较慢，日常改图或局部修改建议优先用 Qwen-Image-2.1 Turbo。",
+            "note": "已修复结构化编辑 LoRA 传递（待复测）；T4 开启 CPU 卸载仍较慢。",
+            "inpaint_hint": "T4 下较慢，日常换装或双图姿势迁移建议优先用 Qwen-Image-2.1 Turbo。",
         }
     return {
         "recommended_mode": "inpaint",
@@ -379,7 +730,157 @@ def recommend_edit_settings(scenario_id: str) -> Dict[str, Any]:
         "use_pretint": True,
         "recommended_strength": 0.50,
         "recommended_inpaint_strength": 0.50,
+        "recommended_inpaint_strength_color": 0.50,
+        "recommended_inpaint_strength_structure": 0.62,
         "recommended_sampler": "euler",
         "note": "非原生指令改图模型建议切至「局部重绘」并配合「智能色域蒙版 & 预着色」。",
-        "inpaint_hint": "非原生编辑模型建议重绘幅度控制在 0.45~0.58，并写清周边保留内容。",
+        "inpaint_hint": "换色建议 0.45~0.55；改表情/结构建议 0.58~0.68，并写清周边保留内容。",
+    }
+
+
+EDIT_INTENTS: List[Dict[str, Any]] = [
+    {
+        "id": "keep_pose",
+        "label": "原位换装 / 换背景",
+        "icon": "👗",
+        "short_desc": "锁定原图姿势与机位，只换衣服、背景、材质或光影",
+        "default_mode": "edit",
+        "requires_mask": False,
+    },
+    {
+        "id": "change_pose",
+        "label": "换姿势 / 改动作",
+        "icon": "🏃",
+        "short_desc": "打破原图站姿，重构身体动作、视角或互动关系（延续原角色）",
+        "default_mode": "img2img",
+        "requires_mask": False,
+    },
+    {
+        "id": "local_detail",
+        "label": "局部改表情 / 修细节",
+        "icon": "😮",
+        "short_desc": "精准框选脸部或局部重绘，蒙版外 100% 保持原图不变",
+        "default_mode": "inpaint",
+        "requires_mask": True,
+    },
+    {
+        "id": "recolor",
+        "label": "衣服 / 物品一键换色",
+        "icon": "🎨",
+        "short_desc": "自动色域抠图 + 低幅度重绘，自然换色不破坏原图结构",
+        "default_mode": "inpaint",
+        "requires_mask": True,
+    },
+]
+
+
+def recommend_intent_route(scenario_id: str, edit_intent: str) -> Dict[str, Any]:
+    """Translate a universal user edit intent (SFW or NSFW) into optimal mode, strength, and model-fit guardrail."""
+    sid = str(scenario_id or "").strip().lower()
+    intent = str(edit_intent or "keep_pose").strip().lower()
+    rec = recommend_edit_settings(sid)
+
+    if intent == "keep_pose":
+        if sid in {"qwen-image-21-turbo-uncensored", "noctq-v4-qwen-image-21", "flux2-klein-photo"}:
+            return {
+                "intent": intent,
+                "mode": "edit",
+                "strength": 0.75,
+                "use_pretint": False,
+                "model_fit": "best" if sid == "qwen-image-21-turbo-uncensored" else "ok",
+                "warning": "",
+                "hint": "已切至「指令改图」：默认锁定原图姿势与机位，精准替换衣物、背景或材质。",
+                "recommended_scenarios": ["qwen-image-21-turbo-uncensored"],
+            }
+        return {
+            "intent": intent,
+            "mode": "inpaint",
+            "strength": float(rec.get("recommended_inpaint_strength_color", 0.52)),
+            "use_pretint": False,
+            "model_fit": "warn",
+            "warning": "当前模型不支持原生免蒙版原位换装/换背景：已暂切「局部重绘」，若想一句话保姿势改背景/换装，强烈建议切换「Qwen-Image-2.1 Turbo」。",
+            "hint": "如需免蒙版一句话原位换装/换背景，推荐切换到 Qwen-Image-2.1 Turbo。",
+            "recommended_scenarios": ["qwen-image-21-turbo-uncensored"],
+        }
+
+    if intent == "change_pose":
+        if sid in {"semireal-illustrious-25d", "illustrious-xl-uncensored", "rouwei-08-epsilon"}:
+            return {
+                "intent": intent,
+                "mode": "img2img",
+                "strength": 0.80 if sid != "rouwei-08-epsilon" else 0.85,
+                "use_pretint": False,
+                "model_fit": "best",
+                "warning": "",
+                "hint": "已切至「图生图 (s=0.80+)」：释放原图姿势锁，完整重构动作与交互（可按需挂载精选姿势 LoRA）。",
+                "recommended_scenarios": ["semireal-illustrious-25d", "qwen-image-21-turbo-uncensored", "illustrious-xl-uncensored"],
+            }
+        if sid in {"qwen-image-21-turbo-uncensored", "noctq-v4-qwen-image-21"}:
+            return {
+                "intent": intent,
+                "mode": "img2img",
+                "strength": 0.82,
+                "use_pretint": False,
+                "model_fit": "best" if sid == "qwen-image-21-turbo-uncensored" else "ok",
+                "warning": "",
+                "hint": "已切至「真图生图 (s=0.82，ref_images=[])」：绕开指令改图姿势锁，45s 极速打破原站姿并高度延续原角色 2.5D 质感。",
+                "recommended_scenarios": ["qwen-image-21-turbo-uncensored", "semireal-illustrious-25d"],
+            }
+        if sid in {"moss-image-sft-turbo", "moss-image-sft"}:
+            return {
+                "intent": intent,
+                "mode": "img2img",
+                "strength": 0.80,
+                "use_pretint": False,
+                "model_fit": "warn",
+                "warning": "⚠️ 实测 MOSS Turbo 高幅度改姿极易出现多臂/肢体畸形！它是 2.5D 文生图天花板，大改姿势强烈建议切换「Qwen-Image-2.1 Turbo」或「MommyMia 2.5D」。",
+                "hint": "建议切换到 Qwen-Image-2.1 Turbo（中文直出）或 MommyMia 2.5D（兼容 LoRA）。",
+                "recommended_scenarios": ["qwen-image-21-turbo-uncensored", "semireal-illustrious-25d", "illustrious-xl-uncensored"],
+            }
+        return {
+            "intent": intent,
+            "mode": "img2img",
+            "strength": 0.80,
+            "use_pretint": False,
+            "model_fit": "ok",
+            "warning": "",
+            "hint": "已切至「图生图 (s=0.80)」：请在提示词明确写出新动作姿势。",
+            "recommended_scenarios": ["semireal-illustrious-25d", "qwen-image-21-turbo-uncensored"],
+        }
+
+    if intent == "local_detail":
+        str_val = float(rec.get("recommended_inpaint_strength_structure", 0.62))
+        if sid in {"moss-image-sft-turbo", "moss-image-sft"}:
+            return {
+                "intent": intent,
+                "mode": "inpaint",
+                "strength": 0.55,
+                "use_pretint": False,
+                "model_fit": "warn",
+                "warning": "⚠️ 实测 MOSS Turbo 高幅度局部改脸易拉长变形；局部改表情建议切到「MommyMia 2.5D」（2.5D 无贴纸）或「CyberRealistic XL」（真人），并用椭圆框选紧贴目标区勿碰衣领。",
+                "hint": "请用「椭圆框选」精准圈住脸部/局部（避开衣领），并在提示词写出周边原有服饰材质。",
+                "recommended_scenarios": ["semireal-illustrious-25d", "cyberrealistic-xl-nsfw", "qwen-image-21-turbo-uncensored"],
+            }
+        return {
+            "intent": intent,
+            "mode": "inpaint",
+            "strength": str_val,
+            "use_pretint": False,
+            "model_fit": "best" if sid in {"semireal-illustrious-25d", "cyberrealistic-xl-nsfw"} else "ok",
+            "warning": "",
+            "hint": f"已切至「局部重绘 (结构幅度 {str_val:.2f})」：推荐用「椭圆/矩形框选」紧贴修改区域（避开衣领/边界防穿帮），提示词请简述周边保留材质。",
+            "recommended_scenarios": ["semireal-illustrious-25d", "cyberrealistic-xl-nsfw", "qwen-image-21-turbo-uncensored"],
+        }
+
+    # intent == "recolor"
+    color_str = float(rec.get("recommended_inpaint_strength_color", 0.50))
+    return {
+        "intent": "recolor",
+        "mode": "inpaint",
+        "strength": color_str,
+        "use_pretint": True,
+        "model_fit": "best" if sid in {"cyberrealistic-xl-nsfw", "qwen-image-21-turbo-uncensored", "semireal-illustrious-25d"} else "ok",
+        "warning": "",
+        "hint": f"已切至「局部重绘 + 一键换色 (幅度 {color_str:.2f})」：可直接使用下方一键换色自动抠图，或用画笔/框选涂抹目标服饰。",
+        "recommended_scenarios": ["cyberrealistic-xl-nsfw", "qwen-image-21-turbo-uncensored"],
     }

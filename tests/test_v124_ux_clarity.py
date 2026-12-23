@@ -35,13 +35,13 @@ class TestV124UxClarity(unittest.TestCase):
     def test_index_html_and_version_sync(self) -> None:
         html = (ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8-sig")
         main_py = (ROOT / "src" / "main.py").read_text(encoding="utf-8-sig")
-        self.assertIn('APP_VERSION = "1.2.9"', main_py)
-        self.assertEqual(len(re.findall(r"\?v=1\.2\.9", html)), 4)
+        self.assertIn('APP_VERSION = "1.3.0"', main_py)
+        self.assertEqual(len(re.findall(r"\?v=1\.3\.0", html)), 4)
         self.assertIn('id="btnRestoreOrigImg"', html)
         self.assertIn('id="pretintStatusBar"', html)
         self.assertIn("一键衣服/物品换色（自动抠图）", html)
         self.assertNotIn("智能色域蒙版 &amp; 预着色", html)
-        self.assertIn("Karras（⚠️ 动漫模型易出白图）", html)
+        self.assertIn("Karras（配合 clip_skip=2 推荐；clip_skip=1 动漫易出白图）", html)
 
 
 if __name__ == "__main__":

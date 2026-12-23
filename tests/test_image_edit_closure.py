@@ -75,13 +75,15 @@ class TestImageEditClosure(unittest.TestCase):
         self.assertAlmostEqual(c["recommended_strength"], 0.46)
 
         ill = recommend_edit_settings("illustrious-xl-uncensored")
-        self.assertEqual(ill["recommended_mode"], "inpaint")
+        self.assertEqual(ill["recommended_mode"], "img2img")
         self.assertTrue(ill["use_pretint"])
-        self.assertAlmostEqual(ill["recommended_strength"], 0.55)
+        self.assertAlmostEqual(ill["recommended_strength"], 0.80)
+        self.assertAlmostEqual(ill["recommended_inpaint_strength"], 0.55)
+        self.assertAlmostEqual(ill["recommended_inpaint_strength_structure"], 0.62)
 
         me = recommend_edit_settings("moss-image-edit")
         self.assertEqual(me["recommended_mode"], "edit")
-        self.assertIn("Qwen-Image-2.1", me["note"])
+        self.assertIn("LoRA", me["note"])
 
     def test_api_edit_pretint_endpoint_and_ui_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmpd:
@@ -108,7 +110,7 @@ class TestImageEditClosure(unittest.TestCase):
 
         html = (ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8-sig")
         self.assertIn('id="btnAutoPretint"', html)
-        self.assertIn("?v=1.2.9", html)
+        self.assertIn("?v=1.3.0", html)
         js = (ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
         self.assertIn("/api/edit/pretint", js)
         self.assertIn("state.pretintMaskB64", js)

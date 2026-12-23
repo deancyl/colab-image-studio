@@ -1,5 +1,15 @@
 # Iteration Log — Colab Image Studio
 
+## v1.3.0 (2026-12-23)
+
+- **通用意图路由 + Pre-tint v3 (`9.3/10 PASS`) + 全 13 模型闭环审计 + 全预设防出坏图加固**：
+  - **引擎与 `clip_skip` 闭环**（`engine_base.py` / `engine_sdcpp.py` / `runtime_manager.py` / `studio_router.py`）：统一 4 模式至 `/sdcpp/v1/img_gen`，强制 `img2img`/`inpaint` 下 `ref_images=[]`，LoRA 优先 `/sdcpp/v1/models/refresh` 热刷新，补齐 `clip_skip` 三层兜底与 ASCII 文件名清洗，修正固定 `sigmas` 补步与 `actual_steps` 误警。
+  - **模型矩阵与 Gated VAE 修复**（`model_catalog.py`）：修复 `z-image-turbo`（`z_image_turbo-Q4_K.gguf` + `ae.safetensors`）与 `flux2-klein-photo`（`flux2-vae.safetensors` + `edit=True`）；新增 `semireal-illustrious-25d`（`MommyMia 2.5D`）；退役隐藏 `moss-image-edit` / `qwen-image-edit`（历史画廊兼容）；补齐全 13 模型 `recommended_min_steps` / `recommended_max_steps`，`rouwei-08-epsilon` `CFG 5.5 → 4.5`；`CURATED_LORAS` 补 `families`。
+  - **Pre-tint v3 算法升级**（`image_edit_utils.py`）：`MinFilter(5)` 腐蚀断桥 + `MaxFilter(7)` 角点屏障无界测地重建 + 暖肤色保护暗褶闭合与底边封口 + 4 边 BFS 填洞 + `<=6px` 邻接高光吸收 + 外环防晕门控 + `core_mask` 深色褶皱 `>=75%` 着色 + `burgundy` 暗部基底抬升；默认 `dilate_px=2, feather_px=2`；`moss-image-sft-turbo` 结构重绘上限收紧至 `0.55`。
+  - **全预设防坏图与 UX 收口**（`prompt_guard.py` / `prompt_optimizer.py` / `canvas_mask.js` / `app.js` / `index.html` / `styles.css`）：新增 4 意图栏与 `GET /api/edit/intent-route`、椭圆/矩形/反选蒙版、LoRA 主区按家族过滤与按钮禁用态、`strengthSlider` `step=0.01`、Toast 顶右移位、抽屉 `0px` 齐平、移除 `LCM`、新增 5 条参数守卫（滑块零延迟 `renderPromptGuard()` + 一键 `恢复安全预设`）、快捷标签不兼容拦截、Pre-tint 自动设 `dilate=0/blur=2`。
+  - **评测与版本**：`eval_bench.py` 新增 `--mask` 门禁并修复暗光脸部亮度误报；`APP_VERSION = "1.3.0"` / `?v=1.3.0`。
+- **验证**：全量单测 **`118/118 PASS`**（`6.60s`）；Free T4 全 13 模型审计（`FLUX.2` 街拍 `9.7`、`Qwen 2.1` 花房 `9.5`、`NoctQ V4` `9.4`、`MOSS Turbo` SFW `9.3`、`MOSS SFT` `9.2`、`CyberRealistic` 人像 `9.1`、`MommyMia` 微笑 `8.5` / NSFW `i2i` `8.1`、`Z-Image` 中文海报 `8.3`）；Pre-tint v3 实测 **`4.4 → 7.8 → 8.9 → 9.3/10.0 PASS`**（`outside_mask_mad=0.0333`、窗台 `MAD=0.0031`、人脸/窗景/右墙 `MAD=0.0000`）；浏览器 E2E `5/5 PASS`（`0px` 齐平、`0` JS 报错、`39/39` HTTP 200）；`ACTIVE_FREE_RUNTIMES: {}`。
+
 ## v1.2.9 (2026-12-23)
 
 - **剪贴板 `Ctrl+V` 贴图改图 + 真 `img2img` 解锁 + 全路径结构化 LoRA + `RouWei 0.8 Epsilon` + 12 模型全量闭环审计**：

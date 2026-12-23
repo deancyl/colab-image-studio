@@ -2,7 +2,7 @@
 (function () {
   const MAGIC_TAG_GROUPS = {
     "画质增强": [
-      ["大师级超清", "masterpiece, best quality, ultra-detailed, 8k"],
+      ["大师级超清", "masterpiece, best quality, ultra-detailed, sharp details"],
       ["电影级光影", "cinematic lighting, volumetric light, depth of field"],
       ["精致皮肤质感", "realistic skin texture, soft natural lighting, sharp focus"],
       ["清晰人像特写", "sharp focus, intricate eyes, detailed face"],
@@ -52,6 +52,7 @@
     accounts: [],
     selectedScenarioId: "qwen-image-21-turbo-uncensored",
     activeTab: "txt2img",
+    editIntent: "",
     activeTagCat: "画质增强",
     initImageB64: null,
     initImageDataUrl: null,
@@ -340,12 +341,86 @@
     const effSampler = String((ctx && ctx.sampler) || (sc && sc.default_sampler) || "").trim().toLowerCase();
     const effSched = String((ctx && ctx.scheduler) || (sc && sc.default_scheduler) || "").trim().toLowerCase();
     const effClipSkip = Number(ctx && ctx.clipSkip != null ? ctx.clipSkip : (sc && sc.clip_skip != null ? sc.clip_skip : 1));
-    if (sc && sc.id === "illustrious-xl-uncensored" && effSampler === "dpm++2m" && effSched === "karras" && effClipSkip === 1) {
+    const effSteps = ctx && ctx.steps != null ? Number(ctx.steps) : null;
+    const defSampler = String((sc && sc.default_sampler) || "euler").trim().toLowerCase();
+    const defSched = String((sc && sc.default_scheduler) || "").trim().toLowerCase();
+    const defCfg = sc && sc.default_cfg != null ? Number(sc.default_cfg) : null;
+    const defSteps = sc && sc.default_steps != null ? Number(sc.default_steps) : null;
+
+    if (effSampler === "lcm") {
+      issues.push({
+        code: "incompatible_lcm_sampler",
+        severity: "high",
+        title: "LCM 采样器与当前模型不兼容",
+        message: "当前内置模型均非 LCM 蒸馏权重，使用 LCM 采样器必然导致噪点或崩坏图！请一键恢复模型默认采样器。",
+        action: "fix_param_preset",
+        payload: { sampler: defSampler, scheduler: defSched },
+      });
+    }
+
+    if (defCfg != null && defCfg <= 1.1 && cfgVal > 1.5) {
+      issues.push({
+        code: "turbo_cfg_overcook",
+        severity: "high",
+        title: `蒸馏极速模型 CFG 过高（${cfgVal.toFixed(1)}）会过曝崩坏`,
+        message: `[${(sc && (sc.title || sc.id)) || "当前模型"}] 为低 CFG 蒸馏模型（推荐 ${defCfg.toFixed(1)}），CFG > 1.5 极易出现焦黑/高饱和过烤坏图！`,
+        action: "fix_param_preset",
+        payload: { cfg_scale: defCfg },
+      });
+    }
+
+    if (sc && sc.prompt_lang === "english_clip" && cfgVal < 2.5) {
+      const recCfg = defCfg != null ? defCfg : 4.5;
+      issues.push({
+        code: "sdxl_low_cfg",
+        severity: "high",
+        title: `SDXL CFG 过低（${cfgVal.toFixed(1)}）会发灰糊成一团`,
+        message: `[${sc.title || sc.id || "SDXL"}] 需要更高提示词引导（推荐 ${recCfg.toFixed(1)}），低于 2.5 极易失焦模糊。`,
+        action: "fix_param_preset",
+        payload: { cfg_scale: recCfg },
+      });
+    }
+
+    if (effSteps != null && Number.isFinite(effSteps) && defSteps != null) {
+      const minS = sc && sc.recommended_min_steps != null
+        ? Number(sc.recommended_min_steps)
+        : (defSteps <= 12 ? defSteps : Math.max(18, Math.round(defSteps * 0.75)));
+      const maxS = sc && sc.recommended_max_steps != null
+        ? Number(sc.recommended_max_steps)
+        : Math.min(45, Math.round(defSteps * 1.35));
+      if (effSteps < minS || effSteps > maxS) {
+        const dev = Math.max(minS - effSteps, effSteps - maxS);
+        const sev = (sc && sc.default_sigmas) || dev >= 6 ? "high" : "warn";
+        issues.push({
+          code: "turbo_steps_out_of_range",
+          severity: sev,
+          title: `步数 ${effSteps} 超出当前模型安全区间（${minS}–${maxS}）`,
+          message: `[${(sc && (sc.title || sc.id)) || "当前模型"}] 实测安全步数为 ${minS}–${maxS}（默认 ${defSteps}），过低不收敛、过高易过拟合畸变。`,
+          action: "fix_param_preset",
+          payload: { steps: defSteps },
+        });
+      }
+    }
+
+    if (width * height > 1474560) {
+      const defW = (sc && sc.default_width) || 1024;
+      const defH = (sc && sc.default_height) || 1024;
+      issues.push({
+        code: "extreme_resolution_risk",
+        severity: "warn",
+        title: `超高分辨率（${width}×${height}）易爆显存或重影多头`,
+        message: "像素总量超过 1.47MP 在 T4 上易触发 OOM，且 SDXL 容易出现双头/连体重复构图，建议恢复模型推荐画幅。",
+        action: "fix_param_preset",
+        payload: { width: defW, height: defH },
+      });
+    }
+
+    if (sc && sc.family === "sdxl" && sc.engine === "sd-cpp" && effSampler === "dpm++2m" && effSched === "karras" && effClipSkip === 1) {
       issues.push({
         code: "nan_white_image_combo",
         severity: "high",
         title: "高危参数组合会导致纯白 NaN 崩坏图",
-        message: "实测 Illustrious XL 在 sd-cpp 下使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出 35KB 纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
+        message: "实测 sd-cpp 下 SDXL 使用 DPM++ 2M + Karras + clip_skip=1 会数值溢出产出纯白坏图，建议一键切回 Euler a + Beta + clip_skip=2！",
         action: "fix_illustrious_nan_combo",
         payload: { sampler: "euler_a", scheduler: "beta", clipSkip: 2 },
       });
@@ -387,11 +462,16 @@
     const sevRank = { high: 0, warn: 1, info: 2 };
     const codeRank = {
       nan_white_image_combo: -1,
+      incompatible_lcm_sampler: -1,
+      turbo_cfg_overcook: 0,
+      sdxl_low_cfg: 0,
       inline_negative_block: 0,
+      turbo_steps_out_of_range: 1,
       negative_prompt_risk: 1,
       sdxl_cjk_prompt: 20,
       nsfw_armor_priming: 21,
       inline_negated_anatomy: 22,
+      extreme_resolution_risk: 25,
       aspect_ratio_mismatch: 30,
       easycache_complex_pose: 31,
       crossed_hands_risk: 32,
@@ -432,6 +512,7 @@
       sampler: $("samplerSelect") ? $("samplerSelect").value : "",
       scheduler: $("schedulerSelect") ? $("schedulerSelect").value : "",
       clipSkip: sc && sc.clip_skip != null ? sc.clip_skip : 1,
+      steps: $("stepsSlider") ? parseInt($("stepsSlider").value || "8", 10) : null,
     };
   }
 
@@ -522,6 +603,26 @@
       if ($("schedulerSelect")) $("schedulerSelect").value = (payload && payload.scheduler) || "beta";
       renderPromptGuard();
       if (!quiet) toast("已切回 Illustrious 实测稳定组合（Euler a + Beta）。", "ok", 2800);
+      return true;
+    }
+    if (action === "fix_param_preset" && payload) {
+      if (payload.sampler != null && $("samplerSelect")) $("samplerSelect").value = String(payload.sampler);
+      if (payload.scheduler != null && $("schedulerSelect")) $("schedulerSelect").value = String(payload.scheduler);
+      if (payload.cfg_scale != null && $("cfgSlider")) {
+        $("cfgSlider").value = String(payload.cfg_scale);
+        if ($("cfgVal")) $("cfgVal").textContent = Number(payload.cfg_scale).toFixed(1);
+      }
+      if (payload.steps != null && $("stepsSlider")) {
+        $("stepsSlider").value = String(payload.steps);
+        if ($("stepsVal")) $("stepsVal").textContent = String(payload.steps);
+      }
+      if (payload.width != null && payload.height != null) {
+        setSize(Number(payload.width), Number(payload.height));
+      }
+      updateParamSummary();
+      updateNegPromptLabel();
+      renderPromptGuard();
+      if (!quiet) toast("已一键恢复当前模型安全预设参数。", "ok", 2800);
       return true;
     }
     if (action === "fix_thumb_anchor") {
@@ -641,6 +742,7 @@
         clear_negative: "一键清空",
         replace_sdxl_negative: "换英文防崩词",
         fix_illustrious_nan_combo: "切回 Euler a + Beta",
+        fix_param_preset: "恢复安全预设",
         fix_thumb_anchor: "修正表述",
         append_hands_separated: "补双手分离",
         hint_bare_first: "查看建议",
@@ -814,12 +916,103 @@
 
   function getRecommendedInpaintStrength(sc) {
     const sid = String((sc && sc.id) || "").toLowerCase();
+    const isStruct = state.editIntent === "local_detail";
+    const isRecolor = state.editIntent === "recolor";
+    if (isStruct) {
+      if (sid === "qwen-image-21-turbo-uncensored" || sid === "noctq-v4-qwen-image-21") return 0.85;
+      if (sid === "moss-image-sft-turbo") return 0.55;
+      if (sid === "semireal-illustrious-25d") return 0.60;
+      if (sid === "illustrious-xl-uncensored" || sid === "rouwei-08-epsilon" || sid === "cyberrealistic-xl-nsfw") return 0.62;
+    }
+    if (isRecolor) {
+      if (sid === "qwen-image-21-turbo-uncensored" || sid === "noctq-v4-qwen-image-21" || sid === "moss-image-sft" || sid === "moss-image-edit") return 0.52;
+      if (sid === "cyberrealistic-xl-nsfw") return 0.48;
+      return 0.50;
+    }
     if (sid === "cyberrealistic-xl-nsfw") return 0.48;
     if (sid === "moss-image-sft-turbo") return 0.50;
+    if (sid === "semireal-illustrious-25d") return 0.60;
     if (sid === "illustrious-xl-uncensored") return 0.55;
     if (sid === "moss-image-sft") return 0.55;
-    if (sid === "qwen-image-21-turbo-uncensored") return 0.55;
+    if (sid === "qwen-image-21-turbo-uncensored") return 0.52;
     return 0.50;
+  }
+
+  function renderEditIntentPills() {
+    document.querySelectorAll("#editIntentPills .intent-pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.intent === state.editIntent);
+    });
+  }
+
+  async function applyEditIntent(intentId, { switchMode = true } = {}) {
+    const intent = String(intentId || "").trim();
+    state.editIntent = intent;
+    renderEditIntentPills();
+    const hintBar = $("editIntentHintBar");
+    const hintTxt = $("editIntentHintText");
+    const switchBtn = $("btnIntentSwitchModel");
+    if (!intent) {
+      if (hintBar) hintBar.classList.add("hidden");
+      return;
+    }
+    const sc = getActiveRuntimeScenario();
+    const sid = (sc && sc.id) || state.selectedScenarioId;
+    let route = null;
+    try {
+      const res = await api(`/api/edit/intent-route?intent=${encodeURIComponent(intent)}&scenario_id=${encodeURIComponent(sid)}`);
+      route = res && res.route ? res.route : null;
+    } catch (_err) {
+      route = null;
+    }
+    if (!route) {
+      const fallbackMode = intent === "keep_pose" ? "edit" : (intent === "change_pose" ? "img2img" : "inpaint");
+      const fallbackStr = intent === "change_pose" ? 0.82 : (intent === "recolor" ? 0.50 : 0.62);
+      route = { mode: fallbackMode, strength: fallbackStr, model_fit: "ok", hint: "", warning: "", recommended_scenarios: [] };
+    }
+    if (switchMode && route.mode && route.mode !== state.activeTab) {
+      switchTab(route.mode, { preserveIntent: true });
+    }
+    if (typeof route.strength === "number" && $("strengthSlider")) {
+      $("strengthSlider").value = String(route.strength);
+      if ($("strengthVal")) $("strengthVal").textContent = Number(route.strength).toFixed(2);
+    }
+    if (hintBar && hintTxt) {
+      hintBar.classList.remove("hidden");
+      hintBar.classList.toggle("is-warn", route.model_fit === "warn");
+      hintTxt.textContent = route.warning || route.hint || "";
+      if (switchBtn) {
+        const recId = Array.isArray(route.recommended_scenarios) && route.recommended_scenarios[0];
+        const recSc = recId ? state.scenarios.find((s) => s.id === recId) : null;
+        if (route.model_fit === "warn" && recSc && recSc.id !== sid) {
+          switchBtn.classList.remove("hidden");
+          switchBtn.textContent = `切换 ${recSc.title}`;
+          switchBtn.onclick = () => {
+            selectScenario(recSc.id, true);
+            applyEditIntent(intent, { switchMode: true });
+            toast(`已切换到推荐模型 [${recSc.title}]（请按需在云端算力页重新部署）。`, "ok", 3600);
+          };
+        } else {
+          switchBtn.classList.add("hidden");
+        }
+      }
+    }
+    if (intent === "local_detail" && state.maskPainter && typeof state.maskPainter.setTool === "function") {
+      setMaskToolUI("ellipse");
+    }
+    updateInpaintHintBar();
+  }
+
+  function setMaskToolUI(tool) {
+    const active = state.maskPainter && typeof state.maskPainter.setTool === "function"
+      ? state.maskPainter.setTool(tool)
+      : "brush";
+    const map = { brush: "btnMaskToolBrush", ellipse: "btnMaskToolEllipse", rect: "btnMaskToolRect" };
+    Object.entries(map).forEach(([k, id]) => {
+      const btn = $(id);
+      if (!btn) return;
+      btn.classList.toggle("primary", k === active);
+      btn.classList.toggle("ghost", k !== active);
+    });
   }
 
   function updateInpaintHintBar() {
@@ -951,8 +1144,14 @@
   }
 
   // ==================== 导航标签切换 ====================
-  function switchTab(tab) {
+  function switchTab(tab, opts = {}) {
+    const preserveIntent = Boolean(opts && opts.preserveIntent);
     state.activeTab = tab;
+    if (!preserveIntent && state.editIntent) {
+      state.editIntent = "";
+      renderEditIntentPills();
+      if ($("editIntentHintBar")) $("editIntentHintBar").classList.add("hidden");
+    }
     document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tab);
     });
@@ -1012,15 +1211,33 @@
   }
 
   // ==================== 小白快捷标签面板 ====================
+  function getMagicTagIncompatReason(cat, sc) {
+    if (!sc) return "";
+    if (cat === "二次元动漫" && sc.id === "cyberrealistic-xl-nsfw") {
+      return `当前 [${sc.title}] 为欧美真人写实模型（负向词含 anime/cartoon），加入二次元标签会冲突出坏图；请切到 MommyMia 2.5D 或 Illustrious XL。`;
+    }
+    if (cat === "成人自由标签" && sc.uncensored === false) {
+      return `当前 [${sc.title}] 为非 NSFW 模型，请切到 Qwen-Image-2.1 Turbo 或 MommyMia 2.5D。`;
+    }
+    return "";
+  }
+
   function renderMagicTags() {
     const cats = $("tagCatTabs");
     const chips = $("tagChips");
+    if (!cats || !chips) return;
+    const sc = getActiveRuntimeScenario();
     cats.innerHTML = "";
     Object.keys(MAGIC_TAG_GROUPS).forEach((cat) => {
+      const incompat = getMagicTagIncompatReason(cat, sc);
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "tag-cat-btn" + (cat === state.activeTagCat ? " active" : "");
-      btn.textContent = cat;
+      btn.className = "tag-cat-btn" + (cat === state.activeTagCat ? " active" : "") + (incompat ? " is-incompat" : "");
+      btn.textContent = incompat ? `${cat} ⚠` : cat;
+      if (incompat) {
+        btn.title = incompat;
+        btn.style.opacity = "0.55";
+      }
       btn.onclick = () => {
         state.activeTagCat = cat;
         renderMagicTags();
@@ -1028,15 +1245,26 @@
       cats.appendChild(btn);
     });
     chips.innerHTML = "";
+    const curIncompat = getMagicTagIncompatReason(state.activeTagCat, sc);
     (MAGIC_TAG_GROUPS[state.activeTagCat] || []).forEach(([label, text]) => {
       const chip = document.createElement("button");
       chip.type = "button";
-      chip.className = "tag-chip";
-      chip.title = text;
+      chip.className = "tag-chip" + (curIncompat ? " is-incompat" : "");
+      chip.title = curIncompat || text;
       chip.textContent = `+ ${label}`;
+      if (curIncompat) chip.style.opacity = "0.5";
       chip.onclick = () => {
+        if (curIncompat) {
+          toast(curIncompat, "warn", 4600);
+          return;
+        }
         const cur = $("promptInput").value.trim();
+        if (cur && cur.toLowerCase().includes(text.toLowerCase())) {
+          toast(`已包含「${label}」，无需重复追加。`, "info", 2200);
+          return;
+        }
         $("promptInput").value = cur ? `${cur}, ${text}` : text;
+        schedulePromptGuard(0);
       };
       chips.appendChild(chip);
     });
@@ -1062,20 +1290,25 @@
     el.textContent = `（${w}×${h} · ${steps}步 · CFG ${cfg}${speedTag}）`;
   }
 
-  function applyQualityPreset(presetKey) {
+  function applyQualityPreset(presetKey, opts = {}) {
     state.qualityPreset = presetKey || "balanced";
     document.querySelectorAll("#qualityPresets .ratio-btn[data-quality]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.quality === state.qualityPreset);
     });
-    const sc = getSelectedScenario();
+    const sc = opts && opts.userTriggered ? getActiveRuntimeScenario() : getSelectedScenario();
     if (!sc) return;
     const baseSteps = Number(sc.default_steps || 12);
-    let steps = baseSteps;
+    const minS = sc.recommended_min_steps != null
+      ? Number(sc.recommended_min_steps)
+      : (baseSteps <= 12 ? baseSteps : Math.max(18, Math.round(baseSteps * 0.75)));
+    const maxS = sc.recommended_max_steps != null
+      ? Number(sc.recommended_max_steps)
+      : Math.min(45, Math.round(baseSteps * 1.35));
+    let steps = Math.max(minS, Math.min(maxS, baseSteps));
     if (state.qualityPreset === "fast") {
-      steps = sc.recommended_max_steps && baseSteps <= 10 ? baseSteps : Math.max(4, Math.round(baseSteps * 0.65));
+      steps = Math.max(minS, Math.min(baseSteps, Math.round(baseSteps * 0.78)));
     } else if (state.qualityPreset === "hd") {
-      const targetHd = Math.min(50, Math.round(baseSteps * 1.45));
-      steps = sc.recommended_max_steps ? Math.min(Number(sc.recommended_max_steps), targetHd) : targetHd;
+      steps = Math.min(maxS, Math.max(baseSteps, Math.round(baseSteps * 1.30)));
     }
     $("stepsSlider").value = steps;
     $("stepsVal").textContent = String(steps);
@@ -1083,6 +1316,10 @@
     $("cfgVal").textContent = Number(sc.default_cfg).toFixed(1);
     updateParamSummary();
     updateNegPromptLabel();
+    renderPromptGuard();
+    if (opts && opts.userTriggered && minS === maxS && state.qualityPreset !== "balanced") {
+      toast(`当前模型 [${sc.title}] 使用官方锁定 ${baseSteps} 步最优表，已保持 ${baseSteps} 步防出崩坏图。`, "info", 3600);
+    }
   }
 
   function isKnownPresetNegative(val) {
@@ -1131,6 +1368,11 @@
     updateNegPromptLabel();
     updateCivitaiGuideBanner();
     updateEditCompatibilityBanner();
+    populateCuratedLoras(state.curatedLoras || []);
+    renderMagicTags();
+    if (state.editIntent && ["img2img", "inpaint", "edit"].includes(state.activeTab)) {
+      applyEditIntent(state.editIntent, { switchMode: false });
+    }
     renderPromptGuard();
   }
 
@@ -1182,16 +1424,20 @@
   const PRIMARY_SCENARIO_ORDER = [
     "qwen-image-21-turbo-uncensored",
     "moss-image-sft-turbo",
-    "noctq-v4-qwen-image-21",
-    "pornmaster-moss-turbo-v3",
-    "cyberrealistic-xl-nsfw",
+    "semireal-illustrious-25d",
     "illustrious-xl-uncensored",
+    "z-image-turbo",
+    "cyberrealistic-xl-nsfw",
   ];
 
   function splitScenariosByTier() {
     const primary = [];
     const legacy = [];
     state.scenarios.forEach((sc) => {
+      if (sc.tier === "retired") {
+        if (sc.id === state.selectedScenarioId) legacy.push(sc);
+        return;
+      }
       if (sc.tier === "legacy") legacy.push(sc);
       else primary.push(sc);
     });
@@ -1214,7 +1460,8 @@
       list.forEach((sc) => {
         const opt = document.createElement("option");
         opt.value = sc.id;
-        opt.textContent = `${sc.title}${sc.recommended ? " ★" : ""} — ${sc.subtitle}`;
+        opt.textContent = `${sc.title}${sc.recommended ? " ★" : ""}`;
+        opt.title = sc.subtitle || "";
         og.appendChild(opt);
       });
       sel.appendChild(og);
@@ -1315,7 +1562,7 @@
       let modeText = a.offload_label || (a.recommended_offload ? "CPU 卸载（省显存）" : "全显存驻留（高速）");
       if (policy === "gpu") modeText = "强制全显存驻留（高速）";
       else if (policy === "cpu_offload") modeText = "强制 CPU 卸载（省显存）";
-      $("vramHint").textContent = `硬件预算核算：${gpu} 净可用 ${a.usable_gib} GiB · 当前模型预计 ${a.estimated_gib} GiB · ${a.label} · ${modeText}`;
+      $("vramHint").textContent = `硬件预算核算：${gpu} 净可用 ${a.usable_gib} GiB · 峰值预算 ${a.estimated_gib} GiB（含推理缓存）· ${a.label} · ${modeText}`;
     } catch (_e) {
       $("vramHint").textContent = `预计占用 ${sc.estimated_vram_gib} GiB`;
     }
@@ -1933,6 +2180,30 @@
       await patchItem({ tags: $("gdTagsInput").value });
       toast("标签已保存。", "ok", 2000);
     };
+    const syncQuickTagButtons = () => {
+      const curTags = ($("gdTagsInput").value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const set = new Set(curTags);
+      document.querySelectorAll("#gdQuickTagsRow .gd-qtag").forEach((btn) => {
+        const tg = btn.dataset.tag || "";
+        btn.classList.toggle("primary", set.has(tg));
+        btn.classList.toggle("ghost", !set.has(tg));
+      });
+    };
+    syncQuickTagButtons();
+    document.querySelectorAll("#gdQuickTagsRow .gd-qtag").forEach((btn) => {
+      btn.onclick = async () => {
+        const tg = btn.dataset.tag || "";
+        if (!tg) return;
+        const curTags = ($("gdTagsInput").value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+        const idx = curTags.indexOf(tg);
+        if (idx >= 0) curTags.splice(idx, 1);
+        else curTags.push(tg);
+        $("gdTagsInput").value = curTags.join(", ");
+        syncQuickTagButtons();
+        await patchItem({ tags: $("gdTagsInput").value });
+        toast(idx >= 0 ? `已移除标签「${tg}」` : `已打标「${tg}」`, "ok", 1800);
+      };
+    });
     $("gdFavCheck").onchange = () => patchItem({ favorite: $("gdFavCheck").checked });
     $("gdNsfwCheck").onchange = () => patchItem({ is_nsfw: $("gdNsfwCheck").checked });
     $("gdCopyPromptBtn").onclick = () => {
@@ -2104,18 +2375,38 @@
   function populateCuratedLoras(list) {
     state.curatedLoras = Array.isArray(list) ? list : [];
     const sel = $("curatedLoraSelect");
+    const quickBar = $("curatedLoraQuickBar");
     if (!sel) return;
+    const sc = getActiveRuntimeScenario() || getSelectedScenario();
+    const curFamily = String((sc && sc.family) || "").toLowerCase();
+    const supportsLora = !sc || !sc.capabilities || sc.capabilities.lora !== false;
     sel.innerHTML = "";
     const ph = document.createElement("option");
     ph.value = "";
-    ph.textContent = "选择精选免 Key NSFW / 姿势 LoRA...";
+    ph.textContent = "选择精选免 Key 姿势 / 风格 LoRA...";
     sel.appendChild(ph);
+    let matchedCount = 0;
     state.curatedLoras.forEach((item, idx) => {
+      const fams = Array.isArray(item.families) && item.families.length
+        ? item.families.map((f) => String(f).toLowerCase())
+        : [String(item.family || "").toLowerCase()].filter(Boolean);
+      if (curFamily && fams.length && !fams.includes(curFamily)) return;
+      matchedCount += 1;
       const opt = document.createElement("option");
       opt.value = String(idx);
       opt.textContent = `${item.title} (推荐权重 ${item.weight})`;
       sel.appendChild(opt);
     });
+    if (matchedCount === 0) {
+      ph.textContent = curFamily ? `当前模型族 (${curFamily}) 暂无精选预设，可点右上角自定义 LoRA` : "暂无精选 LoRA";
+    }
+    const addBtn = $("btnAddCuratedLora");
+    if (addBtn) {
+      addBtn.disabled = matchedCount === 0;
+      addBtn.classList.toggle("primary", matchedCount > 0);
+      addBtn.classList.toggle("ghost", matchedCount === 0);
+    }
+    if (quickBar) quickBar.classList.toggle("hidden", !supportsLora);
   }
 
   // ==================== 部署与生图操作 ====================
@@ -2231,6 +2522,13 @@
             }
           } else if (it.action === "clear_negative" && $("negPromptInput")) {
             $("negPromptInput").value = "";
+          } else if (it.action === "expand_ahegao_safe" && it.payload && it.payload.needle && it.payload.replacement) {
+            $("promptInput").value = $("promptInput").value.split(it.payload.needle).join(it.payload.replacement);
+          } else if (it.action === "fix_illustrious_nan_combo") {
+            if ($("samplerSelect")) $("samplerSelect").value = (it.payload && it.payload.sampler) || "euler_a";
+            if ($("schedulerSelect")) $("schedulerSelect").value = (it.payload && it.payload.scheduler) || "beta";
+          } else if (it.action === "fix_param_preset" && it.payload) {
+            applyGuardAction("fix_param_preset", it.payload, { quiet: true });
           }
         });
         updateNegPromptLabel();
@@ -2257,6 +2555,7 @@
       cfg_scale: parseFloat($("cfgSlider").value || "1.0"),
       sampler: $("samplerSelect").value,
       scheduler: $("schedulerSelect") ? $("schedulerSelect").value : "",
+      clip_skip: (curSc && curSc.clip_skip != null) ? Number(curSc.clip_skip) : null,
       seed: parseInt($("seedInput").value || "-1", 10),
       batch_count: parseInt($("batchSlider").value || "1", 10),
       strength: parseFloat($("strengthSlider").value || "0.75"),
@@ -2455,6 +2754,7 @@
           negative_prompt: negEl ? negEl.value : "",
           scenario_id: targetScId,
           mode: state.activeTab,
+          edit_intent: ["img2img", "inpaint", "edit"].includes(state.activeTab) ? (state.editIntent || "") : "",
           style: ($("optStyleSelect") && $("optStyleSelect").value) || "auto",
           shot: ($("optShotSelect") && $("optShotSelect").value) || "auto",
           single_frame: Boolean(!$("optSingleFrameCheck") || $("optSingleFrameCheck").checked),
@@ -2593,12 +2893,12 @@
 
     // 滑块与傻瓜质量预设联动
     document.querySelectorAll("#qualityPresets .ratio-btn[data-quality]").forEach((btn) => {
-      btn.onclick = () => applyQualityPreset(btn.dataset.quality);
+      btn.onclick = () => applyQualityPreset(btn.dataset.quality, { userTriggered: true });
     });
     $("widthSlider").oninput = (e) => setSize(parseInt(e.target.value, 10), parseInt($("heightSlider").value, 10));
     $("heightSlider").oninput = (e) => setSize(parseInt($("widthSlider").value, 10), parseInt(e.target.value, 10));
-    $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); };
-    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); schedulePromptGuard(120); };
+    $("stepsSlider").oninput = (e) => { $("stepsVal").textContent = e.target.value; updateParamSummary(); renderPromptGuard(); };
+    $("cfgSlider").oninput = (e) => { $("cfgVal").textContent = Number(e.target.value).toFixed(1); updateParamSummary(); updateNegPromptLabel(); renderPromptGuard(); };
     if ($("samplerSelect")) $("samplerSelect").onchange = () => renderPromptGuard();
     if ($("schedulerSelect")) $("schedulerSelect").onchange = () => renderPromptGuard();
     $("batchSlider").oninput = (e) => { $("batchVal").textContent = `${e.target.value} 张`; };
@@ -2882,6 +3182,30 @@
       state.maskPainter.eraser = !state.maskPainter.eraser;
       $("btnMaskEraser").textContent = `橡皮擦: ${state.maskPainter.eraser ? "开" : "关"}`;
     };
+    if ($("btnMaskToolBrush")) $("btnMaskToolBrush").onclick = () => setMaskToolUI("brush");
+    if ($("btnMaskToolEllipse")) $("btnMaskToolEllipse").onclick = () => setMaskToolUI("ellipse");
+    if ($("btnMaskToolRect")) $("btnMaskToolRect").onclick = () => setMaskToolUI("rect");
+    if ($("btnMaskInvert")) {
+      $("btnMaskInvert").onclick = () => {
+        if (!state.maskPainter || !state.maskPainter.hasImage) return toast("请先上传底图并绘制/框选区域。", "warn", 2200);
+        state.maskPainter.invertMask(true);
+        toast("已反转蒙版选区（白色为重绘区）。", "ok", 2200);
+      };
+    }
+    document.querySelectorAll("#editIntentPills .intent-pill").forEach((btn) => {
+      btn.onclick = () => applyEditIntent(btn.dataset.intent || "", { switchMode: true });
+    });
+    const advDrawer = $("advancedParamsDrawer");
+    if (advDrawer && typeof advDrawer.addEventListener === "function") {
+      const syncAdv = () => {
+        const hint = $("advancedDrawerHint");
+        if (hint) hint.textContent = advDrawer.open ? "点击收起" : "点击展开";
+        const sum = typeof advDrawer.querySelector === "function" ? advDrawer.querySelector("summary") : null;
+        if (sum && typeof sum.setAttribute === "function") sum.setAttribute("aria-expanded", advDrawer.open ? "true" : "false");
+      };
+      advDrawer.addEventListener("toggle", syncAdv);
+      syncAdv();
+    }
     if ($("btnMaskUndo")) $("btnMaskUndo").onclick = () => state.maskPainter && state.maskPainter.undo();
     if ($("btnMaskRedo")) $("btnMaskRedo").onclick = () => state.maskPainter && state.maskPainter.redo();
     if ($("inpaintBlurSlider")) {
@@ -2959,6 +3283,8 @@
     }
     $("btnClearMask").onclick = () => {
       state.pretintMaskB64 = null;
+      if ($("inpaintDilateSlider")) { $("inpaintDilateSlider").value = "4"; if ($("inpaintDilateVal")) $("inpaintDilateVal").textContent = "4px"; }
+      if ($("inpaintBlurSlider")) { $("inpaintBlurSlider").value = "10"; if ($("inpaintBlurVal")) $("inpaintBlurVal").textContent = "10px"; }
       if (state.maskPainter) state.maskPainter.clearMask();
     };
     if ($("btnRestoreOrigImg")) {
@@ -2967,6 +3293,8 @@
         state.initImageDataUrl = state.origInitImageDataUrl;
         state.initImageB64 = state.origInitImageB64;
         state.pretintMaskB64 = null;
+        if ($("inpaintDilateSlider")) { $("inpaintDilateSlider").value = "4"; if ($("inpaintDilateVal")) $("inpaintDilateVal").textContent = "4px"; }
+        if ($("inpaintBlurSlider")) { $("inpaintBlurSlider").value = "10"; if ($("inpaintBlurVal")) $("inpaintBlurVal").textContent = "10px"; }
         if ($("initImgPreview")) $("initImgPreview").src = state.origInitImageDataUrl;
         if (state.maskPainter && typeof state.maskPainter.loadDataUrl === "function") {
           await state.maskPainter.loadDataUrl(state.origInitImageDataUrl);
@@ -3022,6 +3350,9 @@
             $("strengthSlider").value = String(recStr);
             if ($("strengthVal")) $("strengthVal").textContent = Number(recStr).toFixed(2);
           }
+          // Avoid double dilation/feathering halo on already-tightened pre-tint masks
+          if ($("inpaintDilateSlider")) { $("inpaintDilateSlider").value = "0"; if ($("inpaintDilateVal")) $("inpaintDilateVal").textContent = "0px"; }
+          if ($("inpaintBlurSlider")) { $("inpaintBlurSlider").value = "2"; if ($("inpaintBlurVal")) $("inpaintBlurVal").textContent = "2px"; }
           setPretintUiState(
             true,
             `✓ 已自动抠出 ${res.matched_pixels} 像素并调好重绘幅度 ${Number(recStr).toFixed(2)}。可直接点右上角「开始生成图像」；如需重选颜色，直接再点一次预览即可（始终基于原图重算）。`
@@ -3153,13 +3484,23 @@
         const item = (state.curatedLoras || [])[idx];
         if (!item) return toast("请先在下拉框选择一个精选 LoRA。", "warn", 2400);
         addLoraRow(item.name, item.weight, item.url || "");
-        const negEl = $("negPromptInput");
-        if (item.recommended_negative && negEl && !negEl.value.includes("hair ornament")) {
-          negEl.value = negEl.value.trim()
-            ? `${negEl.value.trim()}, ${item.recommended_negative}`
-            : item.recommended_negative;
-        }
-        toast(`已填入 ${item.title}（权重 ${item.weight}，生图时将自动下载并重启索引）。`, "ok", 3600);
+        const mergeTokens = (el, rawAddition) => {
+          if (!el || !rawAddition) return;
+          const existing = el.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          const seen = new Set(existing.map((s) => s.toLowerCase()));
+          const additions = String(rawAddition).split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          for (const tok of additions) {
+            const key = tok.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              existing.push(tok);
+            }
+          }
+          el.value = existing.join(", ");
+        };
+        mergeTokens($("promptInput"), item.trigger_tags || "");
+        mergeTokens($("negPromptInput"), item.recommended_negative || "");
+        toast(`已填入 ${item.title}（权重 ${item.weight}，已自动补充触发词与防污染负向词）。`, "ok", 3600);
       };
     }
     $("btnRefreshAccounts").onclick = () => refreshAccounts(true);

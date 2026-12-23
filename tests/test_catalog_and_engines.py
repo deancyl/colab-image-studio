@@ -127,11 +127,8 @@ class TestCatalogAndEngines(unittest.TestCase):
         self.assertIsNotNone(m)
         import ast
         payload = json.loads(ast.literal_eval(m.group(1)))
-        pm = re.search(r"<sd_cpp_extra_args>(.*?)</sd_cpp_extra_args>", payload["prompt"])
-        self.assertIsNotNone(pm)
-        extra = json.loads(pm.group(1))
-        self.assertEqual(extra["sample_params"]["sample_steps"], 8)
-        self.assertEqual(extra["sample_params"]["guidance"]["txt_cfg"], 1.0)
+        self.assertEqual(payload["sample_params"]["sample_steps"], 8)
+        self.assertEqual(payload["sample_params"]["guidance"]["txt_cfg"], 1.0)
 
         rm_src = (Path(__file__).resolve().parent.parent / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
         self.assertIn("tempfile.TemporaryDirectory(ignore_cleanup_errors=True)", rm_src)

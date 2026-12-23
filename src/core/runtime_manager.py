@@ -7,6 +7,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import json
+import math
 import random
 import secrets
 import tempfile
@@ -32,6 +33,7 @@ try:
         validate_custom_model_source,
     )
     from .storage_utils import append_bounded_log, atomic_write_json, safe_read_json
+    from .prompt_guard import apply_safe_ahegao_expansion
 except (ImportError, ValueError):
     from core.bridge_adapter import is_transport_error  # type: ignore
     from core.engine_base import GenerateRequest, GeneratedImage  # type: ignore
@@ -48,6 +50,7 @@ except (ImportError, ValueError):
         validate_custom_model_source,
     )
     from core.storage_utils import append_bounded_log, atomic_write_json, safe_read_json  # type: ignore
+    from core.prompt_guard import apply_safe_ahegao_expansion  # type: ignore
 
 DEFAULT_PREBUILT_RELEASE_URL_TEMPLATE = (
     "https://github.com/deancyl/colab-image-studio/releases/download/prebuilt-sdcpp/sd-cpp-sm{arch}.tar.gz"
@@ -245,56 +248,73 @@ def build_lora_ensure_script(loras: List[Any], *, port: int = 8088) -> str:
                     shutil.copyfileobj(r, f, length=1024 * 1024)
                 tmp.replace(dst)
                 downloaded.append(dst.name)
+        refreshed = False
         restarted = True
         log_tail = ""
         if downloaded:
             restarted = False
-            print("NEEDS_RESTART", downloaded, flush=True)
-            pid, cmd, env = None, None, None
-            proc_root = Path("/proc")
-            if proc_root.is_dir():
-                for pdir in proc_root.iterdir():
-                    if not pdir.name.isdigit():
-                        continue
-                    try:
-                        raw_cmd = (pdir / "cmdline").read_bytes()
-                        parts = [x.decode("utf-8", errors="surrogateescape") for x in raw_cmd.split(b"\\x00") if x]
-                        if parts and any(Path(tok).name == "sd-server" for tok in parts[:2]):
-                            pid, cmd = pdir.name, parts
-                            try:
-                                raw_env = (pdir / "environ").read_bytes()
-                                env = {{}}
-                                for entry in raw_env.split(b"\\x00"):
-                                    if b"=" in entry:
-                                        k, v = entry.split(b"=", 1)
-                                        env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
-                            except Exception:
-                                env = dict(os.environ)
-                            break
-                    except Exception:
-                        continue
-            if pid and cmd:
-                subprocess.run(["kill", pid])
-                for _ in range(10):
-                    if not Path(f"/proc/{{pid}}").exists():
-                        break
-                    time.sleep(0.5)
-                log_f = open("/content/colab_image_studio/sd_server.log", "a")
-                subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
-                for _ in range(45):
-                    time.sleep(2)
-                    try:
-                        with urllib.request.urlopen("http://127.0.0.1:{safe_port}/v1/models", timeout=3) as hr:
-                            if hr.status == 200:
-                                restarted = True
+            try:
+                refresh_req = urllib.request.Request(
+                    "http://127.0.0.1:{safe_port}/sdcpp/v1/models/refresh",
+                    data=b"{{}}",
+                    headers={{"Content-Type": "application/json"}},
+                    method="POST",
+                )
+                with urllib.request.urlopen(refresh_req, timeout=15) as rr:
+                    raw_rb = rr.read().decode("utf-8", errors="replace")
+                    if rr.status == 200 and '"error"' not in raw_rb.lower():
+                        refreshed = True
+                        restarted = True
+                        print("LORA_HOT_REFRESHED", downloaded, flush=True)
+            except Exception as exc:
+                print("LORA_REFRESH_FALLBACK", str(exc)[:160], flush=True)
+            if not refreshed:
+                print("NEEDS_RESTART", downloaded, flush=True)
+                pid, cmd, env = None, None, None
+                proc_root = Path("/proc")
+                if proc_root.is_dir():
+                    for pdir in proc_root.iterdir():
+                        if not pdir.name.isdigit():
+                            continue
+                        try:
+                            raw_cmd = (pdir / "cmdline").read_bytes()
+                            parts = [x.decode("utf-8", errors="surrogateescape") for x in raw_cmd.split(b"\\x00") if x]
+                            if parts and any(Path(tok).name == "sd-server" for tok in parts[:2]):
+                                pid, cmd = pdir.name, parts
+                                try:
+                                    raw_env = (pdir / "environ").read_bytes()
+                                    env = {{}}
+                                    for entry in raw_env.split(b"\\x00"):
+                                        if b"=" in entry:
+                                            k, v = entry.split(b"=", 1)
+                                            env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
+                                except Exception:
+                                    env = dict(os.environ)
                                 break
-                    except Exception:
-                        pass
-            if not restarted:
-                lp = Path("/content/colab_image_studio/sd_server.log")
-                if lp.is_file():
-                    log_tail = "\\n".join(lp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
-        print("LORA_ENSURE_RESULT:" + json.dumps({{"ok": bool(restarted), "downloaded": downloaded, "restarted": bool(restarted), "log_tail": log_tail}}, ensure_ascii=False))
+                        except Exception:
+                            continue
+                if pid and cmd:
+                    subprocess.run(["kill", pid])
+                    for _ in range(10):
+                        if not Path(f"/proc/{{pid}}").exists():
+                            break
+                        time.sleep(0.5)
+                    log_f = open("/content/colab_image_studio/sd_server.log", "a")
+                    subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+                    for _ in range(45):
+                        time.sleep(2)
+                        try:
+                            with urllib.request.urlopen("http://127.0.0.1:{safe_port}/v1/models", timeout=3) as hr:
+                                if hr.status == 200:
+                                    restarted = True
+                                    break
+                        except Exception:
+                            pass
+                if not restarted:
+                    lp = Path("/content/colab_image_studio/sd_server.log")
+                    if lp.is_file():
+                        log_tail = "\\n".join(lp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+        print("LORA_ENSURE_RESULT:" + json.dumps({{"ok": bool(restarted), "downloaded": downloaded, "refreshed": bool(refreshed), "restarted": bool(restarted), "log_tail": log_tail}}, ensure_ascii=False))
     """)
 
 
@@ -1184,15 +1204,39 @@ class RuntimeManager:
                                 timeout_sec=300,
                             )
                             lout = str(lr.get("stdout") or "")
-                            if "NEEDS_RESTART" in lout:
+                            linfo = _extract_marked_json(lout, "LORA_ENSURE_RESULT:")
+                            if linfo and linfo.get("refreshed"):
+                                self.append_log("已下载新 LoRA 并热刷新 sd-server 索引（免重启）。")
+                            elif "NEEDS_RESTART" in lout:
                                 self.append_log("已下载新 LoRA 并完成 sd-server 索引重启。")
                         except Exception as exc:
                             self.append_log(f"警告：自动下载 LoRA 失败，将继续尝试生成：{exc}")
+                active_scenario = (self._active_plan.get("scenario") if isinstance(self._active_plan.get("scenario"), dict) else None) or get_scenario(str(st.get("scenario_id") or ""))
+                default_sigmas = str(self._active_plan.get("sigmas") or active_scenario.get("default_sigmas") or "").strip()
+                auto_expand = bool(self.cfg.get("auto_expand_ahegao", True))
                 for idx in range(count):
                     cur_req = GenerateRequest(**req.__dict__)
                     if cur_req.seed >= 0 and idx > 0:
                         cur_req.seed = cur_req.seed + idx
                     send_req = GenerateRequest(**cur_req.__dict__)
+                    expanded_prompt, did_expand = apply_safe_ahegao_expansion(
+                        send_req.prompt, active_scenario, enabled=auto_expand
+                    )
+                    if did_expand:
+                        send_req.prompt = expanded_prompt
+                        self.append_log("已自动安全展开「阿黑颜」以防中文模型误涂黑（可在配置中关闭 auto_expand_ahegao）。")
+                    if (
+                        send_req.mode == "inpaint"
+                        and not default_sigmas
+                        and int(send_req.steps) <= 10
+                        and round(int(send_req.steps) * float(send_req.strength)) < 7
+                    ):
+                        bumped = min(12, math.ceil(7 / max(float(send_req.strength), 0.3)))
+                        if bumped > int(send_req.steps):
+                            self.append_log(
+                                f"局部重绘有效步数过低（{send_req.steps}×{send_req.strength:.2f}），已自动补齐总步数至 {bumped}（仅非固定 sigmas 模型）。"
+                            )
+                            send_req.steps = bumped
                     crop_meta: Optional[Dict[str, Any]] = None
                     if cur_req.mode == "inpaint" and cur_req.init_image_b64 and cur_req.mask_image_b64:
                         dpx = max(0, int(getattr(cur_req, "mask_dilate_px", 4)))
@@ -1297,13 +1341,22 @@ class RuntimeManager:
 
                     actual_steps = info.get("actual_steps")
                     ec_skipped = info.get("easycache_skipped")
-                    if isinstance(actual_steps, int) and cur_req.mode in {"txt2img", "img2img", "inpaint", "edit"} and actual_steps != int(cur_req.steps):
-                        warn_msg = f"检测到服务端实际步数({actual_steps})与请求步数({cur_req.steps})不一致，请检查引擎参数映射！"
-                        self.append_log(warn_msg, level="warn")
-                        with self._lock:
-                            tel = dict(self._state.get("telemetry") or {})
-                            tel["last_warning"] = warn_msg
-                            self._state["telemetry"] = tel
+                    if isinstance(actual_steps, int) and cur_req.mode in {"txt2img", "img2img", "inpaint", "edit"}:
+                        if cur_req.mode in {"img2img", "inpaint"}:
+                            expected_steps = max(1, round(int(send_req.steps) * float(send_req.strength)))
+                            steps_mismatch = abs(actual_steps - expected_steps) > 1
+                        else:
+                            expected_steps = int(send_req.steps)
+                            steps_mismatch = actual_steps != expected_steps
+                        if steps_mismatch:
+                            warn_msg = (
+                                f"检测到服务端实际步数({actual_steps})与期望步数({expected_steps}，请求 {send_req.steps})不一致，请检查引擎参数映射！"
+                            )
+                            self.append_log(warn_msg, level="warn")
+                            with self._lock:
+                                tel = dict(self._state.get("telemetry") or {})
+                                tel["last_warning"] = warn_msg
+                                self._state["telemetry"] = tel
                     item = GeneratedImage(
                         png_bytes=png_bytes,
                         seed=int(info.get("seed", cur_req.seed)),
