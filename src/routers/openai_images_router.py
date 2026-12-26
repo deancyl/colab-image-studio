@@ -39,7 +39,9 @@ class OpenAIGenerateRequest(BaseModel):
     negative_prompt: str = Field(default="")
     steps: Optional[int] = None
     cfg_scale: Optional[float] = None
-    sampler: str = Field(default="euler")
+    sampler: Optional[str] = Field(default=None)
+    scheduler: Optional[str] = Field(default=None)
+    clip_skip: Optional[int] = Field(default=None)
     seed: int = Field(default=-1)
 
 
@@ -76,7 +78,9 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
         active_sc = get_scenario(active_sid)
         eff_steps = int(body.steps if body.steps is not None else (active_sc.get("default_steps") or 12))
         eff_cfg = float(body.cfg_scale if body.cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
-        eff_sampler = body.sampler if body.sampler and body.sampler != "euler" else str(active_sc.get("default_sampler") or body.sampler or "euler")
+        eff_sampler = body.sampler.strip() if (body.sampler and body.sampler.strip()) else str(active_sc.get("default_sampler") or "euler")
+        eff_scheduler = str(body.scheduler or "").strip()
+        eff_clip_skip = body.clip_skip if body.clip_skip is not None else active_sc.get("clip_skip")
         w, h = _parse_size(body.size)
         eff_cache = str(st.get("cache_mode") if (st.get("ready") and "cache_mode" in st) else (active_sc.get("cache_mode") or ""))
         risk_report = analyze_prompt_risks(
@@ -101,6 +105,8 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
             steps=eff_steps,
             cfg_scale=eff_cfg,
             sampler=eff_sampler,
+            scheduler=eff_scheduler,
+            clip_skip=eff_clip_skip,
             seed=body.seed,
             batch_count=body.n,
             mode="txt2img",
@@ -140,6 +146,8 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
         steps: Optional[int] = Form(default=None),
         cfg_scale: Optional[float] = Form(default=None),
         sampler: Optional[str] = Form(default=None),
+        scheduler: Optional[str] = Form(default=None),
+        clip_skip: Optional[int] = Form(default=None),
         seed: int = Form(default=-1),
     ) -> Dict[str, Any]:
         img_raw = await image.read()
@@ -167,7 +175,9 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
             )
         eff_steps = int(steps if steps is not None else (active_sc.get("default_steps") or 12))
         eff_cfg = float(cfg_scale if cfg_scale is not None else (active_sc.get("default_cfg") if active_sc.get("default_cfg") is not None else 1.0))
-        eff_sampler = str(sampler or active_sc.get("default_sampler") or "euler")
+        eff_sampler = sampler.strip() if (sampler and sampler.strip()) else str(active_sc.get("default_sampler") or "euler")
+        eff_scheduler = str(scheduler or "").strip()
+        eff_clip_skip = clip_skip if clip_skip is not None else active_sc.get("clip_skip")
         w, h = _parse_size(size)
         eff_cache = str(st.get("cache_mode") if (st.get("ready") and "cache_mode" in st) else (active_sc.get("cache_mode") or ""))
         risk_report = analyze_prompt_risks(
@@ -192,6 +202,8 @@ def build_openai_images_router(*, runtime_mgr: Any, gallery: Any) -> APIRouter:
             steps=eff_steps,
             cfg_scale=eff_cfg,
             sampler=eff_sampler,
+            scheduler=eff_scheduler,
+            clip_skip=eff_clip_skip,
             seed=seed,
             strength=strength,
             batch_count=max(1, min(int(n), 4)),

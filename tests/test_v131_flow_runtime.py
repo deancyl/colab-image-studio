@@ -70,8 +70,8 @@ class _FakeColabAdapter:
 class TestCatalogCalibrationAndDiffusers(unittest.TestCase):
     def test_catalog_invariants_and_calibrations(self) -> None:
         self.assertEqual(SCENARIO_PRESETS[0]["id"], "moss-image-sft-turbo")
-        self.assertEqual(len(SCENARIO_PRESETS), 13)
-        self.assertEqual(len(list_scenarios(include_retired=False)), 11)
+        self.assertEqual(len(SCENARIO_PRESETS), 14)
+        self.assertEqual(len(list_scenarios(include_retired=False)), 12)
         self.assertEqual(get_scenario("moss-image-edit")["tier"], "retired")
         self.assertEqual(get_scenario("qwen-image-edit")["tier"], "retired")
 

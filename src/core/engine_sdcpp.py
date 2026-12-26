@@ -16,6 +16,22 @@ except (ImportError, ValueError):
 ALLOWED_SAMPLERS = frozenset({
     "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "dpm++2m_sde", "dpm++2m_sde_bt", "res_2s", "res_multistep", "er_sde", "ipndm", "lcm", "ddim_trailing", "tcd"
 })
+ALLOWED_ATTN_TYPES = frozenset({
+    "auto", "flash", "int8", "sage", "sage1", "sage2", "sage3", "off,diffusion=flash"
+})
+_REF_ANCHOR_RE = None
+
+
+def _has_ref_image_anchor(text: str) -> bool:
+    import re as _re
+    global _REF_ANCHOR_RE
+    if _REF_ANCHOR_RE is None:
+        _REF_ANCHOR_RE = _re.compile(r"(?:图\s*1|参考图\s*1?|原图|image\s*1|img\s*1)", _re.IGNORECASE)
+    return bool(_REF_ANCHOR_RE.search(text or ""))
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
 
 
 def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> List[str]:
@@ -39,7 +55,10 @@ def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> L
         if plan.get("llm_vision_path"):
             args.extend(["--llm_vision", "{LLM_VISION_PATH}"])
 
-    if plan.get("diffusion_fa", True):
+    raw_attn = str(plan.get("attn_type") or "").strip().lower()
+    if raw_attn in ALLOWED_ATTN_TYPES:
+        args.extend(["--attn-type", raw_attn])
+    elif plan.get("diffusion_fa", True):
         args.extend(["--attn-type", "off,diffusion=flash"])
     if plan.get("offload_to_cpu", False):
         args.append("--offload-to-cpu")
@@ -57,6 +76,12 @@ def build_sdcpp_cli_args(plan: Dict[str, Any], *, server_mode: bool = True) -> L
         fs_str = str(int(fs_val)) if abs(fs_val - round(fs_val)) < 1e-6 else f"{fs_val:g}"
         args.extend(["--flow-shift", fs_str])
     cache_mode = str(plan.get("cache_mode") or "").strip().lower()
+    est_steps = plan.get("default_steps")
+    if est_steps is None and isinstance(plan.get("scenario"), dict):
+        est_steps = plan["scenario"].get("default_steps")
+    if cache_mode == "taylorseer" and est_steps is not None and int(est_steps) < 16:
+        # Never enable TaylorSeer caching on distilled/turbo low-step schedules.
+        cache_mode = ""
     if cache_mode:
         args.extend(["--cache-mode", cache_mode])
         cache_opt = str(plan.get("cache_option") or "").strip()
@@ -81,6 +106,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "tokenizer_path": bool(spec.get("tokenizer_repo") or spec.get("tokenizer_url")),
             "llm_vision_path": bool(spec.get("llm_vision_repo") or spec.get("llm_vision_url")),
             "diffusion_fa": bool(plan.get("diffusion_fa", True)),
+            "attn_type": plan.get("attn_type") or "",
             "offload_to_cpu": bool(plan.get("offload_to_cpu", False)),
             "lora_dir": True,
             "scheduler": plan.get("scheduler") or "",
@@ -88,6 +114,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "flow_shift": plan.get("flow_shift"),
             "cache_mode": plan.get("cache_mode") or "",
             "cache_option": plan.get("cache_option") or "",
+            "default_steps": plan.get("default_steps") if plan.get("default_steps") is not None else spec.get("default_steps"),
         }, server_mode=True)
         plan_with_cli = dict(plan)
         plan_with_cli["_sd_server_cli_template"] = cli_template
@@ -495,6 +522,19 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                     if not model_path or not Path(model_path).is_file():
                         raise RuntimeError("未找到可用的主模型权重文件")
 
+                    def _probe_sdcpp_capabilities(bin_path):
+                        caps = {{"supports_attn_type": False, "supports_cache_mode": False, "supports_taylorseer": False}}
+                        try:
+                            pr = subprocess.run([str(bin_path), "--help"], capture_output=True, timeout=10, env=_cuda_env())
+                            htxt = ((pr.stdout or b"") + b"\\n" + (pr.stderr or b"")).decode("utf-8", errors="replace").lower()
+                            caps["supports_attn_type"] = "--attn-type" in htxt
+                            caps["supports_cache_mode"] = "--cache-mode" in htxt
+                            caps["supports_taylorseer"] = "taylorseer" in htxt
+                        except Exception:
+                            pass
+                        return caps
+
+                    bin_caps = _probe_sdcpp_capabilities(sd_server)
                     port = int(CFG.get("sd_server_port") or 8088)
                     tpl_args = list(CFG.get("_sd_server_cli_template") or [])
                     repl_map = {{
@@ -506,9 +546,32 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
                         "{{LORA_DIR}}": str(loras_dir),
                     }}
                     cmd = [str(sd_server)]
+                    skip_cache_opt = False
                     idx_a = 0
                     while idx_a < len(tpl_args):
                         tok = tpl_args[idx_a]
+                        if tok == "--attn-type" and idx_a + 1 < len(tpl_args):
+                            if bin_caps.get("supports_attn_type"):
+                                cmd.extend([tok, tpl_args[idx_a + 1]])
+                            else:
+                                print("[WARN] sd-server binary does not support --attn-type; skipping flag safely", flush=True)
+                            idx_a += 2
+                            continue
+                        if tok == "--cache-mode" and idx_a + 1 < len(tpl_args):
+                            cm_val = str(tpl_args[idx_a + 1] or "").strip().lower()
+                            if bin_caps.get("supports_cache_mode") and (cm_val != "taylorseer" or bin_caps.get("supports_taylorseer")):
+                                cmd.extend([tok, tpl_args[idx_a + 1]])
+                                skip_cache_opt = False
+                            else:
+                                print(f"[WARN] sd-server binary does not support --cache-mode {{cm_val}}; skipping flag safely", flush=True)
+                                skip_cache_opt = True
+                            idx_a += 2
+                            continue
+                        if tok == "--cache-option" and idx_a + 1 < len(tpl_args):
+                            if not skip_cache_opt:
+                                cmd.extend([tok, tpl_args[idx_a + 1]])
+                            idx_a += 2
+                            continue
                         if idx_a + 1 < len(tpl_args) and tpl_args[idx_a + 1] in repl_map:
                             val = repl_map[tpl_args[idx_a + 1]]
                             if val:
@@ -605,6 +668,16 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
         mask_b64 = self._strip_b64_prefix(req.mask_image_b64)
         pose_ref_b64 = self._strip_b64_prefix(getattr(req, "pose_ref_image_b64", None))
         prompt_text = req.prompt
+        eff_seed = int(req.seed)
+        if req.mode == "edit" and init_b64 and _family in {"qwen-image-2.1", "qwen-image", "qwen"}:
+            # Explicit reference-slot anchor helps Qwen-Image-2.1 edit instructions replace backgrounds faithfully.
+            if not _has_ref_image_anchor(prompt_text):
+                prefix = "基于图1进行编辑：" if _has_cjk(prompt_text) else "Edit based on image 1: "
+                prompt_text = f"{prefix}{prompt_text.strip()}"
+            # Decorrelate explicit non-negative seed in edit mode to avoid latent self-reinforcement / oversaturation
+            # when editing an image generated with the exact same txt2img seed.
+            if eff_seed >= 0:
+                eff_seed = (eff_seed + 7919) % 2147483647
 
         # Deduplicated structured LoRA array — works across ALL modes on /sdcpp/v1/img_gen.
         structured_loras: List[Dict[str, Any]] = []
@@ -645,7 +718,7 @@ class StableDiffusionCppEngine(ImageEngineAdapter):
             "negative_prompt": req.negative_prompt or "",
             "width": req_w,
             "height": req_h,
-            "seed": int(req.seed),
+            "seed": eff_seed,
             "output_format": "png",
             "sample_params": sample_params,
         }

@@ -183,24 +183,35 @@ def _apply_scheduler(pipe, sampler: str, scheduler: str = ""):
         HeunDiscreteScheduler,
         LCMScheduler,
     )
+    def _build_sched(cls, cfg_dict, **kwargs):
+        try:
+            return cls.from_config(cfg_dict, **kwargs)
+        except TypeError:
+            safe_kw = {k: v for k, v in kwargs.items() if k != "use_beta_sigmas"}
+            return cls.from_config(cfg_dict, **safe_kw)
+
     cfg = dict(BASE_SCHED_CFG)
+    use_beta = (sched == "beta")
     use_karras = (sched == "karras") if sched else True
     if key == "euler_a":
-        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(cfg)
+        pipe.scheduler = _build_sched(EulerAncestralDiscreteScheduler, cfg, use_beta_sigmas=True) if use_beta else EulerAncestralDiscreteScheduler.from_config(cfg)
     elif key == "euler":
-        pipe.scheduler = EulerDiscreteScheduler.from_config(cfg, use_karras_sigmas=(sched == "karras")) if sched == "karras" else EulerDiscreteScheduler.from_config(cfg)
+        if use_beta:
+            pipe.scheduler = _build_sched(EulerDiscreteScheduler, cfg, use_beta_sigmas=True)
+        elif sched == "karras":
+            pipe.scheduler = EulerDiscreteScheduler.from_config(cfg, use_karras_sigmas=True)
+        else:
+            pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
     elif key in ("dpm++2m", "dpm++2mv2"):
-        pipe.scheduler = (
-            DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=True, algorithm_type="dpmsolver++")
-            if use_karras
-            else DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=False, algorithm_type="dpmsolver++")
-        )
+        if use_beta:
+            pipe.scheduler = _build_sched(DPMSolverMultistepScheduler, cfg, use_beta_sigmas=True, use_karras_sigmas=False, algorithm_type="dpmsolver++")
+        else:
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(cfg, use_karras_sigmas=use_karras, algorithm_type="dpmsolver++")
     elif key in ("dpm++2s_a", "dpm2"):
-        pipe.scheduler = (
-            DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=True)
-            if use_karras
-            else DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=False)
-        )
+        if use_beta:
+            pipe.scheduler = _build_sched(DPMSolverSinglestepScheduler, cfg, use_beta_sigmas=True, use_karras_sigmas=False)
+        else:
+            pipe.scheduler = DPMSolverSinglestepScheduler.from_config(cfg, use_karras_sigmas=use_karras)
     elif key == "heun":
         pipe.scheduler = HeunDiscreteScheduler.from_config(cfg)
     elif key == "ddim_trailing":

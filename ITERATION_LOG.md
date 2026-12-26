@@ -1,5 +1,13 @@
 # Iteration Log — Colab Image Studio
 
+## v1.3.3 (2026-12-27)
+
+- **全 Phase 落地：P0 生图止血 + 协议校准 + WebUI 全量易用性优化 + Phase 3 SOTA 实测接入**：
+  - **后端引擎与 Flow 修复**（`engine_sdcpp.py` / `engine_base.py` / `engine_comfy_diffusers.py` / `prompt_optimizer.py` / `openai_images_router.py`）：`Qwen-Image-2.1` `edit` 自动补齐 `图1` 锚点并做显式非负 `seed` 偏移（`+7919`）；`_probe_sdcpp_capabilities()` 安全探测透传 `--attn-type` 与 `--cache-mode taylorseer`（`steps >= 16`）；`sanitize_lora_filename()` 放行 `.gguf`；Diffusers 补齐 `scheduler="beta"`；Flow 离线编译器移除裸词 `写着` 修复招牌误判海报、新增 `_NEUTRAL_EN_TONE_MAP` 修复英文 SDXL 非人像肤质词、精简 MOSS 提示词 `-56%`；OpenAI 路由补齐 `scheduler`/`clip_skip` 透传与 `sampler=None` 默认。
+  - **模型目录、LoRA 与 Bleed**（`model_catalog.py` / `image_edit_utils.py` / `studio_router.py` / `llm_sidecar_manager.py`）：校准实测显存（9.5/8.1/6.6 GiB）、MOSS `8/10/12` 步档位、消歧「不支持指令改图（支持图生图/重绘）」徽章；接入免 Key `MOSS-Image-NSFW-Uncensored-LoRA`（GGUF, Apache-2.0, 70.9 MiB）；新增 `bleed_px`/`mask_bleed_px`（默认 8px，0–32）；接入实验模型 **`FLUX.3 Image Klein (5.6B)`**（5.91 GiB, `offload_to_cpu=True`）与快启副卡 **`Huihui-Qwen3.5-9B-abliterated (Q4_K_M, 5.24 GiB)`**。
+  - **WebUI 与版本同步**（`index.html` / `styles.css` / `app.js` / `main.py` / `README.md`）：Toast 右下角+首屏静默、Free/Pro 隔离文案一致、1280 顶栏单行 `42px`、`.btn` 防竖排、局部重绘 `#pretintDetails` 折叠+Bleed 控件、画廊标签保存不掉行、3 步引导、Keep Clause 胶囊、画廊「重绘」直达、副卡不可用禁用 4 下拉框、内联 SVG favicon；`APP_VERSION = "1.3.3"` / `?v=1.3.3`。
+- **验证**：`node --check` & `py_compile` PASS；全量单测 **`169/169 PASS`**（新增 `test_v133_engine_and_prompt.py` / `test_v133_catalog_and_bleed.py` / `test_v133_webui_ux.py`）；`18799` 隔离 Edge E2E 双分辨率全 6 页签零报错/零 404；4 路 Free Colab T4 云端闭环盲审：`Qwen2.1 edit` 换海边日落 **`1.5 → 9.5/10`**、`Z-Image` 街拍「霓虹咖啡」 **`5.8 → 9.2/10`**、`MOSS` 10 步同 seed **`3.5 → 8.2/10`**、`FLUX.3 Image Klein` **`9.0/10`**（`5.66 GiB` / `74.21s`）；收尾运行时与 `18799` 全部归零。
+
 ## v1.3.2 (2026-12-24)
 
 - **Flow 离线止血 + Free/Pro 分组常显修复 + 内置双卡无审查 LLM 导演（`Qwen4-35B-A3B Unbound v1.2`）**：

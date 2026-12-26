@@ -311,7 +311,7 @@ console.log(JSON.stringify({{ whiteAfterRect, whiteAfterInvert, whiteAfterUndo, 
         css = (ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8-sig")
         self.assertIn('id="strengthSlider" min="0.05" max="1.0" step="0.01"', html)
         self.assertIn('id="advancedDrawerHint"', html)
-        self.assertIn("top: 56px; bottom: auto;", css)
+        self.assertIn("bottom: 18px; top: auto;", css)
         self.assertIn(".more-scenarios-drawer .sub-drawer-body", css)
 
     def test_pretint_v3_erosion_disconnect_hole_fill_and_anti_halo(self) -> None:
@@ -361,8 +361,8 @@ console.log(JSON.stringify({{ whiteAfterRect, whiteAfterInvert, whiteAfterUndo, 
         dr, dg, _db = out.getpixel((70, 120))
         self.assertGreater(dr, dg + 40)
 
-    def test_catalog_all_13_preset_safety_invariants(self) -> None:
-        self.assertEqual(len(SCENARIO_PRESETS), 13)
+    def test_catalog_all_14_preset_safety_invariants(self) -> None:
+        self.assertEqual(len(SCENARIO_PRESETS), 14)
         for sc in SCENARIO_PRESETS:
             sid = sc["id"]
             min_s = int(sc["recommended_min_steps"])

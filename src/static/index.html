@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.3.2" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Ccircle cx='11' cy='12' r='3.5' fill='%23fff'/%3E%3Cpath d='M4 26l9-9 5 5 4-4 6 8z' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.3" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -13,7 +14,7 @@
       <div class="brand-dot" id="statusDot"></div>
       <div class="brand-text">
         <h1>Colab Image Studio</h1>
-        <span class="version-tag">SD WebUI 风格</span>
+        <span class="version-tag nav-secondary-tag">SD WebUI 风格</span>
       </div>
     </div>
 
@@ -85,7 +86,7 @@
           <div class="card-head">
             <label for="promptInput" id="promptLangLabel">正向提示词 (Prompt · 无审查直通)</label>
             <div class="inline-actions">
-              <button class="btn xs primary" id="btnOptimizePrompt" type="button" title="按当前模型一键扩写为高质量单幅提示词（离线可用，可接入无审查 LLM）">🪄 一键优化提示词</button>
+              <button class="btn xs primary" id="btnOptimizePrompt" type="button" title="一键优化：只对当前这句话做一次性离线扩写，立即写回输入框，可撤销。想要每次出图时自动按模型润色，请用下方「Flow 智能扩写」开关">🪄 一键优化提示词</button>
               <button class="btn xs warn hidden" id="btnUndoOptimize" type="button" title="撤销优化并恢复原句">↩ 还原原句</button>
               <button class="btn xs ghost" id="btnToggleOptOptions" type="button" title="选择画风、景别与防崩选项">⚙ 优化选项</button>
               <button class="btn xs ghost" id="btnToggleTags" type="button">✨ 快捷标签</button>
@@ -137,7 +138,14 @@
           </div>
           <div id="optNoteBar" class="opt-note hidden"></div>
 
+          <div class="muted-text prompt-role-hint">💡「一键优化」= 立刻改写输入框并可撤销；「Flow 智能扩写」= 每次出图时自动在送模前润色，不改你的原文。</div>
           <textarea id="promptInput" rows="3" placeholder="描述你想画的画面，例如：阳光洒在窗台上的少女，电影级光影，超高细节，自然肤质..."></textarea>
+          <div id="keepClauseBar" class="keep-clause-bar hidden">
+            <span class="muted-text">保持不变：</span>
+            <button class="btn xs ghost" type="button" data-keep="保持面部不变">保持面部不变</button>
+            <button class="btn xs ghost" type="button" data-keep="保持姿态构图">保持姿态构图</button>
+            <button class="btn xs ghost" type="button" data-keep="保持光影背景">保持光影背景</button>
+          </div>
 
           <!-- Flow 智能扩写透明开关与预览条（LLM 导演为主 + 离线防坑兜底） -->
           <div id="flowEnhanceBar" class="flow-enhance-bar">
@@ -222,69 +230,76 @@
             </div>
             <img id="initImgPreview" class="init-preview hidden" alt="参考底图" />
             <div id="maskCanvasWrap" class="mask-wrap hidden">
-              <div class="mask-toolbar">
-                <span>涂抹或框选要重绘的区域（白色区域将被重新绘制，建议椭圆框紧贴脸部防扫衣领）</span>
+              <div class="mask-toolbar mask-toolbar-compact" title="涂抹或框选要重绘的区域（白色区域将被重新绘制，建议椭圆框紧贴脸部防扫衣领）">
                 <div class="inline-actions">
                   <div class="mask-tool-group">
                     <button class="btn xs primary" id="btnMaskToolBrush" type="button" title="自由画笔">🖌️ 画笔</button>
-                    <button class="btn xs ghost" id="btnMaskToolEllipse" type="button" title="拖拽椭圆精准框脸（不扫衣领）">⭕ 椭圆框选</button>
-                    <button class="btn xs ghost" id="btnMaskToolRect" type="button" title="拖拽矩形框选局部">▭ 矩形框选</button>
+                    <button class="btn xs ghost" id="btnMaskToolEllipse" type="button" title="拖拽椭圆精准框脸（不扫衣领）">⭕ 椭圆</button>
+                    <button class="btn xs ghost" id="btnMaskToolRect" type="button" title="拖拽矩形框选局部">▭ 矩形</button>
                   </div>
                   <label class="mini-slider">笔刷 <input type="range" id="brushSize" min="8" max="96" value="32" /></label>
-                  <button class="btn xs ghost" id="btnMaskEraser" type="button">橡皮擦: 关</button>
+                  <button class="btn xs ghost" id="btnMaskEraser" type="button">橡皮:关</button>
                   <button class="btn xs ghost" id="btnMaskInvert" type="button" title="反转选区：先框住原脸/主体，再反选重绘全身或背景">⇄ 反选</button>
-                  <button class="btn xs ghost" id="btnMaskUndo" type="button" title="Ctrl+Z" disabled>撤销</button>
-                  <button class="btn xs ghost" id="btnMaskRedo" type="button" title="Ctrl+Shift+Z" disabled>重做</button>
-                  <button class="btn xs ghost" id="btnMaskZoom" type="button">放大涂抹</button>
-                  <button class="btn xs ghost" id="btnClearMask" type="button">清空涂抹</button>
+                  <button class="btn xs ghost" id="btnMaskUndo" type="button" title="撤销 Ctrl+Z" disabled>撤销</button>
+                  <button class="btn xs ghost" id="btnMaskRedo" type="button" title="重做 Ctrl+Shift+Z" disabled>重做</button>
+                  <button class="btn xs ghost" id="btnMaskZoom" type="button">放大</button>
+                  <button class="btn xs ghost" id="btnClearMask" type="button">清空</button>
                 </div>
               </div>
-              <div class="mask-toolbar inpaint-opts-bar mt-8">
+              <div class="mask-toolbar inpaint-opts-bar">
                 <label class="inline-check" title="只裁切蒙版周围区域重绘后再羽化贴回原图，细节更清晰且不易错位">
                   <input type="checkbox" id="chkInpaintOnlyMasked" checked />
-                  <span>仅重绘蒙版区域（防错位·推荐）</span>
+                  <span>仅重绘蒙版区</span>
                 </label>
                 <div class="inline-actions">
                   <label class="mini-slider" title="蒙版边缘柔和过渡，消除硬接缝">羽化 <input type="range" id="inpaintBlurSlider" min="0" max="24" value="10" /> <span id="inpaintBlurVal">10px</span></label>
                   <label class="mini-slider" title="略微向外扩展选区，避免残留原轮廓边">扩张 <input type="range" id="inpaintDilateSlider" min="0" max="16" value="4" /> <span id="inpaintDilateVal">4px</span></label>
+                  <label class="inline-check bleed-ctrl" title="边缘自动外扩（Bleed，默认 8px），进一步消除硬接缝">
+                    <input type="checkbox" id="chkInpaintBleed" checked />
+                    <span>外扩</span>
+                    <input type="number" id="inpaintBleedPx" min="0" max="64" step="1" value="8" class="bleed-input" />
+                    <span>px</span>
+                  </label>
                 </div>
               </div>
-              <div id="inpaintHintBar" class="opt-note hidden mt-8" role="status" aria-live="polite">
+              <div id="inpaintHintBar" class="opt-note hidden" role="status" aria-live="polite">
                 <span id="inpaintHintText"></span>
                 <button class="btn xs primary hidden" id="btnApplyInpaintStrength" type="button">设为推荐幅度</button>
                 <button class="btn xs ghost hidden" id="btnInpaintSwitchEdit" type="button">切到指令改图</button>
               </div>
-              <div id="pretintBar" class="mask-toolbar mt-8">
-                <span>🎨 一键衣服/物品换色（自动抠图）</span>
-                <div class="inline-actions">
-                  <select id="pretintSrcColor" title="原色">
-                    <option value="green">原色: 绿</option>
-                    <option value="blue">原色: 蓝</option>
-                    <option value="red">原色: 红</option>
-                    <option value="purple">原色: 紫</option>
-                    <option value="yellow">原色: 黄</option>
-                    <option value="pink">原色: 粉</option>
-                  </select>
-                  <select id="pretintDstColor" title="目标色">
-                    <option value="burgundy">→ 酒红</option>
-                    <option value="red">→ 正红</option>
-                    <option value="emerald">→ 翠绿</option>
-                    <option value="blue">→ 宝石蓝</option>
-                    <option value="purple">→ 紫色</option>
-                    <option value="pink">→ 粉色</option>
-                    <option value="gold">→ 金色</option>
-                    <option value="black">→ 黑色</option>
-                  </select>
-                  <select id="pretintRoi" title="区域范围">
-                    <option value="waist_to_hem">裙/下装</option>
-                    <option value="upper">上装</option>
-                    <option value="full">全图</option>
-                  </select>
-                  <button class="btn xs primary" id="btnAutoPretint" type="button">一键换色预览</button>
-                  <button class="btn xs ghost hidden" id="btnRestoreOrigImg" type="button">↩ 还原原图</button>
+              <details id="pretintDetails" class="pretint-drawer">
+                <summary>🎨 一键衣服/物品换色（自动抠图）</summary>
+                <div id="pretintBar" class="mask-toolbar pretint-bar-inner">
+                  <div class="inline-actions">
+                    <select id="pretintSrcColor" title="原色">
+                      <option value="green">原色: 绿</option>
+                      <option value="blue">原色: 蓝</option>
+                      <option value="red">原色: 红</option>
+                      <option value="purple">原色: 紫</option>
+                      <option value="yellow">原色: 黄</option>
+                      <option value="pink">原色: 粉</option>
+                    </select>
+                    <select id="pretintDstColor" title="目标色">
+                      <option value="burgundy">→ 酒红</option>
+                      <option value="red">→ 正红</option>
+                      <option value="emerald">→ 翠绿</option>
+                      <option value="blue">→ 宝石蓝</option>
+                      <option value="purple">→ 紫色</option>
+                      <option value="pink">→ 粉色</option>
+                      <option value="gold">→ 金色</option>
+                      <option value="black">→ 黑色</option>
+                    </select>
+                    <select id="pretintRoi" title="区域范围">
+                      <option value="waist_to_hem">裙/下装</option>
+                      <option value="upper">上装</option>
+                      <option value="full">全图</option>
+                    </select>
+                    <button class="btn xs primary" id="btnAutoPretint" type="button">一键换色预览</button>
+                    <button class="btn xs ghost hidden" id="btnRestoreOrigImg" type="button">↩ 还原原图</button>
+                  </div>
                 </div>
-              </div>
-              <div id="pretintStatusBar" class="opt-note hidden mt-8" role="status" aria-live="polite"></div>
+              </details>
+              <div id="pretintStatusBar" class="opt-note hidden" role="status" aria-live="polite"></div>
               <div class="canvas-stage" id="mainCanvasStage">
                 <canvas id="baseCanvas"></canvas>
                 <canvas id="maskCanvas"></canvas>
@@ -426,6 +441,10 @@
               <div class="empty-icon">🖼️</div>
               <p>生成结果将实时展示在这里</p>
               <span class="muted-text">提示：先点右上角「一键启动 GPU」，就绪后即可随时出图</span>
+              <ol class="quick-steps" id="quickStartSteps">
+                <li><b>1</b> 选模型</li><li class="arrow">→</li><li><b>2</b> 启 GPU</li><li class="arrow">→</li><li><b>3</b> 输词出图</li>
+              </ol>
+              <div class="muted-text" id="lockStepsHint"></div>
             </div>
             <div class="stage-loading hidden" id="stageLoading">
               <div class="spinner"></div>
@@ -663,7 +682,7 @@
             </div>
             <div class="field">
               <label>Free/Pro 严格隔离</label>
-              <div class="muted-text" style="padding-top:7px;">免费模式仅展示并允许 Free 账号，杜绝误扣 Pro CCU</div>
+              <div class="muted-text" style="padding-top:7px;">Free 与 Pro 分组展示；当前模式下另一组已锁定禁用，切换模式才可勾选，杜绝误扣 Pro CCU</div>
             </div>
           </div>
 
@@ -903,9 +922,9 @@
       <div class="gd-preview"><img id="gdImg" alt="详情预览" /></div>
       <div class="gd-info">
         <div class="gd-meta" id="gdMeta"></div>
-        <label class="opt-field">
+        <label class="opt-field opt-field-col">
           <span>自定义标签（逗号分隔）</span>
-          <div class="inline-actions">
+          <div class="inline-actions nowrap">
             <input id="gdTagsInput" type="text" placeholder="例如：人像, 精选, 海报" />
             <button class="btn xs primary" id="gdSaveTagsBtn" type="button">保存</button>
           </div>
@@ -1011,8 +1030,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.3.2"></script>
-  <script src="/static/poster_overlay.js?v=1.3.2"></script>
-  <script src="/static/app.js?v=1.3.2"></script>
+  <script src="/static/canvas_mask.js?v=1.3.3"></script>
+  <script src="/static/poster_overlay.js?v=1.3.3"></script>
+  <script src="/static/app.js?v=1.3.3"></script>
 </body>
 </html>

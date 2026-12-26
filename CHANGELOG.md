@@ -4,6 +4,50 @@
 
 ---
 
+## v1.3.3 (2026-12-27)
+
+> 本版一次性完成 **Phase 1 P0 止血 + Phase 2 协议/体验全量优化 + Phase 3 引擎能力探测与 SOTA 接入**，全面修复了实测抓出的三大生图翻车问题（`Qwen-Image-2.1` 换背景 0% 替换、街拍招牌被误判电影海报、`MOSS Turbo` 10 步双头崩坏）与 10 项 WebUI 易用性痛点，并实测上线 **`FLUX.3 Image Klein (5.6B)`** 与 **`Huihui-Qwen3.5-9B-abliterated`** 快启副卡。
+> 经全量单测 **`169/169 PASS`**、`1280×800` & `1440×900` 真实 Edge E2E（Console / PageError / Network 4xx-5xx 全 `0`）与 4 路免费 Colab T4 真机云端闭环盲审验证（临时节点零残留）。
+
+### 小白能直接感知的变化
+- **三大生图“翻车”彻底根治（云端真机前后盲审实证）**：
+  - **`Qwen-Image-2.1 Turbo` 指令换背景**：修复前要求“换海边日落背景”实际 **0% 替换** 且整图过饱和锐化（**`1.5/10`**）；修复后同图同种子 **`9.5/10`（+7.5）**，背景 100% 换成真实海边日落与晚霞反光，人物五官/姿势/咖啡杯高度保持；
+  - **`Z-Image-Turbo` 街拍招牌**：修复前带引号的店招 `「霓虹咖啡」` 被误判成电影海报，天空被强行 P 上 4 个金色大字（**`5.8/10`**）；修复后 **`9.2/10`（+3.4）**，外滩雨夜街景自然，「霓虹咖啡」四字零错字；
+  - **`MOSS-Image Turbo` 10 步出图**：修复前超长离线词在 10 步诱发连体双头崩坏（**`3.5/10`**）；瘦身 `-56%` 后同种子 **`8.2/10`（+4.7）**，单头表情与战衣五指清晰分离。
+- **WebUI 顺手度大幅提升（零遮挡、零折行、首屏更好懂）**：
+  - 提示弹窗（Toast）移至右下角且首屏加载不再弹阻塞提示，再也不会挡住「开始生成图像」和「启动/重新装载模型」；
+  - `1280×800` 顶栏导航压回单行（`42px`），按钮不再竖排折行（「清除」），画廊详情弹窗自定义标签「保存」不再掉行；
+  - 局部重绘工具栏更紧凑、预染色条默认折叠，打开页签就能在首屏看到画布，并新增默认开启的 **边缘自动外扩（Bleed `8px`）** 降低接缝；
+  - 文生图空态舞台新增 **「3 步极速出图指南」**，理清「一键优化」与「Flow 智能扩写」区别；改图/图生图新增对标 Google Flow 的 **Keep Clause 快捷胶囊**（保持面部/姿态/光影背景一键防漂移）；画廊卡片补齐「重绘」直达按钮；
+  - 同步 Free/Pro 双组隔离说明文案与模型卡片徽章（「不支持指令改图（支持图生图/重绘）」），并按实测校准显存标称值（Qwen2.1 `9.5 GiB` / MOSS `8.1 GiB` / Z-Image `6.6 GiB`）；消除 `/favicon.ico` 404。
+- **新模型与免 Key 生态扩展**：
+  - 新增实验槽位 **`FLUX.3 Image Klein (5.6B)`**（总权重 `5.91 GiB`）：免费 T4 真机首测仅占 **`5.66 GiB`** 显存、1024² 16 步 **`74.21s`**，盲审 **`9.0/10`**；
+  - 为 `MOSS-Image Turbo` 接入免 Civitai Key 的 **`MOSS-Image-NSFW-Uncensored-LoRA`** 精选预设（支持 `.gguf` LoRA 直连），并将步数档位拉开为 `8 / 10 / 12`；
+  - LLM 副卡新增快启选项 **`Huihui-Qwen3.5-9B-abliterated (Q4_K_M, 5.24 GiB)`**（保留 `Qwen4-35B-A3B Unbound` 为默认主力）。
+
+### 技术细节
+- **引擎修复与安全探测（`src/core/engine_sdcpp.py` / `engine_base.py` / `engine_comfy_diffusers.py`）**：
+  - `Qwen-Image-2.1` `edit` 模式自动补齐 `基于图1进行编辑：` / `Edit based on image 1: ` 参考图锚点，并对显式非负 `seed` 做确定性去相关偏移 `(seed + 7919) % 2147483647`（`seed=-1` 保持随机），根除 8 步蒸馏 Flow Matching 潜空间自强化过饱和；
+  - 部署前通过 `_probe_sdcpp_capabilities()` 探测 `sd-server --help`，仅在二进制明确支持时才透传 `--attn-type` 与非蒸馏长步数（`steps >= 16`）`--cache-mode taylorseer`，旧二进制自动安全剥离防崩溃；
+  - `sanitize_lora_filename()` 放行 `.gguf` 后缀（保留路径穿越拦截与无后缀默认补 `.safetensors`）；
+  - Diffusers `_apply_scheduler()` 补齐 `scheduler == "beta"`（`use_beta_sigmas=True` + 旧版 `TypeError` 降级兼容）。
+- **Flow 离线编译器与 API 协议（`src/core/prompt_optimizer.py` / `routers/openai_images_router.py` / `routers/studio_router.py` / `core/image_edit_utils.py`）**：
+  - 移除 `_POSTER_RE` 误匹配的裸词 `写着`，新增 `_SIGNBOARD_SCENE_RE` / `_is_poster_intent()` 区分招牌文字与海报主标题；
+  - 新增 `_NEUTRAL_EN_TONE_MAP` 与 `_resolve_en_prefix()`，消除英文 SDXL 在 `animal` / `object_scene` / `poster` 非人像意图下误注肤质词；
+  - 精简 `moss-image-sft-turbo` 离线编译冗余堆砌句式（测试句 `483 → 214` 字，`-56%`）；
+  - `openai_images_router.py` 补齐 `generations` / `edits` 的 `scheduler`、`clip_skip` 透传，`sampler` 默认改为 `None` 修复显式 `"euler"` 被静默覆写；
+  - `image_edit_utils.py` 新增 `bleed_px`（`0–32`，羽化前 `MaxFilter` 膨胀前景白区）与 `apply_mask_bleed_b64()`，`studio_router.py` 接入可选 `mask_bleed_px`（默认 `8`）。
+- **模型目录与 LLM 副卡（`src/core/model_catalog.py` / `llm_sidecar_manager.py`）**：
+  - 校准实测显存与 MOSS `8/10/12` 步档位，消歧 `mommy-mia` / `illustrious` / `moss` 能力徽章；
+  - `CURATED_LORAS` 新增 HF 实测核验的 `axiomofmind/Moss-image-nsfw-uncensored-lora-GGUF`（Apache-2.0，70.9 MiB，trigger `moss_xvstyle`）；
+  - 接入 `flux3-image-klein`（`tier="legacy"`、`offload_to_cpu=True`、`leejet/flux-3-image-klein-GGUF` `flux3-image-klein-Q4_K.gguf` + `unsloth/Qwen3-VL-4B-Instruct-GGUF` `Q4_K_M` + `flux2-vae.safetensors`，共 `5.91 GiB`）；`primary` 槽位仍保持 6 卡；
+  - `SIDECAR_MODELS` 新增 `qwen35_9b_abliterated`（`mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF`，`Q4_K_M` `5.24 GiB`）。
+- **WebUI 与测试（`src/static/index.html` / `styles.css` / `app.js` / `tests/`）**：
+  - Toast 定位改右下角并首屏静默；`@media (max-width: 1360px)` 顶栏单行不折行；`.btn` 增加 `white-space: nowrap; flex-shrink: 0;`；`#pretintDetails` 默认折叠并集成 `#chkInpaintBleed` / `#inpaintBleedPx`；新增 `#quickStartSteps`、Keep Clause 胶囊、画廊「重绘」直达、LLM 副卡不可用同步禁用 4 下拉框、内联 SVG favicon；
+  - 新增 `tests/test_v133_engine_and_prompt.py`、`tests/test_v133_catalog_and_bleed.py`、`tests/test_v133_webui_ux.py`，同步 `test_v130_intent_and_ui.py` 预设总数 `13 → 14` 与 `APP_VERSION = "1.3.3"` / `?v=1.3.3`；全量单测 **`169/169 PASS`**。
+
+---
+
 ## v1.3.2 (2026-12-24)
 
 > 本版彻底解决「离线正则误伤成人/非打斗动词（如把 `抽插` 改写成挥拳打架）」「WebUI 找不到/勾不到 Pro 账号」「没有真正语义理解大脑」三大核心痛点：上线 **Free/Pro 账号池分组常显与独立勾选**、**离线防坑层彻底瘦身（去误伤 + 去站桩锁 + 去 CFG 1.0 否定词垃圾）**，并打通 **单窗口内置第 2 张 Colab 副卡（`Qwen4-35B-A3B Unbound v1.2`）+ 本机 `18795` 网关 + 外部无审查 API** 三源统一 LLM 导演。

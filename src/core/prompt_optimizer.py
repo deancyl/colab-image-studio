@@ -188,7 +188,21 @@ _HELMET_EXPLICIT_RE = re.compile(r"(戴头盔|戴着头盔|金属头套|蒙面|�
 _LIMB_EXPLICIT_RE = re.compile(r"(双手|左手|右手|手臂|五指|双腿|双脚|脚踝|跪在|躺着|站立|hands|legs|feet)", re.IGNORECASE)
 _RESTRAINED_RE = re.compile(r"(凌辱|缠绕|触手|压制|捆绑|怪兽|restrained|tentacle|pinned)", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_POSTER_RE = re.compile(r"(海报|宣传单|封面|排版|主视觉|电影海报|活动海报|poster|typography|key visual|写着)", re.IGNORECASE)
+_POSTER_RE = re.compile(r"(海报|宣传单|封面|排版|主视觉|电影海报|活动海报|poster|typography|key visual)", re.IGNORECASE)
+_SIGNBOARD_SCENE_RE = re.compile(
+    r"(招牌|店招|路牌|霓虹招牌|灯牌|门头|霓虹灯牌|街拍|外滩|街景|街道|小巷|橱窗|便利店|咖啡店|咖啡馆|"
+    r"\b(?:signboard|neon sign|street sign|shop sign|storefront|billboard)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_poster_intent(raw: str, *, text_free_poster: bool = False) -> bool:
+    if text_free_poster:
+        return True
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    return bool(_POSTER_RE.search(text))
 _LOGO_RE = re.compile(r"(标志|图标|徽标|品牌logo|极简logo|\blogo\b|\bicon\b|\bemblem\b|\bbrand mark\b|\bmonogram\b)", re.IGNORECASE)
 _COMIC_RE = re.compile(r"(四格|多格|分镜|漫画格|连环画|comic panel|4koma|manga page|storyboard)", re.IGNORECASE)
 _NSFW_INTENT_RE = re.compile(
@@ -268,7 +282,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
@@ -424,6 +438,24 @@ _NEUTRAL_ZH_TONE_MAP: Dict[str, str] = {
 }
 
 
+_NEUTRAL_EN_TONE_MAP: Dict[str, str] = {
+    "cyberrealistic-xl-nsfw": "raw photo, photorealistic, dslr, sharp focus, subtle film grain, natural lighting",
+    "semireal-illustrious-25d": "masterpiece, best quality, amazing quality, 2.5d, semi-realistic anime CG, painterly shading, rich lighting",
+}
+_EN_SKIN_TOKEN_RE = re.compile(r"\b(?:natural skin pores|luminous skin|skin texture|85mm f/1\.8)\b", re.IGNORECASE)
+
+
+def _resolve_en_prefix(prof: Dict[str, str], scenario: Dict[str, Any], st_meta: Dict[str, str], *, is_photo: bool, is_human: bool) -> str:
+    if not is_human:
+        sc_id = str(scenario.get("id") or "").strip().lower()
+        if sc_id in _NEUTRAL_EN_TONE_MAP:
+            return _NEUTRAL_EN_TONE_MAP[sc_id]
+        base = prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"])
+        kept = [t.strip() for t in base.split(",") if t.strip() and not _EN_SKIN_TOKEN_RE.search(t)]
+        return ", ".join(kept) if kept else "high quality, detailed, sharp focus, natural lighting"
+    return prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"])
+
+
 def _resolve_zh_tone(prof: Dict[str, str], scenario: Dict[str, Any], *, is_human: bool) -> str:
     if not is_human:
         sc_id = str(scenario.get("id") or "").strip().lower()
@@ -493,14 +525,14 @@ def detect_prompt_intent(
         return "comic"
     if _LOGO_RE.search(text):
         return "logo"
-    if _POSTER_RE.search(text) or text_free_poster:
+    if _is_poster_intent(text, text_free_poster=text_free_poster):
         return "poster"
     if _NSFW_INTENT_RE.search(text):
         return "nsfw"
     has_human = bool(_HUMAN_SUBJECT_RE.search(text))
     if not has_human and _ANIMAL_RE.search(text):
         return "animal"
-    if not has_human and _OBJECT_SCENE_RE.search(text):
+    if not has_human and (_OBJECT_SCENE_RE.search(text) or _SIGNBOARD_SCENE_RE.search(text)):
         return "object_scene"
     if has_human and (_STRIKE_ACTION_RE.search(text) or _RESTRAINED_BIND_RE.search(text) or _CONTACT_ACTION_RE.search(text) or _GENERIC_ACTION_RE.search(text)):
         return "human_action"
@@ -718,7 +750,7 @@ def optimize_offline(
     shot_meta = SHOT_PRESETS.get(str(shot or "auto").strip().lower(), SHOT_PRESETS["auto"])
     notes: List[str] = []
     eff_safety = "sfw" if str(safety_mode or "uncensored").strip().lower() == "sfw" else "uncensored"
-    is_poster = bool(_POSTER_RE.search(raw)) or bool(text_free_poster)
+    is_poster = _is_poster_intent(raw, text_free_poster=bool(text_free_poster))
     warnings = _detect_prompt_warnings(
         raw,
         scenario,
@@ -917,17 +949,18 @@ def optimize_offline(
             }
 
         # 2) Human / action / NSFW / comic / general templates (pure-positive CFG 1.0 hygiene)
+        is_moss_turbo = sc_id.strip().lower() == "moss-image-sft-turbo"
         if single_frame and intent != "comic":
             if eff_style == "photo_real" or (style == "auto" and sc_fam == "flux"):
-                parts.append("单幅完整高清摄影照片，纪实电影级构图")
+                parts.append("单幅高清摄影" if is_moss_turbo else "单幅完整高清摄影照片，纪实电影级构图")
             else:
-                parts.append("单幅完整高清插画，电影级构图")
+                parts.append("单幅高清插画" if is_moss_turbo else "单幅完整高清插画，电影级构图")
             notes.append("纯正面单幅构图")
         if style != "auto" and st_meta["zh_prefix"]:
             parts.append(st_meta["zh_prefix"])
             notes.append(f"画风: {st_meta['label']}")
         elif prof.get("zh_tone"):
-            parts.append(prof["zh_tone"])
+            parts.append("电影级2.5D厚涂插画" if is_moss_turbo else prof["zh_tone"])
             notes.append(prof["label"])
         if shot_meta["zh"]:
             parts.append(shot_meta["zh"])
@@ -949,11 +982,14 @@ def optimize_offline(
                 notes.append("裸肤前置并保留人类面容")
             else:
                 if "奥特曼" in raw:
-                    parts.append(
-                        "画面主角是一位冷白肤色、拥有精致东方成年女性面容与飘逸银白长发的女战士"
-                        "（全身仅一个人类女性头部，清晰露脸，修长成年女性身材曲线），"
-                        "身穿银红配色高光泽贴身战斗紧身衣（胸部对称自然，胸前嵌有发光蓝色能量计时器宝石）"
-                    )
+                    if is_moss_turbo:
+                        parts.append("主角为冷白肤东方成年女性面容银发女战士（单头清晰露脸），银红高光泽紧身战衣（胸部对称自然，胸前蓝光计时器）")
+                    else:
+                        parts.append(
+                            "画面主角是一位冷白肤色、拥有精致东方成年女性面容与飘逸银白长发的女战士"
+                            "（全身仅一个人类女性头部，清晰露脸，修长成年女性身材曲线），"
+                            "身穿银红配色高光泽贴身战斗紧身衣（胸部对称自然，胸前嵌有发光蓝色能量计时器宝石）"
+                        )
                 else:
                     parts.append(
                         "画面主角是一位冷白细腻肤色、拥有精致东方成年女性面容与飘逸长发的女战士"
@@ -971,12 +1007,32 @@ def optimize_offline(
             notes.append("替换裸「女奥特曼」防铁头盔先验引发双头畸变")
         if sanitized_ahegao:
             notes.append("安全展开阿黑颜防黑字污染")
-        parts.append(f"核心画面：{core_raw.rstrip('。.')}")
+        parts.append(f"{core_raw.rstrip('。.')}" if is_moss_turbo else f"核心画面：{core_raw.rstrip('。.')}")
 
         act_clauses, act_notes = _expand_action_physics(raw, lang="zh")
+        if is_moss_turbo:
+            compact_act = []
+            for cl in act_clauses:
+                if "物理击打接触" in cl:
+                    compact_act.append("物理击打接触清晰：重拳砸中脸颊致身体后仰失衡，火花冲击气浪迸溅")
+                elif "非人形生物巨兽" in cl:
+                    compact_act.append("非人形生物巨兽（粗犷兽角、獠牙巨口、暗灰鳞甲、完整躯干利爪）")
+                else:
+                    compact_act.append(cl)
+            act_clauses = compact_act
         parts.extend(act_clauses)
         notes.extend(act_notes)
         expr_clauses, expr_notes = _expand_expression_microdetails(raw, lang="zh")
+        if is_moss_turbo:
+            compact_expr = []
+            for cl in expr_clauses:
+                if "翻白眼" in cl:
+                    compact_expr.append("双眼瞳孔大幅向上翻起露眼白")
+                elif "痛呼" in cl:
+                    compact_expr.append("眉头紧皱，嘴巴明显大张发出痛呼，微汗泛红")
+                else:
+                    compact_expr.append(cl)
+            expr_clauses = compact_expr
         parts.extend(expr_clauses)
         notes.extend(expr_notes)
 
@@ -990,7 +1046,9 @@ def optimize_offline(
             or bool(_NON_STANDING_POSE_RE.search(raw))
         )
         if explicit_limb_pose and is_human_intent and not suppress_standing_lock and not _LIMB_EXPLICIT_RE.search(raw):
-            if _RESTRAINED_RE.search(raw):
+            if is_moss_turbo:
+                parts.append("双手十指自然完整，肢体透视准确")
+            elif _RESTRAINED_RE.search(raw):
                 parts.append(
                     "人物肢体与手脚姿态清晰明确：双臂向两侧自然分开，十指张开受力自然，解剖结构准确，面部潮红微汗、神态生动极富张力"
                 )
@@ -1002,7 +1060,7 @@ def optimize_offline(
         elif suppress_standing_lock:
             notes.append("NSFW/非站姿已跳过站桩锁（保留原姿势与互动）")
 
-        parts.append((st_meta["zh_lighting"] if style != "auto" else "") or prof.get("zh_light") or st_meta["zh_lighting"])
+        parts.append("冷暖戏剧光影锐利通透" if (is_moss_turbo and style == "auto") else ((st_meta["zh_lighting"] if style != "auto" else "") or prof.get("zh_light") or st_meta["zh_lighting"]))
         optimized = "。".join(p.strip("。.") for p in parts if p.strip()) + "。"
         return {
             "engine": "offline",
@@ -1021,13 +1079,13 @@ def optimize_offline(
         notes.append("极简标志英文矢量策略")
         neg = "photorealistic, cluttered background, blurry, low quality, messy sketch, watermark, human, portrait"
     elif intent == "animal":
-        tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+        tags.append(_resolve_en_prefix(prof, scenario, st_meta, is_photo=is_photo, is_human=False))
         tags.append("no humans, animal focus, detailed fur texture, reflective expressive eyes")
         notes.append("动物主体英文策略")
         neg = str(scenario.get("default_negative") or (DEFAULT_SDXL_PHOTO_NEG if is_photo else DEFAULT_SDXL_ANIME_NEG))
         extra_neg.extend(["human", "1girl", "woman", "boy", "man"])
     elif intent == "object_scene":
-        tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+        tags.append(_resolve_en_prefix(prof, scenario, st_meta, is_photo=is_photo, is_human=False))
         tags.append("no humans, scenery, detailed textures, natural atmospheric depth")
         notes.append("场景静物英文策略")
         neg = str(scenario.get("default_negative") or (DEFAULT_SDXL_PHOTO_NEG if is_photo else DEFAULT_SDXL_ANIME_NEG))
@@ -1035,7 +1093,7 @@ def optimize_offline(
         if style != "auto":
             tags.append(st_meta["en_photo"] if is_photo else st_meta["en_anime"])
         else:
-            tags.append(prof.get("en_prefix") or (st_meta["en_photo"] if is_photo else st_meta["en_anime"]))
+            tags.append(_resolve_en_prefix(prof, scenario, st_meta, is_photo=is_photo, is_human=is_human_intent))
         if intent == "poster":
             tags.append("movie poster design, dramatic key visual, balanced layout")
             notes.append("海报英文主视觉策略")
@@ -1444,7 +1502,7 @@ def optimize_prompt(
         sanitized_notes.append("已剥离内联 NEGATIVE PROMPT 段落")
     if sections["has_leading_prompt_label"]:
         sanitized_notes.append("已剥离首行 PROMPT: 标题")
-    is_poster = bool(_POSTER_RE.search(clean_prompt)) or bool(text_free_poster)
+    is_poster = _is_poster_intent(clean_prompt, text_free_poster=bool(text_free_poster))
     warnings = list(dict.fromkeys(extra_warnings + _detect_prompt_warnings(
         clean_prompt,
         scenario,

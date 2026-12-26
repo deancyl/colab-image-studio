@@ -24,7 +24,7 @@ from core.prompt_optimizer import (
 class TestFlowPromptCompiler(unittest.TestCase):
     def test_contract_schema_and_all_11_non_retired_scenarios(self) -> None:
         active = list_scenarios(include_retired=False)
-        self.assertEqual(len(active), 11)
+        self.assertEqual(len(active), 12)
         required_keys = {"prompt", "raw_prompt", "negative_prompt", "applied", "mode", "notes", "reason"}
 
         for sc in active:

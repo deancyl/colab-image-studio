@@ -35,7 +35,7 @@ NON_HUMAN_TOKENS_EN = ("1girl", "adult woman", "adult female", "female face", "b
 class TestFlowPresetsMatrix(unittest.TestCase):
     def setUp(self) -> None:
         self.scenarios = list_scenarios(include_retired=False)
-        self.assertEqual(len(self.scenarios), 11, "Expected 11 non-retired scenarios")
+        self.assertEqual(len(self.scenarios), 12, "Expected 12 non-retired scenarios")
 
     def test_all_11_scenarios_catalog_invariants(self) -> None:
         for sc in self.scenarios:

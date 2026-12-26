@@ -34,6 +34,7 @@ try:
     from ..core.prompt_guard import analyze_prompt_risks
     from ..core.image_edit_utils import (
         EDIT_INTENTS,
+        apply_mask_bleed_b64,
         generate_color_mask_and_pretint,
         recommend_edit_settings,
         recommend_intent_route,
@@ -57,6 +58,7 @@ except (ImportError, ValueError):
     from core.prompt_guard import analyze_prompt_risks  # type: ignore
     from core.image_edit_utils import (  # type: ignore
         EDIT_INTENTS,
+        apply_mask_bleed_b64,
         generate_color_mask_and_pretint,
         recommend_edit_settings,
         recommend_intent_route,
@@ -87,6 +89,7 @@ class GenerateBody(BaseModel):
     init_image_b64: Optional[str] = None
     mask_image_b64: Optional[str] = None
     mask_dilate_px: int = Field(default=4, ge=0, le=24)
+    mask_bleed_px: int = Field(default=8, ge=0, le=32)
     mask_blur_px: int = Field(default=10, ge=0, le=32)
     inpaint_only_masked: bool = Field(default=True)
     inpaint_padding_px: int = Field(default=48, ge=0, le=128)
@@ -746,6 +749,9 @@ def build_studio_router(
                     msg = f"⚠️ 风险提醒：{issue['message']}"
                     gen_warnings.append(issue["message"])
                     runtime_mgr.append_log(msg, level="warn")
+        eff_mask_b64 = body.mask_image_b64
+        if body.mode == "inpaint" and eff_mask_b64 and body.mask_bleed_px > 0:
+            eff_mask_b64 = apply_mask_bleed_b64(eff_mask_b64, bleed_px=body.mask_bleed_px)
         req = GenerateRequest(
             prompt=body.prompt,
             negative_prompt=body.negative_prompt,
@@ -760,7 +766,7 @@ def build_studio_router(
             batch_count=body.batch_count,
             strength=body.strength,
             init_image_b64=body.init_image_b64,
-            mask_image_b64=body.mask_image_b64,
+            mask_image_b64=eff_mask_b64,
             mask_dilate_px=body.mask_dilate_px,
             mask_blur_px=body.mask_blur_px,
             inpaint_only_masked=body.inpaint_only_masked,

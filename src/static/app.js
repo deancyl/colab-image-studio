@@ -1173,6 +1173,9 @@
     if (intent === "local_detail" && state.maskPainter && typeof state.maskPainter.setTool === "function") {
       setMaskToolUI("ellipse");
     }
+    if (intent === "recolor" && $("pretintDetails")) {
+      $("pretintDetails").open = true;
+    }
     updateInpaintHintBar();
   }
 
@@ -1350,6 +1353,8 @@
       $("initImgPreview").classList.toggle("hidden", tab === "inpaint" || !state.initImageDataUrl);
       $("dropPlaceholder").classList.toggle("hidden", Boolean(state.initImageDataUrl));
       $("strengthRow").classList.toggle("hidden", tab === "edit");
+      const keepBar = $("keepClauseBar");
+      if (keepBar) keepBar.classList.toggle("hidden", tab === "txt2img");
       const effSc = getActiveRuntimeScenario();
       const editModelName = effSc && effSc.capabilities && effSc.capabilities.edit
         ? effSc.title
@@ -1555,7 +1560,8 @@
     renderPromptGuard();
   }
 
-  function applyScenarioDefaults(sc) {
+  function applyScenarioDefaults(sc, opts = {}) {
+    const silent = Boolean(opts && opts.silent);
     if (!sc) return;
     setSize(sc.default_width, sc.default_height);
     $("samplerSelect").value = sc.default_sampler;
@@ -1579,7 +1585,9 @@
       }
     }
     updateScenarioMetaUI(sc);
-    if (sc.lock_steps_hint) {
+    const lockEl = $("lockStepsHint");
+    if (lockEl) lockEl.textContent = sc.lock_steps_hint ? `💡 ${sc.lock_steps_hint}` : "";
+    if (sc.lock_steps_hint && !silent) {
       toast(`💡 ${sc.lock_steps_hint}`, "info", 4500);
     }
   }
@@ -1672,10 +1680,12 @@
       sp.textContent = b;
       badges.appendChild(sp);
     });
-    if (sc.capabilities && sc.capabilities.edit === false) {
+    const hasEditBadge = (sc.badges || []).some((b) => String(b).includes("非指令改图"));
+    if (sc.capabilities && sc.capabilities.edit === false && !hasEditBadge) {
       const noEdit = document.createElement("span");
       noEdit.className = "badge warn-cap";
-      noEdit.textContent = "不支持改图";
+      const img2imgOk = sc.capabilities.img2img === true || sc.capabilities.inpaint === true;
+      noEdit.textContent = img2imgOk ? "不支持指令改图（支持图生图/重绘）" : "不支持改图";
       badges.appendChild(noEdit);
     }
     if (sc.prompt_lang === "english_clip") {
@@ -2233,6 +2243,13 @@
       const availWarn = (st && st.builder_available === false) ? "（独立包未探测到 colab-qwen4-gui，请用 18795 或外部 API）" : "";
       txt.textContent = `${(st && st.message) || "副卡待机"}${tps}${idle}${availWarn}`;
     }
+    const sidecarUnavail = Boolean(st && st.builder_available === false);
+    ["llmSidecarModeSelect", "llmSidecarGpuSelect", "llmSidecarModelSelect", "llmSidecarAccountSelect"].forEach((sid) => {
+      const el = $(sid);
+      if (el) el.disabled = sidecarUnavail;
+    });
+    const sidecarBox = $("llmSidecarBox");
+    if (sidecarBox) sidecarBox.style.opacity = sidecarUnavail ? "0.55" : "";
     if (btnStart) {
       btnStart.disabled = (st && st.builder_available === false) || busy;
       btnStart.textContent = ready ? "重新部署副卡" : (busy ? "启动中..." : "启动 LLM 副卡");
@@ -2818,7 +2835,13 @@
       btnPoster.textContent = "叠字";
       btnPoster.onclick = () => window.PosterOverlayStudio && window.PosterOverlayStudio.open(it.url);
 
-      acts.append(btnDetail, btnReuse, btnEdit, btnPoster);
+      const btnInpaint = document.createElement("button");
+      btnInpaint.className = "btn xs ghost";
+      btnInpaint.textContent = "重绘";
+      btnInpaint.title = "发送到局部重绘";
+      btnInpaint.onclick = () => sendImageToTab(it.url, "inpaint", it.id);
+
+      acts.append(btnDetail, btnReuse, btnEdit, btnInpaint, btnPoster);
       meta.append(pRow, sub, acts);
       card.append(media, meta);
       grid.appendChild(card);
@@ -3081,6 +3104,9 @@
         body.inpaint_only_masked = $("chkInpaintOnlyMasked") ? Boolean($("chkInpaintOnlyMasked").checked) : true;
         body.mask_blur_px = $("inpaintBlurSlider") ? parseInt($("inpaintBlurSlider").value || "10", 10) : 10;
         body.mask_dilate_px = $("inpaintDilateSlider") ? parseInt($("inpaintDilateSlider").value || "4", 10) : 4;
+        body.mask_bleed_px = ($("chkInpaintBleed") && $("chkInpaintBleed").checked)
+          ? Math.max(0, Math.min(64, parseInt(($("inpaintBleedPx") && $("inpaintBleedPx").value) || "8", 10) || 0))
+          : 0;
         body.inpaint_padding_px = 48;
       }
     }
@@ -3619,7 +3645,7 @@
 
     populateGpus();
     renderScenarioSelectors();
-    applyScenarioDefaults(getSelectedScenario());
+    applyScenarioDefaults(getSelectedScenario(), { silent: true });
     renderMagicTags();
     renderTelemetry(boot.status || {});
     renderGallery();
@@ -3855,6 +3881,17 @@
       };
     }
     if ($("btnToggleOptOptions")) $("btnToggleOptOptions").onclick = () => $("optOptionsPanel").classList.toggle("hidden");
+    document.querySelectorAll("#keepClauseBar [data-keep]").forEach((chip) => {
+      chip.onclick = () => {
+        const ta = $("promptInput");
+        const clause = chip.dataset.keep || "";
+        if (!ta || !clause || ta.value.includes(clause)) return;
+        const cur = ta.value.trim();
+        ta.value = cur ? `${cur.replace(/[，,;；]+$/, "")}，${clause}` : clause;
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        ta.focus();
+      };
+    });
     $("btnToggleTags").onclick = () => $("magicTagsPanel").classList.toggle("hidden");
     $("promptInput").oninput = () => { hideOptNoteBar(); schedulePromptGuard(120); scheduleFlowPreview(260); };
     if (typeof $("promptInput").addEventListener === "function") {

@@ -461,9 +461,18 @@ def _align32(val: float, lo: int = 256, hi: int = 1536) -> int:
     return max(lo, min(hi, int(round(val / 32.0)) * 32))
 
 
-def soften_mask_image(mask_l: Image.Image, *, dilate_px: int = 0, feather_px: int = 0) -> Image.Image:
-    """Expand and feather a grayscale mask for seamless inpaint compositing."""
+def soften_mask_image(
+    mask_l: Image.Image,
+    *,
+    bleed_px: int = 0,
+    dilate_px: int = 0,
+    feather_px: int = 0,
+) -> Image.Image:
+    """Pre-bleed, expand, and feather a grayscale mask for seamless inpaint compositing."""
     out = mask_l.convert("L")
+    bp = max(0, min(32, int(bleed_px)))
+    if bp > 0:
+        out = out.filter(ImageFilter.MaxFilter(bp * 2 + 1))
     dp = max(0, min(24, int(dilate_px)))
     if dp > 0:
         k = (dp * 2 + 1) if dp >= 1 else 1
@@ -474,12 +483,27 @@ def soften_mask_image(mask_l: Image.Image, *, dilate_px: int = 0, feather_px: in
     return out
 
 
+def apply_mask_bleed_b64(mask_b64: str, *, bleed_px: int = 8) -> str:
+    """Dilate foreground white pixels in a base64 mask by `bleed_px` (0..32) before feathering."""
+    bp = max(0, min(32, int(bleed_px)))
+    raw_b64 = _strip_data_url_b64(mask_b64)
+    if bp <= 0 or not raw_b64:
+        return mask_b64
+    raw = base64.b64decode(raw_b64)
+    with Image.open(io.BytesIO(raw)) as mim:
+        bled = soften_mask_image(mim.convert("L"), bleed_px=bp, dilate_px=0, feather_px=0)
+        buf = io.BytesIO()
+        bled.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def align_inpaint_inputs(
     orig_b64: str,
     mask_b64: str,
     *,
     width: int,
     height: int,
+    bleed_px: int = 0,
     dilate_px: int = 4,
     feather_px: int = 10,
 ) -> Dict[str, Any]:
@@ -495,7 +519,7 @@ def align_inpaint_inputs(
         mask_l = mim.convert("L")
         if mask_l.size != (tw, th):
             mask_l = mask_l.resize((tw, th), Image.Resampling.BILINEAR)
-        mask_soft = soften_mask_image(mask_l, dilate_px=dilate_px, feather_px=feather_px)
+        mask_soft = soften_mask_image(mask_l, bleed_px=bleed_px, dilate_px=dilate_px, feather_px=feather_px)
         bi, bm = io.BytesIO(), io.BytesIO()
         init_rgb.save(bi, format="PNG")
         mask_soft.save(bm, format="PNG")
@@ -514,6 +538,7 @@ def prepare_inpaint_crop(
     padding_px: int = 48,
     min_side: int = 512,
     max_side: int = 1024,
+    bleed_px: int = 0,
     dilate_px: int = 4,
     feather_px: int = 10,
     full_fallback_ratio: float = 0.75,
@@ -532,7 +557,7 @@ def prepare_inpaint_crop(
             mask_l = mask_l.resize((ow, oh), Image.Resampling.BILINEAR)
         if not mask_l.getbbox():
             return None
-        soft_full = soften_mask_image(mask_l, dilate_px=dilate_px, feather_px=feather_px)
+        soft_full = soften_mask_image(mask_l, bleed_px=bleed_px, dilate_px=dilate_px, feather_px=feather_px)
         bbox = soft_full.getbbox()
         if not bbox:
             return None
