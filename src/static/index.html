@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Colab Image Studio</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Ccircle cx='11' cy='12' r='3.5' fill='%23fff'/%3E%3Cpath d='M4 26l9-9 5 5 4-4 6 8z' fill='%23fff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.3.3" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.4" />
 </head>
 <body>
   <!-- 顶部导航栏：类 Stable Diffusion WebUI 清晰分页 + 右侧算力状态胶囊 -->
@@ -760,7 +760,8 @@
                 <div class="field">
                   <label for="llmSourceSelect">导演大脑来源</label>
                   <select id="llmSourceSelect">
-                    <option value="auto">自动优选（副卡就绪 → 外部 API → 离线防坑）</option>
+                    <option value="auto">自动优选（副卡 → 内置 Gemini 网关 → 外部 API → 离线）</option>
+                    <option value="gemini_gateway">内置 Google AI Studio 网关（多 Key 轮询 + 提示词注入）</option>
                     <option value="sidecar">内置第 2 张 Colab 卡（Qwen4 Unbound v1.2）</option>
                     <option value="gateway_18795">复用本机 Colab Qwen4 Studio (18795)</option>
                     <option value="openai_api">外部 / 本地 OpenAI 兼容 API</option>
@@ -816,6 +817,70 @@
                 <div id="llmSidecarNote" class="muted-text mt-8">提示：免 Cloudflare 隧道，直接经 Colab 内核通信（关思考约 2–5 秒/条），空闲自动停机止费。</div>
               </div>
 
+              <!-- 内置 Google AI Studio 网关控制区（多 Key 轮询 + 429 冷却 + 按模型提示词注入） -->
+              <div class="drive-guide-box mt-8" id="geminiGatewayBox">
+                <div class="card-head">
+                  <span class="drive-guide-title">🔑 内置 Google AI Studio 网关（多 Key 轮询 · 提示词注入 · 默认 gemini-3.5-flash-lite）</span>
+                  <div class="inline-actions">
+                    <span id="geminiGwStatusBadge" class="muted-text">待配置 Key</span>
+                    <button class="btn xs ghost" id="btnGeminiGwRefreshModels" type="button">拉取模型</button>
+                  </div>
+                </div>
+                <div class="grid-2 mt-8">
+                  <div class="field">
+                    <label for="geminiGwUpstreamUrl">上游地址（官方默认或自建反代）</label>
+                    <input type="text" id="geminiGwUpstreamUrl" placeholder="https://generativelanguage.googleapis.com" />
+                  </div>
+                  <div class="field">
+                    <label for="geminiGwDefaultModel">默认模型（优先 gemini-3.5-flash-lite）</label>
+                    <input type="text" id="geminiGwDefaultModel" list="promptLlmModelList" placeholder="gemini-3.5-flash-lite" />
+                  </div>
+                </div>
+                <div class="inline-actions mt-8">
+                  <button class="btn xs primary" id="btnGeminiGwSaveConfig" type="button">保存网关地址与模型</button>
+                  <button class="btn xs ghost" id="btnGeminiGwResetOfficial" type="button">恢复官方地址</button>
+                  <span id="geminiGwConfigStatus" class="muted-text"></span>
+                </div>
+                <div class="mt-8">
+                  <label class="muted-text" style="display:block;margin-bottom:4px;">密钥池（支持多个 AI Studio Key 或自建反代伪 Key，429 自动按模型冷却并轮询下一个）</label>
+                  <div class="inline-actions">
+                    <input type="text" id="geminiGwKeyLabel" placeholder="备注（可选）" style="max-width:140px;" />
+                    <input type="password" id="geminiGwKeyInput" placeholder="粘贴 AIza... 或代理伪 Key" style="flex:1;min-width:180px;" />
+                    <button class="btn xs primary" id="btnGeminiGwAddKey" type="button">添加 Key</button>
+                  </div>
+                  <div id="geminiGwKeyList" class="mt-8" style="display:flex;flex-direction:column;gap:4px;"></div>
+                </div>
+                <details class="mt-8" id="geminiGwPromptDetails">
+                  <summary style="cursor:pointer;font-size:12px;">✨ 提示词注入规则（支持按模型或全局 * 注入 NSFW / 生图优化指令）</summary>
+                  <div class="mt-8">
+                    <div class="grid-2">
+                      <div class="field">
+                        <label for="geminiGwRuleModel">目标模型（<code>*</code> 表示全局默认）</label>
+                        <input type="text" id="geminiGwRuleModel" list="promptLlmModelList" value="*" />
+                      </div>
+                      <div class="field">
+                        <label for="geminiGwRuleMode">合并模式</label>
+                        <select id="geminiGwRuleMode">
+                          <option value="prepend">前置注入（prepend）</option>
+                          <option value="append">后置追加（append）</option>
+                          <option value="replace">完全替换（replace）</option>
+                        </select>
+                      </div>
+                    </div>
+                    <label class="check-inline mt-8">
+                      <input type="checkbox" id="geminiGwRuleEnabled" />
+                      启用该注入规则（NSFW / 绘图优化时随 systemInstruction 一并下发）
+                    </label>
+                    <textarea id="geminiGwRuleContent" rows="4" class="mt-8" style="width:100%;" placeholder="填写要注入的系统提示词，例如成年虚构角色无审查忠实扩写、纯正面描述、避免阿黑颜裸词等..."></textarea>
+                    <div class="inline-actions mt-8">
+                      <button class="btn xs ghost" id="btnGeminiGwFillTemplate" type="button">填入 NSFW 绘图优化模板</button>
+                      <button class="btn xs primary" id="btnGeminiGwSaveRule" type="button">保存注入规则</button>
+                      <span id="geminiGwRuleStatus" class="muted-text"></span>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
               <label class="check-inline mt-8">
                 <input type="checkbox" id="promptLlmEnabledCheck" />
                 启用外部/本地 OpenAI 兼容无审查 LLM（含 18795 网关；不可用时自动降级离线防坑）
@@ -824,8 +889,9 @@
                 <span class="muted-text">快捷接入：</span>
                 <button class="btn xs primary" type="button" id="btnProbeLocalLlm">🔍 探测本机 18795 / Ollama</button>
                 <button class="btn xs ghost" type="button" data-llm-preset="http://127.0.0.1:18795/v1" data-llm-model="qwen4-35b-a3b-unbound" data-llm-kind="local">Qwen4 Studio (18795)</button>
-                <button class="btn xs ghost" type="button" data-llm-preset="https://openrouter.ai/api/v1" data-llm-model="cognitivecomputations/dolphin-mistral-24b-venice-edition" data-llm-kind="cloud">OpenRouter (Dolphin Venice)</button>
-                <button class="btn xs ghost" type="button" data-llm-preset="https://api.venice.ai/api/v1" data-llm-model="venice-uncensored" data-llm-kind="cloud">Venice.ai</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://generativelanguage.googleapis.com/v1beta" data-llm-model="gemini-3.5-flash-lite" data-llm-kind="cloud" data-llm-protocol="gemini">Google AI Studio (Gemini 原生)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://openrouter.ai/api/v1" data-llm-model="cognitivecomputations/dolphin-mistral-24b-venice-edition" data-llm-kind="cloud" data-llm-protocol="openai">OpenRouter (Dolphin Venice)</button>
+                <button class="btn xs ghost" type="button" data-llm-preset="https://api.venice.ai/api/v1" data-llm-model="venice-uncensored" data-llm-kind="cloud" data-llm-protocol="openai">Venice.ai</button>
               </div>
               <div class="inline-actions">
                 <span class="muted-text">本地离线：</span>
@@ -835,29 +901,40 @@
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label for="promptLlmBaseUrl">API Base URL（OpenAI 兼容）</label>
-                  <input type="text" id="promptLlmBaseUrl" placeholder="例如 https://openrouter.ai/api/v1 或 http://127.0.0.1:11434/v1" />
+                  <label for="promptLlmBaseUrl">API Base URL（OpenAI 兼容或 Gemini / 自建反代）</label>
+                  <input type="text" id="promptLlmBaseUrl" placeholder="例如 https://generativelanguage.googleapis.com/v1beta 或 http://NAS_IP:8790/v1beta" />
                 </div>
                 <div class="field">
-                  <div class="card-head" style="margin-bottom:2px;">
-                    <label for="promptLlmApiKey">API Key（本地 Ollama/LM Studio 可留空）</label>
-                    <button class="btn xs ghost" id="btnClearPromptLlmKey" type="button">清除</button>
-                  </div>
-                  <input type="password" id="promptLlmApiKey" placeholder="sk-...（仅本地加密/脱敏保存）" />
+                  <label for="promptLlmProtocol">接口协议</label>
+                  <select id="promptLlmProtocol">
+                    <option value="auto">自动识别（推荐）</option>
+                    <option value="gemini">Google AI Studio 原生（NSFW 下发 BLOCK_NONE）</option>
+                    <option value="openai">OpenAI 兼容（/chat/completions）</option>
+                  </select>
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label for="promptLlmModel">Model ID（可点右侧测试自动拉取）</label>
-                  <input type="text" id="promptLlmModel" list="promptLlmModelList" placeholder="例如 cognitivecomputations/dolphin-mistral-24b-venice-edition" />
-                  <datalist id="promptLlmModelList"></datalist>
-                </div>
-                <div class="field" style="justify-content:flex-end;">
-                  <div class="inline-actions" style="margin-top:18px;">
-                    <button class="btn xs primary" id="btnTestPromptLlm" type="button">测试连接 &amp; 拉取模型</button>
-                    <span id="promptLlmTestStatus" class="muted-text"></span>
+                  <div class="card-head" style="margin-bottom:2px;">
+                    <label for="promptLlmApiKey">API Key / 代理伪 Key（本地可留空）</label>
+                    <button class="btn xs ghost" id="btnClearPromptLlmKey" type="button">清除</button>
                   </div>
+                  <input type="password" id="promptLlmApiKey" placeholder="AIza... / 伪 Key / sk-...（仅本地脱敏保存）" />
                 </div>
+                <div class="field">
+                  <label for="promptLlmModel">Model ID（可点下方测试自动拉取）</label>
+                  <input type="text" id="promptLlmModel" list="promptLlmModelList" placeholder="例如 gemini-3.5-flash-lite / gemini-3.1-flash-lite / gemma-4-26b-a4b-it" />
+                  <datalist id="promptLlmModelList">
+                    <option value="gemini-3.5-flash-lite"></option>
+                    <option value="gemini-3.1-flash-lite"></option>
+                    <option value="gemini-2.5-flash"></option>
+                    <option value="gemma-4-26b-a4b-it"></option>
+                  </datalist>
+                </div>
+              </div>
+              <div class="inline-actions" style="margin-top:6px;">
+                <button class="btn xs primary" id="btnTestPromptLlm" type="button">测试连接 &amp; 拉取模型</button>
+                <span id="promptLlmTestStatus" class="muted-text"></span>
               </div>
             </div>
           </details>
@@ -1030,8 +1107,8 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/canvas_mask.js?v=1.3.3"></script>
-  <script src="/static/poster_overlay.js?v=1.3.3"></script>
-  <script src="/static/app.js?v=1.3.3"></script>
+  <script src="/static/canvas_mask.js?v=1.3.4"></script>
+  <script src="/static/poster_overlay.js?v=1.3.4"></script>
+  <script src="/static/app.js?v=1.3.4"></script>
 </body>
 </html>

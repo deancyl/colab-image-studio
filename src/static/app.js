@@ -3283,6 +3283,7 @@
     const src = ($("llmSourceSelect") && $("llmSourceSelect").value) || state.config.llm_source || "auto";
     if (src === "offline") return { ready: false, label: "仅离线防坑" };
     const scReady = Boolean(state.llmSidecarStatus && state.llmSidecarStatus.ready);
+    const gwReady = Boolean(state.geminiGatewayStatus && state.geminiGatewayStatus.ready);
     const httpReady = Boolean($("promptLlmEnabledCheck") ? $("promptLlmEnabledCheck").checked : state.config.prompt_llm_enabled)
       && Boolean(($("promptLlmBaseUrl") ? $("promptLlmBaseUrl").value.trim() : state.config.prompt_llm_base_url))
       && Boolean(($("promptLlmModel") ? $("promptLlmModel").value.trim() : state.config.prompt_llm_model));
@@ -3617,6 +3618,7 @@
       $("offloadPolicySelect").onchange = () => refreshVramAssessment();
     }
     if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = Boolean(state.config.prompt_llm_enabled);
+    if ($("promptLlmProtocol")) $("promptLlmProtocol").value = state.config.prompt_llm_protocol || "auto";
     if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = state.config.prompt_llm_base_url || "";
     if ($("promptLlmModel")) $("promptLlmModel").value = state.config.prompt_llm_model || "";
     if ($("llmSourceSelect")) $("llmSourceSelect").value = state.config.llm_source || "auto";
@@ -3624,6 +3626,8 @@
     if ($("llmSidecarGpuSelect")) $("llmSidecarGpuSelect").value = state.config.llm_sidecar_gpu || "T4";
     if ($("llmSidecarModelSelect")) $("llmSidecarModelSelect").value = state.config.llm_sidecar_model || "qwen4_unbound";
     if (boot.llm_sidecar) renderLlmSidecarStatus(boot.llm_sidecar);
+    if (boot.gemini_gateway) renderGeminiGatewayStatus(boot.gemini_gateway);
+    bindGeminiGatewayControls();
     _initAccountSelectionsFromConfig();
     if ($("prebuiltUrlInput")) {
       $("prebuiltUrlInput").value = state.config.prebuilt_release_url_template
@@ -4019,6 +4023,188 @@
         }
       };
     };
+
+    function renderGeminiGatewayStatus(gw) {
+      if (!gw || typeof gw !== "object") return;
+      state.geminiGatewayStatus = gw;
+      const badge = $("geminiGwStatusBadge");
+      if (badge) {
+        if (gw.ready) {
+          const cnt = gw.keys_enabled || (gw.fallback_key_active ? 1 : 0);
+          badge.textContent = `就绪 · ${cnt} 个可用 Key${gw.cooling_slots ? ` · ${gw.cooling_slots} 冷却中` : ""}`;
+          badge.style.color = "var(--ok, #4ade80)";
+        } else {
+          badge.textContent = "待配置 Key";
+          badge.style.color = "";
+        }
+      }
+      if ($("geminiGwUpstreamUrl") && !document.activeElement?.isSameNode($("geminiGwUpstreamUrl"))) {
+        $("geminiGwUpstreamUrl").value = gw.upstream_url || "https://generativelanguage.googleapis.com";
+      }
+      if ($("geminiGwDefaultModel") && !document.activeElement?.isSameNode($("geminiGwDefaultModel"))) {
+        $("geminiGwDefaultModel").value = gw.default_model || "gemini-3.5-flash-lite";
+      }
+      const listEl = $("geminiGwKeyList");
+      if (listEl) {
+        listEl.innerHTML = "";
+        const keys = Array.isArray(gw.keys) ? gw.keys : [];
+        if (!keys.length) {
+          const empty = document.createElement("div");
+          empty.className = "muted-text";
+          empty.textContent = gw.fallback_key_active
+            ? "当前正复用下方「外部 LLM API Key」；也可在此添加多个 Key 开启轮询池。"
+            : "密钥池暂无 Key，请在上方粘贴 Google AI Studio API Key 或自建反代伪 Key。";
+          listEl.appendChild(empty);
+        } else {
+          keys.forEach((k) => {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:8px;padding:4px 8px;border:1px solid rgba(255,255,255,0.08);border-radius:6px;font-size:12px;";
+            const lbl = document.createElement("span");
+            lbl.textContent = `${k.label} (${k.masked})`;
+            lbl.style.flex = "1";
+            const cdKeys = Object.keys(k.cooling || {});
+            if (cdKeys.length) {
+              const cd = document.createElement("span");
+              cd.className = "muted-text";
+              cd.textContent = `冷却 ${cdKeys.length}`;
+              row.appendChild(cd);
+            }
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.checked = Boolean(k.enabled);
+            chk.title = "启用/禁用该 Key";
+            chk.onchange = async () => {
+              try {
+                const r = await api(`/api/gemini-gateway/keys/${encodeURIComponent(k.id)}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ enabled: chk.checked }),
+                });
+                if (r && r.status) renderGeminiGatewayStatus(r.status);
+              } catch (e) { toast(`更新失败: ${e.message}`, "error"); }
+            };
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "btn xs ghost";
+            del.textContent = "删除";
+            del.onclick = async () => {
+              try {
+                const r = await api(`/api/gemini-gateway/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
+                if (r && r.status) renderGeminiGatewayStatus(r.status);
+                toast("已删除该 Key", "ok", 2000);
+              } catch (e) { toast(`删除失败: ${e.message}`, "error"); }
+            };
+            row.prepend(chk);
+            row.insertBefore(lbl, row.childNodes[1]);
+            row.appendChild(del);
+            listEl.appendChild(row);
+          });
+        }
+      }
+      const rules = (gw.prompt_rules && typeof gw.prompt_rules === "object") ? gw.prompt_rules : {};
+      const targetKey = ($("geminiGwRuleModel") && $("geminiGwRuleModel").value.trim()) || "*";
+      const rule = rules[targetKey];
+      if (rule && $("geminiGwRuleContent") && !document.activeElement?.isSameNode($("geminiGwRuleContent"))) {
+        $("geminiGwRuleContent").value = rule.content || "";
+        if ($("geminiGwRuleMode")) $("geminiGwRuleMode").value = rule.mode || "prepend";
+        if ($("geminiGwRuleEnabled")) $("geminiGwRuleEnabled").checked = Boolean(rule.enabled);
+      }
+    }
+
+    function bindGeminiGatewayControls() {
+      if ($("btnGeminiGwSaveConfig")) {
+        $("btnGeminiGwSaveConfig").onclick = async () => {
+          const up = ($("geminiGwUpstreamUrl") && $("geminiGwUpstreamUrl").value.trim()) || "https://generativelanguage.googleapis.com";
+          const md = ($("geminiGwDefaultModel") && $("geminiGwDefaultModel").value.trim()) || "gemini-3.5-flash-lite";
+          try {
+            const r = await api("/api/gemini-gateway/config", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ upstream_url: up, default_model: md }),
+            });
+            if (r && r.status) renderGeminiGatewayStatus(r.status);
+            if ($("geminiGwConfigStatus")) $("geminiGwConfigStatus").textContent = "已保存";
+            toast("内置 Gemini 网关配置已保存。", "ok", 2200);
+          } catch (e) { toast(`保存失败: ${e.message}`, "error"); }
+        };
+      }
+      if ($("btnGeminiGwResetOfficial")) {
+        $("btnGeminiGwResetOfficial").onclick = () => {
+          if ($("geminiGwUpstreamUrl")) $("geminiGwUpstreamUrl").value = "https://generativelanguage.googleapis.com";
+          if ($("geminiGwDefaultModel")) $("geminiGwDefaultModel").value = "gemini-3.5-flash-lite";
+          toast("已恢复官方地址与 gemini-3.5-flash-lite，点「保存网关地址与模型」生效。", "info", 3000);
+        };
+      }
+      if ($("btnGeminiGwAddKey")) {
+        $("btnGeminiGwAddKey").onclick = async () => {
+          const key = ($("geminiGwKeyInput") && $("geminiGwKeyInput").value.trim()) || "";
+          const label = ($("geminiGwKeyLabel") && $("geminiGwKeyLabel").value.trim()) || "";
+          if (!key) { toast("请粘贴 API Key 或代理伪 Key。", "warn"); return; }
+          try {
+            const r = await api("/api/gemini-gateway/keys", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ key, label }),
+            });
+            if ($("geminiGwKeyInput")) $("geminiGwKeyInput").value = "";
+            if ($("geminiGwKeyLabel")) $("geminiGwKeyLabel").value = "";
+            if (r && r.status) renderGeminiGatewayStatus(r.status);
+            toast("已添加到内置网关密钥池。", "ok", 2200);
+          } catch (e) { toast(`添加失败: ${e.message}`, "error"); }
+        };
+      }
+      if ($("btnGeminiGwRefreshModels")) {
+        $("btnGeminiGwRefreshModels").onclick = async () => {
+          try {
+            const r = await api("/api/gemini-gateway/models", { method: "POST" });
+            if (r && r.ok) {
+              const list = $("promptLlmModelList");
+              if (list) {
+                list.innerHTML = "";
+                (r.models || []).forEach((m) => {
+                  const opt = document.createElement("option");
+                  opt.value = m;
+                  list.appendChild(opt);
+                });
+              }
+              toast(`已拉取 ${(r.models || []).length} 个 Gemini 可用模型（零生成配额消耗）。`, "ok", 3000);
+            } else {
+              toast(`拉取失败: ${(r && r.error) || "未知错误"}`, "error", 4500);
+            }
+          } catch (e) { toast(`拉取失败: ${e.message}`, "error"); }
+        };
+      }
+      if ($("btnGeminiGwFillTemplate")) {
+        $("btnGeminiGwFillTemplate").onclick = () => {
+          const tpl = (state.geminiGatewayStatus && state.geminiGatewayStatus.nsfw_template) || "";
+          if ($("geminiGwRuleContent") && tpl) $("geminiGwRuleContent").value = tpl;
+          if ($("geminiGwRuleEnabled")) $("geminiGwRuleEnabled").checked = true;
+          toast("已填入 NSFW 绘图优化模板，点「保存注入规则」生效。", "info", 3000);
+        };
+      }
+      if ($("btnGeminiGwSaveRule")) {
+        $("btnGeminiGwSaveRule").onclick = async () => {
+          const modelKey = ($("geminiGwRuleModel") && $("geminiGwRuleModel").value.trim()) || "*";
+          const mode = ($("geminiGwRuleMode") && $("geminiGwRuleMode").value) || "prepend";
+          const enabled = Boolean($("geminiGwRuleEnabled") && $("geminiGwRuleEnabled").checked);
+          const content = ($("geminiGwRuleContent") && $("geminiGwRuleContent").value) || "";
+          const existing = (state.geminiGatewayStatus && state.geminiGatewayStatus.prompt_rules) ? { ...state.geminiGatewayStatus.prompt_rules } : {};
+          existing[modelKey] = { enabled, mode, content };
+          try {
+            const r = await api("/api/gemini-gateway/prompts", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ models: existing }),
+            });
+            if (r && r.ok) {
+              if (state.geminiGatewayStatus) state.geminiGatewayStatus.prompt_rules = r.models;
+              if ($("geminiGwRuleStatus")) $("geminiGwRuleStatus").textContent = "已保存";
+              toast(`已保存 [${modelKey}] 的提示词注入规则。`, "ok", 2500);
+            }
+          } catch (e) { toast(`保存规则失败: ${e.message}`, "error"); }
+        };
+      }
+    }
     _bindClearSecret("btnClearCivitaiKey", "clear_civitai_api_key", "civitaiKeyInput", "Civitai API Key");
     _bindClearSecret("btnClearHfToken", "clear_hf_token", "hfTokenInput", "HuggingFace Token");
     _bindClearSecret("btnClearPromptLlmKey", "clear_prompt_llm_api_key", "promptLlmApiKey", "LLM API Key");
@@ -4027,11 +4213,15 @@
         const url = btn.dataset.llmPreset || "";
         const model = btn.dataset.llmModel || "";
         const kind = btn.dataset.llmKind || "local";
+        const proto = btn.dataset.llmProtocol || "auto";
         if ($("promptLlmBaseUrl")) $("promptLlmBaseUrl").value = url;
+        if ($("promptLlmProtocol")) $("promptLlmProtocol").value = proto;
         if (model && $("promptLlmModel")) $("promptLlmModel").value = model;
         if ($("promptLlmEnabledCheck")) $("promptLlmEnabledCheck").checked = true;
         const hint = kind === "cloud"
-          ? `已填入云端预设（${url}），请填写 API Key 后点「测试连接 & 拉取模型」并保存设置。`
+          ? (proto === "gemini"
+            ? `已填入 Google AI Studio 预设（${url} · 原生 BLOCK_NONE），可改填自建反代地址与 API/伪 Key 后测试并保存。`
+            : `已填入云端预设（${url}），请填写 API Key 后点「测试连接 & 拉取模型」并保存设置。`)
           : `已填入本地离线预设 ${url}，请点击「测试连接 & 拉取模型」并保存设置。`;
         toast(hint, "info", 4200);
       };
@@ -4040,6 +4230,7 @@
       $("btnTestPromptLlm").onclick = async () => {
         const baseUrl = ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "";
         const apiKey = ($("promptLlmApiKey") && $("promptLlmApiKey").value.trim()) || "";
+        const protocol = ($("promptLlmProtocol") && $("promptLlmProtocol").value) || "auto";
         const stEl = $("promptLlmTestStatus");
         if (!baseUrl) { toast("请先填写 API Base URL 或点上方本地快捷预设。", "warn"); return; }
         if (stEl) stEl.textContent = "测试中...";
@@ -4047,7 +4238,7 @@
           const res = await api("/api/prompt/llm-test", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+            body: JSON.stringify({ base_url: baseUrl, api_key: apiKey, protocol }),
           });
           if (res.ok) {
             const list = $("promptLlmModelList");
@@ -4645,8 +4836,11 @@
         selected_accounts_free: [...(state.selectedAccountsFree || [])],
         selected_accounts_pro: [...(state.selectedAccountsPro || [])],
         prompt_llm_enabled: Boolean($("promptLlmEnabledCheck") && $("promptLlmEnabledCheck").checked),
+        prompt_llm_protocol: ($("promptLlmProtocol") && $("promptLlmProtocol").value) || "auto",
         prompt_llm_base_url: ($("promptLlmBaseUrl") && $("promptLlmBaseUrl").value.trim()) || "",
         prompt_llm_model: ($("promptLlmModel") && $("promptLlmModel").value.trim()) || "",
+        gemini_gateway_upstream_url: ($("geminiGwUpstreamUrl") && $("geminiGwUpstreamUrl").value.trim()) || "",
+        gemini_gateway_model: ($("geminiGwDefaultModel") && $("geminiGwDefaultModel").value.trim()) || "",
         llm_source: ($("llmSourceSelect") && $("llmSourceSelect").value) || "auto",
         llm_sidecar_mode: ($("llmSidecarModeSelect") && $("llmSidecarModeSelect").value) || "free",
         llm_sidecar_gpu: ($("llmSidecarGpuSelect") && $("llmSidecarGpuSelect").value) || "T4",

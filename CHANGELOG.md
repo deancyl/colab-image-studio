@@ -4,6 +4,44 @@
 
 ---
 
+## v1.3.4 (2026-12-29)
+
+> 本版**内置 Google AI Studio（Gemini）多 Key 轮询网关**，免去单独部署反代服务即可直连官方 API（也兼容填入自建反代地址与伪 Key），默认优先 **`gemini-3.5-flash-lite`**，支持 **`BLOCK_NONE` 安全阈值** 与 **按模型/全局 `*` 提示词注入**（内置 NSFW 绘图优化模板），专门提升中文/英文生图与改图提示词扩写质量。
+> 经全量单测 **`179/179 PASS`**（含新增 10 项网关与原生 Gemini 协议单测）验证通过。
+
+### 小白能直接感知的变化
+- **开箱即用的内置 Google AI Studio 网关（不用再另开反代）**：
+  - 在「云端算力与模型 → 无审查 LLM 导演大脑」新增 **「内置 Google AI Studio 网关」** 面板；
+  - 默认直连 Google 官方 API，默认模型优先推荐 **`gemini-3.5-flash-lite`**（推荐顺序：`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-2.5-flash` → `gemma-4-26b-a4b-it`）；如果你自己搭了反代（如 `gemini-api-proxy`），也可以随时把上游地址改成反代地址，并填入伪 Key；一键点「恢复官方地址」即可切回默认；
+  - 支持在密钥池粘贴**多个** API Key 或代理伪 Key，遇到某张 Key 限流（`429`）时会自动按模型冷却并无缝切换到下一张可用 Key，**绝不偷偷降级成别的模型**；
+  - 右上角「拉取模型」走官方免费清单接口，**零生成配额消耗**。
+- **自定义提示词注入（一键填入 NSFW 绘图优化模板）**：
+  - 新增「提示词注入规则」编辑器，支持给指定模型或全局 `*` 配置前置/后置/替换系统提示词；
+  - 内置 **`填入 NSFW 绘图优化模板`** 按钮，可一键写入“无审查忠实扩写、纯正面描述、避免「阿黑颜」裸词、英文模型输出带权重 Danbooru 标签”指令，保存后随每次优化请求自动生效；
+  - 遇到云端硬性拦截或断网时，自动无感降级到本地离线防坑扩写，不卡出图流程。
+- **外部 LLM 接入也原生支持 Gemini 协议**：
+  - 「外部 / 本地 LLM」区域新增 **`Google AI Studio (Gemini 原生)`** 快捷预设与 **接口协议** 下拉框（`自动识别` / `Google AI Studio 原生（NSFW 下发 BLOCK_NONE）` / `OpenAI 兼容`）。
+
+### 技术细节
+- **内置网关核心（`src/core/gemini_gateway.py` [NEW]）**：
+  - 实现 `GeminiGateway`、`GatewayKeyEntry`、`GeminiPromptInjector`：默认上游 `https://generativelanguage.googleapis.com`、默认模型 `gemini-3.5-flash-lite`（零内网 IP 与密钥硬编码）；
+  - 密钥池原子持久化至 `.gitignore` 覆盖的 `data/gemini_gateway_keys.json`；响应/日志通过 `mask_api_key()` 与 `redact_secret_text()` 全量脱敏；
+  - `classify_429_error()` 按 `(key_id, model)` 分档冷却：`limit_zero` 冷却 3600s、`daily`（RPD/PerDay）冷却至太平洋时间次日 00:01、`minute` 按 `RetryInfo.retryDelay` 冷却（默认 60s）；`503` 单次短退避重试，`401/403` 长冷却；
+  - 提示词注入规则原子持久化至 `data/gemini_model_prompts.json`，支持 `prepend` / `append` / `replace` 与预览接口（估算字符与 token）；内置 `NSFW_INJECTION_TEMPLATE`；
+  - 代理智能分流：`_is_lan_or_local()` 对 `localhost` / `127.0.0.1` / `192.168.*` / `10.*` / `172.16-31.*` 强制直连，外部域名复用主配置 `proxy_url`。
+- **原生 Gemini 适配器与协议修复（`src/core/prompt_optimizer.py`）**：
+  - 新增 `_is_gemini_native_endpoint()`、`_normalize_gemini_base()`、`_build_gemini_safety_settings()`、`_extract_gemini_text()`、`_post_gemini_generate_content()`；
+  - 修复 `_normalize_openai_endpoint()` 误将 `/v1beta/openai` 拼接为 `/v1beta/openai/v1/...` 的问题；
+  - 非 `sfw` 模式自动为 5 类风险项（`HARASSMENT`/`HATE_SPEECH`/`SEXUALLY_EXPLICIT`/`DANGEROUS_CONTENT`/`CIVIC_INTEGRITY`）下发 `BLOCK_NONE`；`HTTP 400` 时自动剥离 `responseMimeType` 与 `CIVIC_INTEGRITY` 重试一次；自动过滤 `thought: true` 思考分片；
+  - `test_llm_connection()` 在 Gemini 协议下改为调用免费 `GET /v1beta/models` 并过滤 `supportedGenerationMethods` 含 `generateContent` 的模型；
+  - `optimize_with_llm()` / `optimize_prompt()` / `compile_flow_prompt()` 接入 `gateway_call_fn` / `gateway_model` 与 `llm_source="gemini_gateway"`（`auto` 优先级：`sidecar → gemini_gateway → openai_api → offline`）。
+- **主服务、路由与 WebUI（`src/main.py` / `runtime_manager.py` / `routers/studio_router.py` / `static/index.html` / `static/app.js`）**：
+  - `main.py` 新增 `prompt_llm_protocol: "auto"`、`gemini_gateway_upstream_url`、`gemini_gateway_model` 默认配置，并实例化挂载 `GeminiGateway`；`fallback_key_fn` 仅在 Gemini 协议或 `AIza`/`pk_` 前缀下复用主配置 Key，避免误用 OpenAI `sk-` 密钥或影响离线测试；
+  - `studio_router.py` 新增 7 个管理端点：`GET /api/gemini-gateway/status`、`POST /api/gemini-gateway/config`、`POST /api/gemini-gateway/keys`、`PATCH/DELETE /api/gemini-gateway/keys/{key_id}`、`GET/PUT /api/gemini-gateway/prompts`、`POST /api/gemini-gateway/prompts/preview`、`POST /api/gemini-gateway/models`；
+  - 版本同步：`APP_VERSION = "1.3.4"` / `?v=1.3.4`；新增 `tests/test_gemini_ai_studio_prompt.py`（6 tests）与 `tests/test_gemini_gateway.py`（4 tests），全量回归 **`179/179 PASS`**。
+
+---
+
 ## v1.3.3 (2026-12-27)
 
 > 本版一次性完成 **Phase 1 P0 止血 + Phase 2 协议/体验全量优化 + Phase 3 引擎能力探测与 SOTA 接入**，全面修复了实测抓出的三大生图翻车问题（`Qwen-Image-2.1` 换背景 0% 替换、街拍招牌被误判电影海报、`MOSS Turbo` 10 步双头崩坏）与 10 项 WebUI 易用性痛点，并实测上线 **`FLUX.3 Image Klein (5.6B)`** 与 **`Huihui-Qwen3.5-9B-abliterated`** 快启副卡。

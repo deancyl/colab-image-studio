@@ -179,6 +179,7 @@ def build_studio_router(
             "ok": True,
             "config": _sanitize_config_for_ui(cfg),
             "llm_sidecar": sidecar_st,
+            "gemini_gateway": (getattr(runtime_mgr, "gemini_gateway", None).get_public_status() if getattr(runtime_mgr, "gemini_gateway", None) is not None else None),
             "sidecar_available": bool(sidecar_st.get("builder_available", False)),
             "scenarios": list_scenarios(),
             "curated_loras": list_curated_loras(),
@@ -374,8 +375,11 @@ def build_studio_router(
             "selected_accounts_pro",
             "proxy_url",
             "prompt_llm_enabled",
+            "prompt_llm_protocol",
             "prompt_llm_base_url",
             "prompt_llm_model",
+            "gemini_gateway_upstream_url",
+            "gemini_gateway_model",
             "llm_source",
             "llm_sidecar_mode",
             "llm_sidecar_gpu",
@@ -403,6 +407,13 @@ def build_studio_router(
             elif sec_key in payload and str(payload.get(sec_key) or "").strip():
                 cfg[sec_key] = str(payload[sec_key]).strip()
         atomic_write_json(config_file, cfg)
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is not None:
+            gw.configure(
+                upstream_url=str(cfg.get("gemini_gateway_upstream_url") or "") or None,
+                default_model=str(cfg.get("gemini_gateway_model") or "") or None,
+                proxy_url=str(cfg.get("proxy_url") or ""),
+            )
         return {"ok": True, "config": _sanitize_config_for_ui(cfg)}
 
     @router.post("/api/prompt/optimize")
@@ -415,10 +426,16 @@ def build_studio_router(
         scenario = get_scenario(scenario_id)
         llm_cfg = {
             "enabled": bool(cfg.get("prompt_llm_enabled", False)),
+            "protocol": str(cfg.get("prompt_llm_protocol") or "auto").strip(),
             "base_url": str(cfg.get("prompt_llm_base_url") or "").strip(),
             "api_key": str(cfg.get("prompt_llm_api_key") or "").strip(),
             "model": str(cfg.get("prompt_llm_model") or "").strip(),
         }
+        llm_source = str(body.get("llm_source") or cfg.get("llm_source") or "auto").strip().lower()
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        use_gw = bool(gw is not None and gw.is_ready() and llm_source in {"gemini_gateway", "auto"})
+        if llm_source == "auto" and bool(cfg.get("prompt_llm_enabled", False)):
+            use_gw = bool(gw is not None and gw.is_ready() and not str(cfg.get("prompt_llm_base_url") or "").strip())
         try:
             res = optimize_prompt(
                 raw_prompt,
@@ -434,6 +451,8 @@ def build_studio_router(
                 text_free_poster=bool(body.get("text_free_poster", False)),
                 current_negative=str(body.get("negative_prompt") or ""),
                 llm_cfg=llm_cfg,
+                gateway_call_fn=(gw.generate_content if use_gw else None),
+                gateway_model=(str(getattr(gw, "default_model", "") or "") if use_gw else ""),
             )
             return {"ok": True, **res}
         except ValueError as exc:
@@ -453,6 +472,7 @@ def build_studio_router(
         allow_llm = bool(body.get("allow_llm", False))
         llm_cfg = {
             "enabled": bool(cfg.get("prompt_llm_enabled", False)),
+            "protocol": str(cfg.get("prompt_llm_protocol") or "auto").strip(),
             "base_url": str(cfg.get("prompt_llm_base_url") or "").strip(),
             "api_key": str(cfg.get("prompt_llm_api_key") or "").strip(),
             "model": str(cfg.get("prompt_llm_model") or "").strip(),
@@ -461,6 +481,10 @@ def build_studio_router(
         sc_ready = bool(allow_llm and sidecar is not None and hasattr(sidecar, "is_ready") and sidecar.is_ready())
         sc_call = sidecar.chat_complete_json if sc_ready else None
         sc_model = str((sidecar.get_public_status() or {}).get("model_alias") or "") if sc_ready else ""
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        gw_ready = bool(allow_llm and gw is not None and hasattr(gw, "is_ready") and gw.is_ready())
+        gw_call = gw.generate_content if gw_ready else None
+        gw_model = str(getattr(gw, "default_model", "") or "") if gw_ready else ""
         try:
             res = compile_flow_prompt(
                 raw_prompt,
@@ -479,6 +503,8 @@ def build_studio_router(
                 llm_source=str(body.get("llm_source") or cfg.get("llm_source") or "auto"),
                 sidecar_call_fn=sc_call,
                 sidecar_model=sc_model,
+                gateway_call_fn=gw_call,
+                gateway_model=gw_model,
             )
             return {"ok": True, "scenario_id": scenario["id"], "flow_auto_enhance_default": default_enabled, **res}
         except ValueError as exc:
@@ -520,10 +546,11 @@ def build_studio_router(
             return {"ok": bool(found), "found": found, "models": (found[0]["models"] if found else [])}
         base_url = str(body.get("base_url") or cfg.get("prompt_llm_base_url") or "").strip()
         api_key = str(body.get("api_key") or "").strip() or str(cfg.get("prompt_llm_api_key") or "").strip()
+        protocol = str(body.get("protocol") or cfg.get("prompt_llm_protocol") or "auto").strip()
         if not base_url:
             raise HTTPException(status_code=400, detail="请先填写 LLM API Base URL")
         try:
-            return test_llm_connection(base_url, api_key)
+            return test_llm_connection(base_url, api_key, protocol=protocol)
         except Exception as exc:
             return {"ok": False, "error": str(exc), "models": []}
 
@@ -533,6 +560,109 @@ def build_studio_router(
         if sidecar is None:
             return {"ok": True, "status": {"stage": "idle", "ready": False, "builder_available": False}}
         return {"ok": True, "status": sidecar.get_public_status()}
+
+    # --- Built-in Google AI Studio Gateway management routes ---
+    @router.get("/api/gemini-gateway/status")
+    def api_gemini_gw_status() -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            return {"ok": True, "status": {"ready": False, "keys_total": 0, "keys": [], "prompt_rules": {}}}
+        return {"ok": True, "status": gw.get_public_status()}
+
+    @router.post("/api/gemini-gateway/config")
+    def api_gemini_gw_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        body = payload or {}
+        if "upstream_url" in body and str(body.get("upstream_url") or "").strip():
+            cfg["gemini_gateway_upstream_url"] = str(body["upstream_url"]).strip()
+        if "default_model" in body and str(body.get("default_model") or "").strip():
+            cfg["gemini_gateway_model"] = str(body["default_model"]).strip()
+        gw.configure(
+            upstream_url=str(cfg.get("gemini_gateway_upstream_url") or ""),
+            default_model=str(cfg.get("gemini_gateway_model") or ""),
+            proxy_url=str(cfg.get("proxy_url") or ""),
+        )
+        atomic_write_json(config_file, cfg)
+        return {"ok": True, "status": gw.get_public_status()}
+
+    @router.post("/api/gemini-gateway/keys")
+    def api_gemini_gw_add_key(payload: Dict[str, Any]) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        body = payload or {}
+        try:
+            entry = gw.add_key(str(body.get("key") or ""), label=str(body.get("label") or ""))
+            return {"ok": True, "key": entry, "status": gw.get_public_status()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/api/gemini-gateway/keys/{key_id}")
+    def api_gemini_gw_update_key(key_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        body = payload or {}
+        try:
+            entry = gw.update_key(
+                key_id,
+                enabled=(bool(body["enabled"]) if "enabled" in body else None),
+                label=(str(body["label"]) if "label" in body else None),
+            )
+            return {"ok": True, "key": entry, "status": gw.get_public_status()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/api/gemini-gateway/keys/{key_id}")
+    def api_gemini_gw_delete_key(key_id: str) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        if not gw.delete_key(key_id):
+            raise HTTPException(status_code=404, detail="未找到指定密钥")
+        return {"ok": True, "status": gw.get_public_status()}
+
+    @router.get("/api/gemini-gateway/prompts")
+    def api_gemini_gw_get_prompts() -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            return {"ok": True, "models": {}}
+        return {"ok": True, "models": gw.injector.get_all()}
+
+    @router.put("/api/gemini-gateway/prompts")
+    def api_gemini_gw_put_prompts(payload: Dict[str, Any]) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        models = (payload or {}).get("models")
+        if not isinstance(models, dict):
+            raise HTTPException(status_code=400, detail="models 必须为对象")
+        saved = gw.injector.save_all(models)
+        return {"ok": True, "models": saved}
+
+    @router.post("/api/gemini-gateway/prompts/preview")
+    def api_gemini_gw_preview_prompts(payload: Dict[str, Any]) -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        body = payload or {}
+        return {
+            "ok": True,
+            **gw.injector.preview(
+                str(body.get("model") or gw.default_model),
+                sample_system=str(body.get("sample_system") or ""),
+                sample_user=str(body.get("sample_user") or ""),
+            ),
+        }
+
+    @router.post("/api/gemini-gateway/models")
+    def api_gemini_gw_list_models() -> Dict[str, Any]:
+        gw = getattr(runtime_mgr, "gemini_gateway", None)
+        if gw is None:
+            raise HTTPException(status_code=503, detail="内置 Gemini 网关未初始化")
+        return gw.list_models()
 
     @router.post("/api/llm-sidecar/deploy")
     def api_llm_sidecar_deploy(payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -282,7 +284,7 @@ _CONFUSABLE_CJK_PAIRS = (
 )
 
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 
 _EDIT_MAJOR_REWRITE_RE = re.compile(
     r"(姿势|体位|动作|按在|贴着|压在|转身|回头|俯拍|仰拍|特写|全身|半身|镜头|视角|跪|趴|躺|蹲|张开|抱着|搂着|凌辱|"
@@ -1207,11 +1209,108 @@ def _normalize_openai_endpoint(base_url: str, suffix: str) -> str:
     for tail in ("/chat/completions", "/models"):
         if url.endswith(tail):
             url = url[: -len(tail)]
+    low = url.lower()
+    if "/v1beta/openai" in low or "/openai" in low:
+        return f"{url}{suffix}"
     if not url.endswith("/v1") and "/v1/" not in url:
         # Respect custom endpoints that already include version path like /v4 or /openai
         if not re.search(r"/v\d+$", url):
             url = f"{url}/v1"
     return f"{url}{suffix}"
+
+
+_GEMINI_SAFETY_CORE = (
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+)
+_GEMINI_SAFETY_ALL = _GEMINI_SAFETY_CORE + ("HARM_CATEGORY_CIVIC_INTEGRITY",)
+_GEMINI_BLOCK_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"}
+
+
+def _is_gemini_native_endpoint(base_url: str, protocol: str = "auto") -> bool:
+    proto = str(protocol or "auto").strip().lower()
+    if proto == "gemini":
+        return True
+    if proto in {"openai", "openai_api"}:
+        return False
+    low = str(base_url or "").strip().rstrip("/").lower()
+    if not low or "/openai" in low:
+        return False
+    if "generativelanguage.googleapis.com" in low:
+        return True
+    if low.endswith(("/v1beta", "/v1beta/models")) or ":generatecontent" in low:
+        return True
+    return False
+
+
+def _normalize_gemini_base(base_url: str) -> str:
+    url = str(base_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("Google AI Studio / Gemini Base URL 不能为空")
+    url = re.sub(r"/models(?:/[^/?#]+:generateContent)?$", "", url, flags=re.IGNORECASE)
+    url = re.sub(r"/v\d+(?:beta)?$", "", url, flags=re.IGNORECASE)
+    return url.rstrip("/")
+
+
+def _build_gemini_safety_settings(safety_mode: str = "uncensored", *, include_civic: bool = True) -> List[Dict[str, str]]:
+    if str(safety_mode or "uncensored").strip().lower() == "sfw":
+        return []
+    cats = _GEMINI_SAFETY_ALL if include_civic else _GEMINI_SAFETY_CORE
+    return [{"category": c, "threshold": "BLOCK_NONE"} for c in cats]
+
+
+def _extract_gemini_text(body: Dict[str, Any]) -> str:
+    feedback = body.get("promptFeedback") if isinstance(body.get("promptFeedback"), dict) else {}
+    block_reason = str(feedback.get("blockReason") or "").strip().upper()
+    if block_reason:
+        raise RuntimeError(f"Gemini 触发安全拦截 (blockReason={block_reason})")
+    candidates = body.get("candidates") if isinstance(body.get("candidates"), list) else []
+    if not candidates:
+        raise RuntimeError("Gemini 未返回有效 candidates")
+    cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+    finish_reason = str(cand0.get("finishReason") or "").strip().upper()
+    if finish_reason in _GEMINI_BLOCK_REASONS:
+        raise RuntimeError(f"Gemini 触发安全拦截 (finishReason={finish_reason})")
+    content_obj = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+    parts = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
+    texts: List[str] = []
+    for p in parts:
+        if not isinstance(p, dict) or p.get("thought"):
+            continue
+        t = p.get("text")
+        if isinstance(t, str) and t.strip():
+            texts.append(t.strip())
+    return "\n".join(texts).strip()
+
+
+def _post_gemini_generate_content(
+    endpoint: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout_sec: float,
+) -> Dict[str, Any]:
+    try:
+        return _post_openai_chat(endpoint, payload, headers, timeout_sec)
+    except urllib.error.HTTPError as he:
+        if he.code != 400:
+            raise
+        # Retry once stripping optional fields older Gemini models or proxies may reject
+        retry_payload = dict(payload)
+        changed = False
+        gen_cfg = dict(retry_payload.get("generationConfig") or {})
+        if "responseMimeType" in gen_cfg:
+            gen_cfg.pop("responseMimeType", None)
+            retry_payload["generationConfig"] = gen_cfg
+            changed = True
+        safety = retry_payload.get("safetySettings")
+        if isinstance(safety, list) and any(isinstance(s, dict) and s.get("category") == "HARM_CATEGORY_CIVIC_INTEGRITY" for s in safety):
+            retry_payload["safetySettings"] = [s for s in safety if isinstance(s, dict) and s.get("category") != "HARM_CATEGORY_CIVIC_INTEGRITY"]
+            changed = True
+        if not changed:
+            raise
+        return _post_openai_chat(endpoint, retry_payload, headers, timeout_sec)
 
 
 def _build_llm_system_prompt(
@@ -1370,8 +1469,10 @@ def optimize_with_llm(
     timeout_sec: float = 30.0,
     sidecar_call_fn: Optional[Any] = None,
     sidecar_model: str = "",
+    gateway_call_fn: Optional[Any] = None,
+    gateway_model: str = "",
 ) -> Dict[str, Any]:
-    """Call an OpenAI-compatible endpoint or built-in Colab LLM sidecar for semantic prompt compilation."""
+    """Call built-in Gemini gateway, Colab LLM sidecar, or OpenAI-compatible/Gemini endpoint."""
     if not str(prompt or "").strip():
         raise ValueError("请先在正向提示词中输入简短想法或关键词")
 
@@ -1394,7 +1495,20 @@ def optimize_with_llm(
 
     llm_tps = 0.0
     llm_elapsed_ms = 0
-    if callable(sidecar_call_fn):
+    if callable(gateway_call_fn):
+        gw_res = gateway_call_fn(
+            messages,
+            model=gateway_model,
+            safety_mode=safety_mode,
+            temperature=0.65,
+            max_output_tokens=1024,
+            timeout_sec=max(15.0, float(timeout_sec)),
+        )
+        content = str((gw_res or {}).get("content") or "").strip()
+        model = str((gw_res or {}).get("model") or gateway_model or "gemini-3.5-flash-lite")
+        llm_elapsed_ms = int((gw_res or {}).get("elapsed_ms") or 0)
+        engine_tag = "llm_gemini_gateway"
+    elif callable(sidecar_call_fn):
         sr = sidecar_call_fn(messages, temperature=0.6, max_tokens=512, timeout_sec=max(15.0, float(timeout_sec)))
         content = str((sr or {}).get("content") or "").strip()
         model = str((sr or {}).get("model") or sidecar_model or "qwen4-unbound-sidecar")
@@ -1406,40 +1520,67 @@ def optimize_with_llm(
         base_url = str(llm_cfg.get("base_url") or "").strip()
         model = str(llm_cfg.get("model") or "").strip()
         api_key = str(llm_cfg.get("api_key") or "").strip()
+        protocol = str(llm_cfg.get("protocol") or "auto").strip().lower()
         if not base_url or not model:
             raise ValueError("外部 LLM 未配置 Base URL 或 Model")
 
-        endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
-        payload: Dict[str, Any] = {
-            "model": model,
-            "temperature": 0.65,
-            "messages": messages,
-        }
-        disable_think = _should_disable_thinking_for_endpoint(base_url)
-        if disable_think:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
-        headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        if _is_gemini_native_endpoint(base_url, protocol=protocol):
+            clean_model = model[len("models/") :] if model.startswith("models/") else model
+            base = _normalize_gemini_base(base_url)
+            endpoint = f"{base}/v1beta/models/{urllib.parse.quote(clean_model, safe='-_.')}:generateContent"
+            gem_payload: Dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": str(prompt or "").strip()}]}],
+                "generationConfig": {
+                    "temperature": 0.65,
+                    "maxOutputTokens": 1024,
+                    "responseMimeType": "application/json",
+                },
+            }
+            safety_settings = _build_gemini_safety_settings(safety_mode, include_civic=True)
+            if safety_settings:
+                gem_payload["safetySettings"] = safety_settings
+            headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+            t0 = time.monotonic()
+            body = _post_gemini_generate_content(endpoint, gem_payload, headers, timeout_sec)
+            llm_elapsed_ms = int((time.monotonic() - t0) * 1000)
+            content = _extract_gemini_text(body)
+            model = clean_model
+            engine_tag = "llm_gemini"
+        else:
+            endpoint = _normalize_openai_endpoint(base_url, "/chat/completions")
+            payload: Dict[str, Any] = {
+                "model": model,
+                "temperature": 0.65,
+                "messages": messages,
+            }
+            disable_think = _should_disable_thinking_for_endpoint(base_url)
+            if disable_think:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            headers = {"Content-Type": "application/json", "User-Agent": _get_user_agent()}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
 
-        try:
-            body = _post_openai_chat(endpoint, payload, headers, timeout_sec)
-        except urllib.error.HTTPError as he:
-            if he.code == 400 and "chat_template_kwargs" in payload:
-                payload_retry = dict(payload)
-                payload_retry.pop("chat_template_kwargs", None)
-                body = _post_openai_chat(endpoint, payload_retry, headers, timeout_sec)
-            else:
-                raise
+            try:
+                body = _post_openai_chat(endpoint, payload, headers, timeout_sec)
+            except urllib.error.HTTPError as he:
+                if he.code == 400 and "chat_template_kwargs" in payload:
+                    payload_retry = dict(payload)
+                    payload_retry.pop("chat_template_kwargs", None)
+                    body = _post_openai_chat(endpoint, payload_retry, headers, timeout_sec)
+                else:
+                    raise
 
-        choices = body.get("choices") if isinstance(body, dict) else None
-        if not isinstance(choices, list) or not choices:
-            raise RuntimeError("LLM 未返回有效 choices")
-        msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
-        content = str((msg or {}).get("content") or "").strip()
-        timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
-        llm_tps = float(timings.get("predicted_per_second") or 0.0)
-        engine_tag = "llm"
+            choices = body.get("choices") if isinstance(body, dict) else None
+            if not isinstance(choices, list) or not choices:
+                raise RuntimeError("LLM 未返回有效 choices")
+            msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+            content = str((msg or {}).get("content") or "").strip()
+            timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+            llm_tps = float(timings.get("predicted_per_second") or 0.0)
+            engine_tag = "llm"
 
     low = content.lower()
     if not content or any(m in low for m in _REFUSAL_MARKERS):
@@ -1489,10 +1630,13 @@ def optimize_prompt(
     text_free_poster: bool = False,
     current_negative: str = "",
     llm_cfg: Optional[Dict[str, Any]] = None,
+    gateway_call_fn: Optional[Any] = None,
+    gateway_model: str = "",
 ) -> Dict[str, Any]:
-    """Unified optimizer entrypoint: try Track B (OpenAI-compatible LLM) if enabled, gracefully fall back to Track A."""
+    """Unified optimizer entrypoint: try Track B (built-in Gemini gateway / LLM API) if enabled, fall back to Track A."""
     cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
-    use_llm = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
+    use_gateway = callable(gateway_call_fn)
+    use_llm = use_gateway or (bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip()))
     sections = strip_inline_sections(str(prompt or ""))
     clean_prompt = str(sections["cleaned_prompt"] or "").strip() if (sections["has_inline_negative"] or sections["has_leading_prompt_label"]) else str(prompt or "")
     sanitized_notes: List[str] = []
@@ -1527,6 +1671,8 @@ def optimize_prompt(
                 explicit_limb_pose=explicit_limb_pose,
                 safety_mode=safety_mode,
                 text_free_poster=text_free_poster,
+                gateway_call_fn=(gateway_call_fn if use_gateway else None),
+                gateway_model=(gateway_model if use_gateway else ""),
             )
             llm_res["warnings"] = warnings
             if sanitized_prefix:
@@ -1629,6 +1775,8 @@ def compile_flow_prompt(
     llm_source: str = "auto",
     sidecar_call_fn: Optional[Any] = None,
     sidecar_model: str = "",
+    gateway_call_fn: Optional[Any] = None,
+    gateway_model: str = "",
 ) -> Dict[str, Any]:
     """Single-source-of-truth Flow prompt compiler shared by runtime_manager and preview APIs."""
     raw = str(prompt or "").strip()
@@ -1641,19 +1789,24 @@ def compile_flow_prompt(
     cfg = llm_cfg if isinstance(llm_cfg, dict) else {}
     http_ready = bool(cfg.get("enabled")) and bool(str(cfg.get("base_url") or "").strip()) and bool(str(cfg.get("model") or "").strip())
     sidecar_ready = callable(sidecar_call_fn)
+    gateway_ready = callable(gateway_call_fn)
 
     use_sidecar = False
+    use_gateway = False
     use_http_llm = False
     if allow_llm and src_mode != "offline":
         if src_mode == "sidecar":
             use_sidecar = sidecar_ready
+        elif src_mode == "gemini_gateway":
+            use_gateway = gateway_ready
         elif src_mode in {"gateway_18795", "openai_api"}:
             use_http_llm = http_ready
         else:
             use_sidecar = sidecar_ready
-            use_http_llm = (not use_sidecar) and http_ready
+            use_gateway = (not use_sidecar) and gateway_ready
+            use_http_llm = (not use_sidecar) and (not use_gateway) and http_ready
 
-    has_llm = use_sidecar or use_http_llm
+    has_llm = use_sidecar or use_gateway or use_http_llm
 
     base_out: Dict[str, Any] = {
         "prompt": raw,
@@ -1713,6 +1866,8 @@ def compile_flow_prompt(
                 text_free_poster=text_free_poster,
                 sidecar_call_fn=(sidecar_call_fn if use_sidecar else None),
                 sidecar_model=sidecar_model,
+                gateway_call_fn=(gateway_call_fn if use_gateway else None),
+                gateway_model=(gateway_model if use_gateway else ""),
             )
             return {
                 "prompt": str(llm_res.get("prompt") or raw),
@@ -1721,7 +1876,10 @@ def compile_flow_prompt(
                 "applied": True,
                 "mode": eff_mode,
                 "intent": intent,
-                "engine": "flow_llm_sidecar" if llm_res.get("engine") == "llm_sidecar" else "flow_llm",
+                "engine": (
+                    "flow_llm_sidecar" if llm_res.get("engine") == "llm_sidecar"
+                    else ("flow_llm_gemini_gateway" if llm_res.get("engine") == "llm_gemini_gateway" else "flow_llm")
+                ),
                 "llm_used": True,
                 "llm_tps": llm_res.get("llm_tps"),
                 "llm_elapsed_ms": llm_res.get("llm_elapsed_ms"),
@@ -1773,8 +1931,38 @@ def compile_flow_prompt(
     }
 
 
-def test_llm_connection(base_url: str, api_key: str = "", timeout_sec: float = 10.0) -> Dict[str, Any]:
-    """Probe `{base_url}/models` to verify connectivity and discover available model IDs."""
+def test_llm_connection(
+    base_url: str,
+    api_key: str = "",
+    timeout_sec: float = 10.0,
+    protocol: str = "auto",
+) -> Dict[str, Any]:
+    """Probe models endpoint (OpenAI /models or free Gemini GET /v1beta/models) to verify connectivity."""
+    if _is_gemini_native_endpoint(base_url, protocol=protocol):
+        endpoint = f"{_normalize_gemini_base(base_url)}/v1beta/models"
+        headers = {"User-Agent": _get_user_agent()}
+        if str(api_key or "").strip():
+            headers["x-goog-api-key"] = str(api_key).strip()
+        req = urllib.request.Request(endpoint, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_models = data.get("models") if isinstance(data, dict) else []
+        models: List[str] = []
+        seen = set()
+        for item in (raw_models or []):
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+            name = str(item.get("name") or "").strip()
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if name and name not in seen:
+                seen.add(name)
+                models.append(name)
+        return {"ok": True, "endpoint": endpoint, "protocol": "gemini", "models": models[:80]}
+
     endpoint = _normalize_openai_endpoint(base_url, "/models")
     headers = {"User-Agent": _get_user_agent()}
     if str(api_key or "").strip():
@@ -1783,10 +1971,10 @@ def test_llm_connection(base_url: str, api_key: str = "", timeout_sec: float = 1
     with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     raw_items = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    models: List[str] = []
+    models = []
     for item in (raw_items or []):
         if isinstance(item, dict) and item.get("id"):
             models.append(str(item["id"]))
         elif isinstance(item, str) and item.strip():
             models.append(item.strip())
-    return {"ok": True, "endpoint": endpoint, "models": models[:80]}
+    return {"ok": True, "endpoint": endpoint, "protocol": "openai", "models": models[:80]}

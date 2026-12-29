@@ -1251,6 +1251,7 @@ class RuntimeManager:
                 eff_flow_enhance = bool(self.cfg.get("flow_auto_enhance", True)) if flow_auto_enhance is None else bool(flow_auto_enhance)
                 llm_cfg = {
                     "enabled": bool(self.cfg.get("prompt_llm_enabled", False)),
+                    "protocol": str(self.cfg.get("prompt_llm_protocol") or "auto").strip(),
                     "base_url": str(self.cfg.get("prompt_llm_base_url") or "").strip(),
                     "api_key": str(self.cfg.get("prompt_llm_api_key") or "").strip(),
                     "model": str(self.cfg.get("prompt_llm_model") or "").strip(),
@@ -1271,6 +1272,10 @@ class RuntimeManager:
                             sidecar_ready = bool(self.llm_sidecar is not None and hasattr(self.llm_sidecar, "is_ready") and self.llm_sidecar.is_ready())
                             sc_call = self.llm_sidecar.chat_complete_json if sidecar_ready else None
                             sc_model = str((self.llm_sidecar.get_public_status() or {}).get("model_alias") or "") if sidecar_ready else ""
+                            gw = getattr(self, "gemini_gateway", None)
+                            gw_ready = bool(gw is not None and hasattr(gw, "is_ready") and gw.is_ready())
+                            gw_call = gw.generate_content if gw_ready else None
+                            gw_model = str(getattr(gw, "default_model", "") or "") if gw_ready else ""
                             flow_res = compile_flow_prompt(
                                 send_req.prompt,
                                 scenario=active_scenario,
@@ -1284,6 +1289,8 @@ class RuntimeManager:
                                 llm_source=str(self.cfg.get("llm_source") or "auto"),
                                 sidecar_call_fn=sc_call,
                                 sidecar_model=sc_model,
+                                gateway_call_fn=gw_call,
+                                gateway_model=gw_model,
                             )
                             flow_reason = str(flow_res.get("reason") or "")
                             flow_intent = str(flow_res.get("intent") or "")

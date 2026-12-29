@@ -1,5 +1,13 @@
 # Iteration Log — Colab Image Studio
 
+## v1.3.4 (2026-12-29)
+
+- **内置 Google AI Studio（Gemini）多 Key 轮询网关 + 原生 `BLOCK_NONE` 协议适配 + 提示词注入工作台**：
+  - **内置网关模块**（`src/core/gemini_gateway.py` [NEW]）：默认官方 `https://generativelanguage.googleapis.com` 与默认模型 `gemini-3.5-flash-lite`（零私有地址/密钥硬编码），支持自建反代地址与伪 Key 接入；多 Key 原子持久化（`data/gemini_gateway_keys.json`）+ 全量脱敏 + 按 `(key_id, model)` 分档 `429` 冷却（`limit_zero`/`daily`/`minute`）+ `503` 短退避 + 严禁静默降级模型；内置 `GeminiPromptInjector`（`data/gemini_model_prompts.json`，支持 `*` 与按模型 `prepend`/`append`/`replace` 及 `NSFW_INJECTION_TEMPLATE`）；局域网直连、外网复用 `proxy_url`。
+  - **原生协议与路由**（`prompt_optimizer.py` / `main.py` / `runtime_manager.py` / `studio_router.py`）：新增 Gemini 原生 `generateContent` 适配（`x-goog-api-key`、`BLOCK_NONE` 5 类阈值、`400` 去 `responseMimeType`/`CIVIC_INTEGRITY` 重试、`thought: true` 过滤、安全拦截降级离线扩写）；修复 `/v1beta/openai` 路径拼接；`GET /v1beta/models` 零配额模型拉取；新增 `/api/gemini-gateway/*` 7 路由；`llm_source` 新增 `gemini_gateway`；`fallback_key_fn` 限制仅 Gemini 协议或 `AIza`/`pk_` 前缀生效。
+  - **WebUI 与版本同步**（`index.html` / `app.js` / `README.md` / `CHANGELOG.md`）：新增内置网关控制区（上游地址/默认模型/恢复官方/多 Key 池/提示词注入规则编辑器+NSFW 模板按钮）及外部 LLM 原生 Gemini 预设与协议下拉框；`APP_VERSION = "1.3.4"` / `?v=1.3.4`。
+- **验证**：`node --check src/static/app.js` PASS；`py_compile` 全绿；新增 `tests/test_gemini_ai_studio_prompt.py`（6）与 `tests/test_gemini_gateway.py`（4）全绿；全量单测 **`179/179 PASS`**（`6.588s`）。
+
 ## v1.3.3 (2026-12-27)
 
 - **全 Phase 落地：P0 生图止血 + 协议校准 + WebUI 全量易用性优化 + Phase 3 SOTA 实测接入**：

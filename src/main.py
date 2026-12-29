@@ -18,6 +18,7 @@ if str(_SRC_DIR) not in sys.path:
 from core.bridge_adapter import ColabBridgeAdapter
 from core.desktop_shell import AppShellConfig, compute_disk_build_id, load_shell_config, run_desktop_main
 from core.gallery_store import GalleryStore
+from core.gemini_gateway import DEFAULT_GEMINI_MODEL, DEFAULT_OFFICIAL_UPSTREAM, GeminiGateway
 from core.llm_sidecar_manager import LlmSidecarManager
 from core.model_catalog import get_default_scenario_id
 from core.runtime_manager import RuntimeManager
@@ -25,7 +26,7 @@ from routers.openai_images_router import build_openai_images_router
 from routers.studio_router import build_studio_router
 
 APP_ID = "colab-image-studio"
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 18792,
     "preferred_mode": "free",
@@ -51,9 +52,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "civitai_api_key": "",
     "hf_token": "",
     "prompt_llm_enabled": False,
+    "prompt_llm_protocol": "auto",
     "prompt_llm_base_url": "",
     "prompt_llm_api_key": "",
     "prompt_llm_model": "",
+    "gemini_gateway_upstream_url": DEFAULT_OFFICIAL_UPSTREAM,
+    "gemini_gateway_model": DEFAULT_GEMINI_MODEL,
     "llm_source": "auto",
     "llm_sidecar_mode": "free",
     "llm_sidecar_gpu": "T4",
@@ -102,6 +106,21 @@ def create_app(
         excluded_accounts_fn=runtime_mgr.get_active_or_pending_accounts,
     )
     runtime_mgr.llm_sidecar = llm_sidecar
+    gemini_gateway = GeminiGateway(
+        data_dir=data_dir,
+        upstream_url=str(cfg.get("gemini_gateway_upstream_url") or DEFAULT_OFFICIAL_UPSTREAM),
+        default_model=str(cfg.get("gemini_gateway_model") or DEFAULT_GEMINI_MODEL),
+        proxy_url=str(cfg.get("proxy_url") or ""),
+        fallback_key_fn=lambda: (
+            str(cfg.get("prompt_llm_api_key") or "").strip()
+            if (
+                str(cfg.get("prompt_llm_protocol") or "auto").strip().lower() == "gemini"
+                or str(cfg.get("prompt_llm_api_key") or "").strip().startswith(("AIza", "pk_"))
+            )
+            else ""
+        ),
+    )
+    runtime_mgr.gemini_gateway = gemini_gateway
     gallery = GalleryStore(data_dir=data_dir)
     boot_build_id = compute_disk_build_id(src_dir)
 
@@ -139,6 +158,7 @@ def create_app(
 
     app.state.runtime_mgr = runtime_mgr
     app.state.llm_sidecar = llm_sidecar
+    app.state.gemini_gateway = gemini_gateway
     app.state.gallery = gallery
     app.state.cfg = cfg
     return app, runtime_mgr, cfg
